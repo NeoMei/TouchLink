@@ -4821,8 +4821,8 @@ class LocalScreenOcrCaptureTest {
     }
 
     @Test
-    fun canAdoptHighConfidenceSecondaryOnLowPrimaryRescuesKaomojiTypoAndBlocksDigitsOrCommands() {
-        assertTrue(
+    fun canAdoptHighConfidenceSecondaryPreservesModelSuffixDigitsAndCommands() {
+        assertFalse(
             LocalScreenOcrCapture.canAdoptHighConfidenceSecondaryOnLowPrimary(
                 primaryRaw = "请确认设有错別字、(A)",
                 primaryConf = 0.465f,
@@ -4831,7 +4831,7 @@ class LocalScreenOcrCaptureTest {
                 contrastRawSamples = emptyList(),
             )
         )
-        assertTrue(
+        assertFalse(
             LocalScreenOcrCapture.canAdoptHighConfidenceSecondaryOnLowPrimary(
                 primaryRaw = "请确认设有错別字、(A)",
                 primaryConf = 0.63f,

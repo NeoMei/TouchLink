@@ -98,24 +98,21 @@ object WsEventAckProtocol {
             ?: throw IllegalStateException("SERVER_ACK_MISSING: 服务端未返回有效回执结果（服务端可能暂不支持 event.push 回执）")
     }
 
+    class AckTimeout : IllegalStateException("SERVER_ACK_TIMEOUT: 事件已发出，等待服务端回执超时，结果未知")
+
     suspend fun awaitAck(
         pendingMap: MutableMap<String, CompletableDeferred<JSONObject>>,
         reqId: String,
         timeoutMs: Long,
+        onDispatched: () -> Unit = {},
         sendFrame: () -> Boolean,
     ): JSONObject {
         val deferred = CompletableDeferred<JSONObject>()
         pendingMap[reqId] = deferred
-        if (!sendFrame()) {
-            pendingMap.remove(reqId)
-            throw IllegalStateException("WS_SEND_FAILED: WebSocket 发送事件失败")
-        }
         return try {
-            val res = withTimeoutOrNull(timeoutMs) {
-                deferred.await()
-            } ?: throw IllegalStateException(
-                "SERVER_ACK_TIMEOUT: 等待服务端事件回执超时（服务端可能暂不支持 event.push 回执或网络异常），不可视作成功"
-            )
+            if (!sendFrame()) throw IllegalStateException("WS_SEND_FAILED: WebSocket 发送事件失败")
+            onDispatched()
+            val res = withTimeoutOrNull(timeoutMs) { deferred.await() } ?: throw AckTimeout()
             extractEventPushResult(res)
         } finally {
             pendingMap.remove(reqId)
@@ -751,6 +748,7 @@ class ServerWsClient(
         eventType: String,
         payload: JSONObject,
         timeoutMs: Long = 10_000L,
+        onDispatched: () -> Unit = {},
     ): JSONObject {
         val activeWs = ws ?: throw IllegalStateException("WS_DISCONNECTED: 未连接 TouchLink Server，无法上传补收记录")
         if (AgentRuntime.wsState.value != WsConnState.REGISTERED) {
@@ -762,6 +760,7 @@ class ServerWsClient(
             pendingMap = pendingPushAcks,
             reqId = reqId,
             timeoutMs = timeoutMs,
+            onDispatched = onDispatched,
             sendFrame = { activeWs.send(frameText) },
         )
     }

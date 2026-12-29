@@ -143,7 +143,7 @@ class WeChatEsp32PinyinDraftControllerTest {
             return sb.toString()
         }
 
-        override suspend fun clearInputDraft(): Boolean {
+        override suspend fun clearInputDraft(draft: WeChatEsp32PinyinDraftController.StagedHardwareDraft): Boolean {
             initialDraftText = ""
             esp32.sentCommands.clear()
             return true

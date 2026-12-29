@@ -1485,11 +1485,9 @@ class AgentForegroundService : Service() {
                                 val tapY = editBox?.let { (it[1] + it[3]) / 2 } ?: 940
                                 val tapped = svc.dispatchNormTap(tapX, tapY, durationMs = 80L)
                                 kotlinx.coroutines.delay(1100L)
-                                var cleared = svc.clearFocusedInputAndVerify()
-                                if (!cleared) {
-                                    kotlinx.coroutines.delay(600L)
-                                    cleared = svc.clearFocusedInputAndVerify()
-                                }
+                                val cleared = setRes.ok && WeChatVerifiedSendOcr.clearDraftOnlyIfProvenOwnText(
+                                    svc, winId, contact.stableContactId, contact.serverVerificationId, txt, System.currentTimeMillis(),
+                                )
                                 android.util.Log.i("TouchLink", "[OCR_DRYRUN] cleanup tapped=$tapped at=($tapX,$tapY) cleared=$cleared imeVisible=${svc.inspectImeVisibleForReconcile()}")
                                 if (svc.inspectImeVisibleForReconcile()) {
                                     svc.performGlobalNamedAction("back")
@@ -3216,13 +3214,15 @@ class AgentForegroundService : Service() {
         if (visible.size < 2) {
             return reject("UNCONFIRMED_TAIL_" + latestItem.side.name, "最新消息气泡不足，无法锚定经理指令")
         }
+        val visibleHandle = VerifiedOperatorCommand.extractStickyActiveHandleCode(visible).orEmpty()
         val pendingEntry = VerifiedOperatorCommand.selectPendingOperatorEntry(
             visible = visible,
             maxLookback = 6,
             allowStickyReply = true,
             isAlreadySubmitted = { anchorText, canonicalText ->
-                val hash = VerifiedOperatorCommand.digest(
-                    "${contact.subscriptionId}|${contact.bindingVersion}|$anchorText|$canonicalText"
+                val hash = VerifiedOperatorCommand.submissionDigest(
+                    contact.subscriptionId, contact.bindingVersion, anchorText, canonicalText,
+                    if (VerifiedOperatorCommand.parse(canonicalText) == null) visibleHandle else "",
                 )
                 "op:$hash" in submittedOperatorDedupeKeys
             },
@@ -3299,17 +3299,17 @@ class AgentForegroundService : Service() {
             return reject("CONTACT_CHANGED", "识别期间经理核验状态已变化")
         }
 
-        val idHash = VerifiedOperatorCommand.digest(
-            "${msg.subscriptionId}|${msg.bindingVersion}|${priorAnchor.text.trim()}|$canonicalOut"
+        val expectedStickyHandle = (pendingEntry as? VerifiedOperatorCommand.PendingEntry.StickyReply)
+            ?.expectedHandleCode
+            .orEmpty()
+            .trim()
+        val idHash = VerifiedOperatorCommand.submissionDigest(
+            msg.subscriptionId, msg.bindingVersion, priorAnchor.text, canonicalOut, expectedStickyHandle,
         )
         val dedupeKey = "op:$idHash"
         if (dedupeKey in submittedOperatorDedupeKeys) {
             return reject("DUPLICATE_OPERATOR_COMMAND", "该条经理指令已自动执行过")
         }
-        val expectedStickyHandle = (pendingEntry as? VerifiedOperatorCommand.PendingEntry.StickyReply)
-            ?.expectedHandleCode
-            .orEmpty()
-            .trim()
         val verifiedMsg = msg.copy(
             contentText = canonicalOut,
             sourceMsgId = "op_$idHash",
@@ -3364,7 +3364,7 @@ class AgentForegroundService : Service() {
                         svc = svc,
                         overlayGate = floatingBall,
                         esp32Bridge = router.esp32Executor.internalBridge,
-                    ).clearInputDraft()
+                    ).clearInputDraft(hwDraft)
                 } else {
                     false
                 }
@@ -3574,11 +3574,11 @@ class AgentForegroundService : Service() {
             if (AgentRuntime.wsState.value != WsConnState.REGISTERED) {
                 return "经理指令待重连" to "当前未连接服务端，将在重连后重新识别提交"
             }
-            wsDispatched = true
             val ack = wsClient.pushEventWithAck(
                 "WECHAT_CHAT_LIVE",
                 msg.toWirePayload().put("deliver_receipt_to_device", notifyManager),
                 timeoutMs = 25_000L,
+                onDispatched = { wsDispatched = true },
             )
             // Server received and responded to this dedupeKey (whether accepted or deterministically rejected)
             if (dedupeKeyToRememberOnDeliveredOrUnknown.isNotBlank()) {
@@ -3602,12 +3602,17 @@ class AgentForegroundService : Service() {
             }
         } catch (e: Exception) {
             AgentRuntime.log("RELAY", "command outcome unknown " + e.javaClass.simpleName)
-            if (wsDispatched && dedupeKeyToRememberOnDeliveredOrUnknown.isNotBlank() && e !is IllegalStateException) {
+            if (wsDispatched && dedupeKeyToRememberOnDeliveredOrUnknown.isNotBlank()) {
                 // Frame was dispatched over an active WS session before timeout: fail closed against blind duplicate replay
                 rememberSubmittedOperatorDedupeKey(dedupeKeyToRememberOnDeliveredOrUnknown)
             }
             if (e is CancellationException) throw e
-            "指令结果未知（禁重发）" to "等待服务端回执超时，请先核对工作台与微信界面，勿盲目重发"
+            when {
+                !wsDispatched -> "经理指令未发出" to "连接或提交失败，将重新识别提交"
+                e is com.touchlink.android.net.WsEventAckProtocol.AckTimeout ->
+                    "指令结果未知（禁重发）" to "等待服务端回执超时，请先核对工作台与微信界面"
+                else -> "指令结果未知（禁重发）" to "已发出但未取得有效回执，请核对工作台与微信界面"
+            }
         }
     }
 
@@ -3726,7 +3731,7 @@ class AgentForegroundService : Service() {
                     overlayGate = floatingBall,
                     esp32Bridge = router.esp32Executor.internalBridge,
                 )
-                val cleared = env.clearInputDraft()
+                val cleared = old != null && env.clearInputDraft(old)
                 refreshOperatorActionOverlayPrompt()
                 reportOperatorOverlay("硬件草稿已取消", if (cleared) "已清空输入框草稿" else "已取消硬件草稿")
                 JSONObject()
@@ -3751,6 +3756,7 @@ class AgentForegroundService : Service() {
                 val targetText = params.optString("target_text", "").trim()
                 val rawSegments = params.optJSONArray("segments")
                 val clearOnAbort = params.optBoolean("clear_on_abort", true)
+                val originalContact = WeChatIsolationController.engine.getActiveVerifiedContact()
                 hardwareDraftCancelled.set(false)
                 refreshPrimaryGuardFromLivePrecondition(svc)
                 val env = WeChatVerifiedSendOcr.createEsp32PinyinDraftEnvironment(
@@ -3784,7 +3790,12 @@ class AgentForegroundService : Service() {
                             .put("audit_steps", serializeAuditTrail(res.draft.auditTrail))
                     }
                     is WeChatEsp32PinyinDraftController.DraftOutcome.Aborted -> {
-                        val cleaned = if (res.partialTyped && clearOnAbort) env.clearInputDraft() else false
+                        val cleaned = res.partialTyped && clearOnAbort && originalContact != null &&
+                            originalContact.stableContactId == expectedStableId &&
+                            WeChatVerifiedSendOcr.clearDraftOnlyIfProvenOwnText(
+                                svc, originalContact.windowId, expectedStableId, originalContact.serverVerificationId,
+                                targetText, System.currentTimeMillis(),
+                            )
                         AgentRuntime.log("ESP32_PY", "hardware pinyin draft aborted code=${res.errorCode} partial=${res.partialTyped} cleaned=$cleaned")
                         refreshOperatorActionOverlayPrompt()
                         reportOperatorOverlay("硬件拼音已中止", "${res.errorCode}: ${res.reasonZh}")
@@ -3904,6 +3915,9 @@ class AgentForegroundService : Service() {
     private var lastHomeUnreadJumpAtMs: Long = 0L
     @Volatile
     private var homeUnreadJumpHopsRemaining: Int = 0
+    private var expandedByPatrolWindow: Int? = null
+    private var pinnedExpansionAttempted = false
+    private var pinnedScanSwipesRemaining = 0
     @Volatile
     private var notifRebindConsecutiveAttempts: Int = 0
     @Volatile
@@ -4540,17 +4554,18 @@ class AgentForegroundService : Service() {
             }
         var autoEnteredFromPatrol = false
         if (targetToOpen != null) {
-            if (rpcDispatcher.isBusy() || WeChatIsolationController.isPrepareFlowActive() || svc.getVisibleAppWindowMetas().size > 1) {
-                // Re-queue without consuming retry budget when preempted by RPC or system/call dialog overlay
-                synchronized(pendingOpenContactQueue) {
-                    pendingOpenContactQueue.putIfAbsent(targetToOpen.stableContactId, targetToOpen)
-                }
-            } else {
+            val sid = targetToOpen.stableContactId
+            WeChatOcrChatNavigator.withQueuedContact(requeue = {
+                synchronized(pendingOpenContactQueue) { pendingOpenContactQueue.putIfAbsent(sid, targetToOpen) }
+            }) {
+                fun interrupted() = AgentRuntime.devicePaused.value || rpcDispatcher.isBusy() ||
+                    WeChatIsolationController.isPrepareFlowActive() || svc.getVisibleAppWindowMetas().size > 1
+                if (interrupted()) return@withQueuedContact false
                 if (soleMeta == null) {
                     WeChatOcrChatNavigator.launchPrimaryWeChatHome(this)
                     delay(750L)
+                    if (interrupted()) return@withQueuedContact false
                 }
-                var navCompleted = false
                 try {
                     WeChatIsolationController.setPrepareFlowActive(true)
                     val nav = WeChatOcrChatNavigator.ensureInTargetPrivateChat(
@@ -4561,40 +4576,28 @@ class AgentForegroundService : Service() {
                             if (rpcDispatcher.isBusy() || AgentRuntime.devicePaused.value) "BUSY" else null
                         },
                     )
-                    navCompleted = true
+                    if (AgentRuntime.devicePaused.value || rpcDispatcher.isBusy() || nav.errorCode == "BUSY") {
+                        return@withQueuedContact false
+                    }
                     autoEnteredFromPatrol = nav.ok
-                    if (nav.ok) {
-                        pendingOpenRetryCountByContact.remove(targetToOpen.stableContactId)
-                    } else if (!AgentRuntime.devicePaused.value) {
-                        val prevRetries = pendingOpenRetryCountByContact[targetToOpen.stableContactId] ?: 0
-                        if (nav.errorCode == "BUSY") {
-                            synchronized(pendingOpenContactQueue) {
-                                pendingOpenContactQueue.putIfAbsent(targetToOpen.stableContactId, targetToOpen)
-                            }
-                        } else if (prevRetries < 2) {
-                            pendingOpenRetryCountByContact[targetToOpen.stableContactId] = prevRetries + 1
-                            synchronized(pendingOpenContactQueue) {
-                                pendingOpenContactQueue.putIfAbsent(targetToOpen.stableContactId, targetToOpen)
-                            }
-                            AgentRuntime.log("AUTO_DUTY", "离屏会话跳转未就绪(${nav.errorCode})，保留队列待重试(${prevRetries + 1}/2) target=${targetToOpen.displayTitle}")
-                        } else {
-                            pendingOpenRetryCountByContact.remove(targetToOpen.stableContactId)
-                            AgentRuntime.log("AUTO_DUTY", "离屏会话跳转连续失败已达上限(${nav.errorCode}) target=${targetToOpen.displayTitle}")
-                        }
+                    val retries = pendingOpenRetryCountByContact[sid] ?: 0
+                    if (nav.ok || retries >= 2) {
+                        pendingOpenRetryCountByContact.remove(sid)
+                        true
+                    } else {
+                        pendingOpenRetryCountByContact[sid] = retries + 1
+                        false
                     }
                 } finally {
-                    if (!navCompleted && !AgentRuntime.devicePaused.value) {
-                        synchronized(pendingOpenContactQueue) {
-                            pendingOpenContactQueue.putIfAbsent(targetToOpen.stableContactId, targetToOpen)
-                        }
-                    }
                     WeChatIsolationController.setPrepareFlowActive(false)
                     WeChatIsolationController.engine.revokePrepareWindowTransition()
                 }
             }
         }
 
-        if (rpcDispatcher.isBusyOrRecentlyActive(5_500L) || WeChatIsolationController.isPrepareFlowActive() || operatorActionInFlight.get()) {
+        if (AgentRuntime.devicePaused.value || rpcDispatcher.isBusyOrRecentlyActive(5_500L) ||
+            WeChatIsolationController.isPrepareFlowActive() || operatorActionInFlight.get()
+        ) {
             return
         }
         val curWinId = WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId ?: -1
@@ -4618,7 +4621,7 @@ class AgentForegroundService : Service() {
             val curTs = System.currentTimeMillis()
             val bindSnap = WeChatIsolationController.captureBindingSnapshot(settings)
             val bv = bindSnap.bindingVersion ?: 0
-            if ((hFrame.topHeaderCleanZeroUnread || verifiedClean) &&
+            if (WeChatOcrChatNavigator.canReportClean(hFrame, verifiedClean) && !AgentRuntime.devicePaused.value &&
                 boundWechatId.isNotBlank() &&
                 bindSnap.subscriptionId.isNotBlank() &&
                 bv > 0 &&
@@ -4644,9 +4647,6 @@ class AgentForegroundService : Service() {
 
         if (screen is WeChatOcrChatNavigator.PrimaryScreenKind.HomeList) {
             nonHomeIdleSinceAtMs = 0L
-            if (frame.topHeaderCleanZeroUnread) {
-                pushHomeCleanIfApplicable(frame, false, true)
-            }
             val serverTails = WeChatIsolationController.knownManagedContactTails()
             val allowClockAdvance = (System.currentTimeMillis() - lastRpcBusyAtMs) >= 35_000L
             val hit = WeChatOcrChatNavigator.findFirstUnreadPermanentContactOnHomeList(
@@ -4658,11 +4658,11 @@ class AgentForegroundService : Service() {
                 allowClockTimeAdvance = allowClockAdvance,
                 nowMs = System.currentTimeMillis(),
             )
-            if (hit != null && !rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
+            if (AgentRuntime.devicePaused.value || rpcDispatcher.isBusy() || WeChatIsolationController.isPrepareFlowActive() ||
+                WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId != frame.windowId
+            ) return
+            if (hit != null) {
                 homeUnreadJumpHopsRemaining = 0
-                if (!hasReportedCleanSinceConnect.get() && frame.topHeaderCleanZeroUnread) {
-                    pushHomeCleanIfApplicable(frame, true, false)
-                }
                 val knownTail = serverTails[hit.contact.stableContactId].orEmpty().trim()
                 if (knownTail.isNotEmpty() && lastCustomerTailAnchor[hit.contact.stableContactId].isNullOrBlank()) {
                     lastCustomerTailAnchor[hit.contact.stableContactId] = knownTail
@@ -4699,28 +4699,49 @@ class AgentForegroundService : Service() {
                 }
             } else {
                 // Only report clean when topHeaderCleanZeroUnread is genuinely true (never prematurely clear needs_unread_reconcile while unread > 0 or inside collapsed pinned chats)
-                pushHomeCleanIfApplicable(frame, false, frame.topHeaderCleanZeroUnread)
+                pushHomeCleanIfApplicable(frame, false, true)
                 val patrolNow = System.currentTimeMillis()
                 val topUnread = WeChatOcrChatNavigator.parseTopWeChatUnreadCount(frame.blocks)
                 val prevTopUnread = lastObservedHomeTopUnread
                 if (topUnread != null) {
                     lastObservedHomeTopUnread = topUnread
-                    if (topUnread > 0 && prevTopUnread != null && topUnread > prevTopUnread) {
-                        homeUnreadJumpHopsRemaining = maxOf(homeUnreadJumpHopsRemaining, 4)
-                    } else if (topUnread == 0) {
-                        homeUnreadJumpHopsRemaining = 0
-                    }
+                    homeUnreadJumpHopsRemaining = WeChatOcrChatNavigator.unreadJumpBudget(
+                        prevTopUnread, topUnread, homeUnreadJumpHopsRemaining,
+                    )
+                    if (topUnread == 0 || topUnread != prevTopUnread) pinnedExpansionAttempted = false
                 }
                 if (!rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
-                    val expandedFoldBounds = WeChatOcrChatNavigator.findExpandedPinnedFoldRow(frame.blocks)
+                    // Scan the expanded list on a fresh frame before restoring it. If a contact
+                    // was opened, restoration waits until the same home window is visible again.
+                    val collapsed = WeChatOcrChatNavigator.pinnedControl(frame.blocks, expand = true)
+                    if (collapsed != null) expandedByPatrolWindow = null
+                    val restore = expandedByPatrolWindow == frame.windowId
+                    val expandedFoldBounds = if (restore) WeChatOcrChatNavigator.pinnedControl(frame.blocks, expand = false)
+                        else WeChatOcrChatNavigator.findExpandedPinnedFoldRow(frame.blocks)
                     val atTopAnchor = WeChatOcrChatNavigator.hasHomeListTopAnchor(frame.blocks)
                     when {
+                        collapsed != null && (topUnread ?: 0) > 0 && !pinnedExpansionAttempted -> {
+                            pinnedExpansionAttempted = true
+                            if (svc.dispatchNormTap((collapsed[0] + collapsed[2]) / 2, (collapsed[1] + collapsed[3]) / 2, durationMs = 75L)) {
+                                expandedByPatrolWindow = frame.windowId
+                                pinnedScanSwipesRemaining = 3
+                            }
+                            lastPrivateChatAutoOcrAtMs = 0L
+                        }
                         // 1. If pinned chats are expanded and pushing active chats off-screen, collapse them.
-                        expandedFoldBounds != null && patrolNow - lastHomeFoldCollapseAtMs >= 12_000L -> {
+                        expandedFoldBounds != null && (restore || patrolNow - lastHomeFoldCollapseAtMs >= 12_000L) -> {
                             lastHomeFoldCollapseAtMs = patrolNow
-                            val foldY = ((expandedFoldBounds[1] + expandedFoldBounds[3]) / 2).coerceIn(500, 900)
+                            val foldY = (expandedFoldBounds[1] + expandedFoldBounds[3]) / 2
                             AgentRuntime.log("AUTO_DUTY", "检测到「折叠置顶聊天」已展开遮挡列表，自动收起 y=$foldY")
-                            svc.dispatchNormTap(500, foldY, durationMs = 75L)
+                            if (svc.dispatchNormTap((expandedFoldBounds[0] + expandedFoldBounds[2]) / 2, foldY, durationMs = 75L)) {
+                                expandedByPatrolWindow = null
+                            }
+                            lastPrivateChatAutoOcrAtMs = 0L
+                        }
+                        restore && pinnedScanSwipesRemaining > 0 -> {
+                            // Long pinned lists may push the fold control below the viewport.
+                            pinnedScanSwipesRemaining--
+                            svc.dispatchNormSwipe(500, 800, 500, 360, durationMs = 300L)
                             lastPrivateChatAutoOcrAtMs = 0L
                         }
                         // 2. When unread count increased and no visible row matched, double-tap bottom-left 微信(N)
@@ -4774,7 +4795,7 @@ class AgentForegroundService : Service() {
                 nonHomeIdleSinceAtMs = cur
             } else if (cur - idleAt >= 4_000L && !rpcDispatcher.isBusyOrRecentlyActive(5_500L)) {
                 nonHomeIdleSinceAtMs = 0L
-                if (svc.inspectImeVisibleForReconcile() &&
+                if (!AgentRuntime.devicePaused.value && svc.inspectImeVisibleForReconcile() &&
                     WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId == frame.windowId
                 ) {
                     svc.performGlobalNamedAction("back")
@@ -4786,16 +4807,20 @@ class AgentForegroundService : Service() {
                     null
                 }
                 val afterImeKind = afterImeFrame?.let { WeChatOcrChatNavigator.classifyScreen(it) }
-                if (afterImeFrame != null &&
-                    !rpcDispatcher.isBusy() &&
-                    (afterImeKind is WeChatOcrChatNavigator.PrimaryScreenKind.SearchPage ||
-                        afterImeKind is WeChatOcrChatNavigator.PrimaryScreenKind.SubPage ||
-                        afterImeKind is WeChatOcrChatNavigator.PrimaryScreenKind.GroupChat)
+                if (!rpcDispatcher.isBusy() && !svc.inspectImeVisibleForReconcile() &&
+                    WeChatOcrChatNavigator.canBackAfterIme(
+                        screen, afterImeKind, frame.windowId, afterImeFrame?.windowId,
+                        WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId,
+                        AgentRuntime.devicePaused.value,
+                    )
                 ) {
-                    WeChatIsolationController.engine.authorizePrepareWindowTransition(afterImeFrame.windowId)
-                    svc.performGlobalNamedAction("back")
-                    delay(650L)
-                    WeChatIsolationController.engine.revokePrepareWindowTransition()
+                    WeChatIsolationController.engine.authorizePrepareWindowTransition(frame.windowId)
+                    try {
+                        svc.performGlobalNamedAction("back")
+                        delay(650L)
+                    } finally {
+                        WeChatIsolationController.engine.revokePrepareWindowTransition()
+                    }
                 }
                 lastPrivateChatAutoOcrAtMs = 0L
             }
@@ -4906,12 +4931,14 @@ class AgentForegroundService : Service() {
             val deliveredSet = deliveredBubbleNormsByContact.computeIfAbsent(sid) { LinkedHashSet() }
             val deliveredSnapshot = synchronized(deliveredSet) { deliveredSet.toSet() }
             val trackedPair = deliveredAfterSelfPairByContact[sid]
-            val verifiedSentReplies = WeChatOcrChatNavigator.getRecentSelfReplies(sid)
+            val verifiedSentReplies = WeChatOcrChatNavigator.verifiedTail(activeContact)
             val effectiveRecentSelfReplies = (
-                verifiedSentReplies +
+                WeChatOcrChatNavigator.getRecentSelfReplies(sid) +
                     visibleBubbles.filter { it.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF }.map { it.text.trim() }
                 ).filter { it.isNotEmpty() }.distinct()
 
+            val confirmedTail = trailingSelf &&
+                WeChatOcrChatNavigator.matchesVerifiedTail(visibleBubbles.last().text, verifiedSentReplies)
             val rawCandidates = if (visibleBubbles.isNotEmpty() && (richMediaHint.isNotEmpty() || !trailingSelf || deliveredSnapshot.isNotEmpty() || localAnchor.isNotEmpty() || serverTail.isNotEmpty())) {
                 WeChatOcrChatNavigator.collectNewInboundBubblesFromPrivateChat(
                     visibleBubbles = visibleBubbles,
@@ -4927,20 +4954,14 @@ class AgentForegroundService : Service() {
                 emptyList()
             }
 
-            // When the latest bubble on screen is our own sent reply (RIGHT_SELF), no rich-media trigger arrived,
-            // and no sandwiched unseen customer bubbles sit above it, record it as the latest anchor ONLY if it was
-            // actually sent in this session (or no prior anchor existed yet), never promoting passive screen history!
+            // Never promote passive history, including a common short reply, into a live cursor.
             if (richMediaHint.isEmpty() && trailingSelf && rawCandidates.isEmpty()) {
-                val selfTail = visibleBubbles.last().text.trim()
-                val selfTailWasSentLive = verifiedSentReplies.any { WeChatOcrChatNavigator.bubblesMatchFuzzy(selfTail, it) }
-                if (selfTail.isNotEmpty() && (selfTailWasSentLive || (localAnchor.isEmpty() && serverTail.isEmpty()))) {
+                if (confirmedTail) {
+                    val selfTail = visibleBubbles.last().text.trim()
                     lastCustomerTailAnchor[sid] = selfTail
-                    if (selfTailWasSentLive) {
-                        val selfKey = WeChatOcrChatNavigator.normalizeBubbleKey(selfTail).take(48)
-                        val prevPair = deliveredAfterSelfPairByContact[sid]
-                        if (prevPair == null || prevPair.first != selfKey) {
-                            deliveredAfterSelfPairByContact[sid] = selfKey to 0
-                        }
+                    val selfKey = WeChatOcrChatNavigator.normalizeBubbleKey(selfTail).take(48)
+                    if (deliveredAfterSelfPairByContact[sid]?.first != selfKey) {
+                        deliveredAfterSelfPairByContact[sid] = selfKey to 0
                     }
                 }
                 val idleAt = nonHomeIdleSinceAtMs
@@ -4968,7 +4989,7 @@ class AgentForegroundService : Service() {
                         ?.text
                         ?.trim()
                         .orEmpty()
-                    val selfKey = if (lastSelfText.isNotEmpty()) {
+                    val selfKey = if (WeChatOcrChatNavigator.matchesVerifiedTail(lastSelfText, verifiedSentReplies)) {
                         WeChatOcrChatNavigator.normalizeBubbleKey(lastSelfText).take(48)
                     } else {
                         "media_only"
@@ -4993,9 +5014,9 @@ class AgentForegroundService : Service() {
                         )
                     }
                 }
-                rawCandidates.isNotEmpty() && richMediaHint.isNotEmpty() && wechatCardWithOcrPreviewRe.containsMatchIn(richMediaHint) -> {
+                WeChatOcrChatNavigator.canMergeCard(rawCandidates) && richMediaHint.isNotEmpty() && wechatCardWithOcrPreviewRe.containsMatchIn(richMediaHint) -> {
                     val lastOrig = rawCandidates.last()
-                    val detailSnippet = rawCandidates.joinToString(" / ") { it.text.trim() }.take(240)
+                    val detailSnippet = lastOrig.text.trim()
                     val combinedText = "$richMediaHint（卡片/画面文字：$detailSnippet）"
                     val combinedKey = WeChatOcrChatNavigator.normalizeBubbleKey(combinedText)
                     extraNormKeysToMark = rawCandidates.map { it.normKey }
@@ -5036,7 +5057,12 @@ class AgentForegroundService : Service() {
                     val homeAfter = WeChatOcrChatNavigator.captureSilentPrimaryWindowOcr(svc)
                     if (homeAfter != null &&
                         WeChatOcrChatNavigator.classifyScreen(homeAfter) is WeChatOcrChatNavigator.PrimaryScreenKind.HomeList &&
-                        homeAfter.topHeaderCleanZeroUnread
+                        homeAfter.topHeaderCleanZeroUnread &&
+                        WeChatOcrChatNavigator.findFirstUnreadPermanentContactOnHomeList(
+                            homeAfter, lastSeenHomePreviewByContact.toMutableMap(),
+                            WeChatIsolationController.knownManagedContactTails(),
+                            checkedServerTailPairByContact.toMutableMap(), lastSeenHomeRowTimeByContact.toMutableMap(),
+                        ) == null
                     ) {
                         pushHomeCleanIfApplicable(homeAfter, true, true)
                     }
@@ -5111,7 +5137,7 @@ class AgentForegroundService : Service() {
                 }
             }
 
-            if (trailingSelf && newlyDeliveredCount > 0) {
+            if (confirmedTail && newlyDeliveredCount > 0 && newlyDeliveredCount == candidates.size) {
                 val selfTail = visibleBubbles.last().text.trim()
                 if (selfTail.isNotEmpty()) {
                     lastCustomerTailAnchor[sid] = selfTail

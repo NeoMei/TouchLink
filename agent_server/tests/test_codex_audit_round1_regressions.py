@@ -137,6 +137,21 @@ async def test_codex_audit_round1_operator_relay_patrol_clean_and_cancel_races(m
         async with db.session_factory() as s:
             assert (await s.get(ServiceSubscription, "sub_aud")).needs_unread_reconcile is True
 
+        not_clean = await channel.record_device_home_patrol_clean(
+            db,
+            hub,
+            device_id="dev_aud",
+            payload={
+                "verified_contacts_clean": False,
+                "top_header_clean": True,
+                "subscription_id": "sub_aud",
+                "verified_wechat_id": "neomei",
+                "binding_version": 2,
+                "android_user_id": 0,
+                "wechat_clone_slot": "primary",
+            },
+        )
+        assert not not_clean
         cleared_true = await channel.record_device_home_patrol_clean(
             db,
             hub,
@@ -189,6 +204,27 @@ async def test_codex_audit_round1_operator_relay_patrol_clean_and_cancel_races(m
         assert mismatch_res["error_code"] == "STICKY_HANDLE_MISMATCH"
         assert sent_to_customer == []
 
+        mismatch_res = await handle_operator_message_event(
+            db,
+            fake_offline_hub,
+            sub_id="sub_aud",
+            text="回复稍后发出",
+            sender_display_name="点点",
+            sender_wechat_id="mgr_wx",
+            device_id="dev_aud",
+            clone_slot="primary",
+            source_msg_id="stk_missing",
+            dedupe_key="op:stk_missing",
+            stable_contact_id="mgr_wx",
+            stable_contact_id_verified=True,
+            identity_confidence="verified_device",
+            from_authenticated_device_ws=True,
+
+        )
+        assert mismatch_res["ok"] is False
+        assert mismatch_res["error_code"] == "STICKY_HANDLE_MISMATCH"
+        assert sent_to_customer == []
+
         match_res = await handle_operator_message_event(
             db,
             fake_offline_hub,
@@ -209,12 +245,86 @@ async def test_codex_audit_round1_operator_relay_patrol_clean_and_cancel_races(m
         assert match_res["ok"] is True
         assert sent_to_customer == [("c_aud_1", "回复稍后发出")]
 
+        from app.services import wechat_operator_relay as relay
+        payload = dict(
+            subscription_id="sub_aud", verified_wechat_id="neomei", binding_version=2,
+            wechat_clone_slot="primary", android_user_id=0, observed_header_title="酷客",
+            stable_contact_id="quukk2026", stable_contact_id_verified=True, role="customer",
+            direction="inbound", is_group=False, identity_confidence="verified_device",
+            source_proof="a11y_verified_live_chat", source_mode="real_device_a11y",
+            occurred_at=now.isoformat(), contact_verification_id="cv", content_text="追问",
+            source_msg_id="live-q", dedupe_key="live-q",
+        )
+        hub.get_wechat_contact_verification = lambda *a, **kw: {
+            **payload, "device_id": "dev_aud", "source_proof": "a11y_contact_profile",
+            "contact_display_name": "酷客", "live_role": "customer",
+        }
+        hub.refresh_wechat_login_verification = lambda *a: None
+        calls = []
+        async def send_notice(*a, **kw):
+            calls.append(kw["receipt_source_msg_id"])
+            if len(calls) == 1:
+                raise RuntimeError("interrupted")
+            return {"delivery_status": "unknown" if len(calls) == 2 else "failed"}
+
+        with monkeypatch.context() as patch:
+            patch.setattr(relay, "send_operator_receipt", send_notice)
+            patch.setattr(channel, "is_simulated_device", lambda *a: False)
+            for duplicate in (False, True, True):
+                ack = await channel.record_device_chat_live_event(db, hub, device_id="dev_aud", payload=payload)
+                assert ack.get("accepted"), ack
+                assert ack["deduplicated"] == duplicate
+            assert calls == [f"fwd:sub_aud:003:{ack['seq']}"] * 2
+            payload.update(source_msg_id="q2", dedupe_key="q2")
+            ack = await channel.record_device_chat_live_event(db, hub, device_id="dev_aud", payload=payload)
+            assert len(calls) == 3
+            async with db.session_factory() as s:
+                forward = await s.scalar(select(WeChatCsInboundEvent).where(WeChatCsInboundEvent.seq == ack["seq"]))
+                assert forward.meta_json["forward_status"] == "pending"
+                forward.meta_json = {**forward.meta_json, "forward_retry_at": 0}
+                await s.commit()
+            await relay.retry_pending_customer_forwards(db, hub)
+            assert calls[3] == calls[2]
+            async with db.session_factory() as s:
+                await relay.invalidate_relay_handles_for_binding(s, subscription_id="sub_aud")
+                assert (await s.get(WeChatCsInboundEvent, forward.id)).meta_json["forward_status"] == "cancelled"
+                await s.rollback()  # The same pending item must also be cancelled by release.
+
         # P1-08 & P0-03: Expire active takeover handle, then release with Traditional `交還 003` -> releases cleanly!
         async with db.session_factory() as s:
             h_row = await s.get(WeChatCsRelaySession, "rlh_aud_1")
             h_row.expires_at = now - timedelta(seconds=10)
             await s.commit()
 
+        for state, owner in [("pending_takeover", "human:op_mgr"), ("expired", "human:op_mgr"),
+                             ("active_takeover", "human:other")]:
+            async with db.session_factory() as s:
+                (await s.get(WeChatCsRelaySession, "rlh_aud_1")).status = state
+                (await s.get(WeChatCsCustomer, "c_aud_1")).assigned_owner = owner
+                await s.commit()
+            rel_res = await handle_operator_message_event(
+                db,
+                fake_offline_hub,
+                sub_id="sub_aud",
+                text="交還 003",
+                sender_display_name="点点",
+                sender_wechat_id="mgr_wx",
+                device_id="dev_aud",
+                clone_slot="primary",
+                source_msg_id=state,
+                dedupe_key=f"op:{state}",
+                stable_contact_id="mgr_wx",
+                stable_contact_id_verified=True,
+                identity_confidence="verified_device",
+                from_authenticated_device_ws=True,
+            )
+            assert not rel_res["ok"]
+            if state != "active_takeover":
+                assert rel_res["error_code"] == "STALE_HANDLE"
+        async with db.session_factory() as s:
+            (await s.get(WeChatCsRelaySession, "rlh_aud_1")).status = "active_takeover"
+            (await s.get(WeChatCsCustomer, "c_aud_1")).assigned_owner = "human:op_mgr"
+            await s.commit()
         rel_res = await handle_operator_message_event(
             db,
             fake_offline_hub,
@@ -237,6 +347,7 @@ async def test_codex_audit_round1_operator_relay_patrol_clean_and_cancel_races(m
         async with db.session_factory() as s:
             h_after = await s.get(WeChatCsRelaySession, "rlh_aud_1")
             c_after = await s.get(WeChatCsCustomer, "c_aud_1")
+            assert (await s.get(WeChatCsInboundEvent, forward.id)).meta_json["forward_status"] == "cancelled"
             assert h_after.status == "released"
             assert c_after.human_takeover is False
             assert c_after.assigned_owner == "ai"
@@ -299,9 +410,16 @@ async def test_codex_audit_round1_operator_relay_patrol_clean_and_cancel_races(m
         async with db.session_factory() as s:
             sub_live = await s.get(ServiceSubscription, "sub_aud")
 
-        for mode in ["cancel", "pre_tap_abort", "inflight_takeover"]:
+        for mode in ["cancel", "pre_tap_abort", "confirmed", "wrong_version", "input_ok", "pre_tap_target_verified", "pre_tap_text_verified",
+                     "post_send_ui_visible", "inflight_takeover"]:
             async def mock_call(_device, method, _params, **_kw):
                 assert method == "wechat.verifiedSendReply"
+                assert _params["expected_takeover_version"] == 6
+                if mode in ("confirmed", "wrong_version"):
+                    return {"ok": True, "tap_send_ok": True, "post_send_ui_verdict": "ui_displayed",
+                            "post_send_ui_visible": True, "takeover_version": 6 if mode == "confirmed" else 7}
+                if mode not in ("cancel", "pre_tap_abort", "inflight_takeover"):
+                    return {"ok": True, "tap_send_ok": True, "post_send_ui_verdict": "ui_displayed", mode: False}
                 if mode == "cancel":
                     raise asyncio.CancelledError()
                 if mode == "pre_tap_abort":
@@ -356,10 +474,13 @@ async def test_codex_audit_round1_operator_relay_patrol_clean_and_cancel_races(m
                 if mode == "cancel":
                     assert out_row.status == "unknown"
                     assert out_row.error_code == "SEND_RESULT_UNKNOWN"
+                elif mode == "confirmed":
+                    assert out_row.status == "ui_displayed"
                 elif mode == "pre_tap_abort":
                     assert out_row.status == "failed"
                     assert out_row.error_code == "PRE_SEND_INPUT_TEXT_MISMATCH"
                 else:
-                    assert out_row.status == "ui_displayed"
+                    assert out_row.status == "unknown"
+                    assert out_row.error_code == "SEND_RESULT_UNKNOWN"
     finally:
         await db.close()

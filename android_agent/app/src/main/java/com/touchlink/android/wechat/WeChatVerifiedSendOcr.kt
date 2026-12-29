@@ -399,7 +399,6 @@ internal object WeChatVerifiedSendOcr {
             )
             when {
                 cached != null && VerifiedSendOcrPolicy.inputTextSufficientlyMatches(scan.inputText, cached.text) -> cached.text
-                cached != null && cached.surroundProven && scan.inputText.isNotEmpty() -> cached.text
                 else -> {
                     if (scan.inputText.isEmpty()) lastVerifiedExactInput = null
                     scan.inputText
@@ -466,6 +465,7 @@ internal object WeChatVerifiedSendOcr {
             }
             val fb = foundBounds
             if (fb != null && scan.inputText.isEmpty()) {
+                WeChatOcrChatNavigator.recordConfirmedReply(contact, activePending.replyText)
                 nodes.add(
                     UiNodeSummary(
                         id = 9199,
@@ -882,6 +882,18 @@ internal object WeChatVerifiedSendOcr {
             return fail("WINDOW_CONTEXT_CHANGED", "当前窗口已切换，已中止发送")
         }
 
+        if (params.has("expected_binding_version") && params.optInt("expected_binding_version") != contact.bindingVersion) {
+            return fail("BINDING_VERSION_MISMATCH", "账号绑定版本已变化")
+        }
+        fun sessionGuard(): ExecResult? {
+            verifyGuard()?.let { return it }
+            val live = WeChatIsolationController.engine.getActiveVerifiedContact(nowMsProvider())
+            if (AgentRuntime.devicePaused.value || !VerifiedSendOcrPolicy.sameSession(contact, live)) {
+                return ExecResult(false, "ocr_verified", errorCode = "STABLE_CONTACT_MISMATCH", detail = "会话已切换或暂停")
+            }
+            return null
+        }
+
         // Step 1: initial verified snapshot (also seeds preInput cache!)
         val initEnv = JSONObject()
         val gd = WeChatIsolationController.engine.checkScreenshotAllowed(nowMsProvider())
@@ -912,7 +924,7 @@ internal object WeChatVerifiedSendOcr {
             .put("text", targetText)
             .put("expected_stable_contact_id", contact.stableContactId)
             .put("require_verified_stable_contact", reqVerified)
-        val setRes = executeVerifiedOcrSetText(svc, overlayGate, setAction, verifyGuard, nowMsProvider)
+        val setRes = executeVerifiedOcrSetText(svc, overlayGate, setAction, ::sessionGuard, nowMsProvider)
         if (!setRes.ok) {
             return fail(setRes.errorCode.orEmpty().ifBlank { INPUT_TEXT_MISMATCH }, setRes.detail)
         }
@@ -930,7 +942,7 @@ internal object WeChatVerifiedSendOcr {
             .put("y", scy)
             .put("expected_stable_contact_id", contact.stableContactId)
             .put("require_verified_stable_contact", reqVerified)
-        val tapRes = executeVerifiedOcrTap(svc, overlayGate, tapAction, verifyGuard, nowMsProvider)
+        val tapRes = executeVerifiedOcrTap(svc, overlayGate, tapAction, ::sessionGuard, nowMsProvider)
         if (!tapRes.ok) {
             return fail(tapRes.errorCode.orEmpty().ifBlank { "PRE_SEND_TARGET_UNCONFIRMED" }, tapRes.detail, inputOk = true, preTargetOk = false, preTextOk = false)
         }
@@ -950,6 +962,7 @@ internal object WeChatVerifiedSendOcr {
             .put("pre_tap_target_verified", true)
             .put("pre_tap_text_verified", true)
             .put("tap_send_ok", true)
+            .put("takeover_version", params.opt("expected_takeover_version"))
             .put("post_send_ui_verdict", if (confirmed) "ui_displayed" else "unknown")
             .put("post_send_ui_visible", if (confirmed) true else JSONObject.NULL)
             .put("post_send_ui_detail", if (confirmed) "聊天界面气泡已显示发送内容（未确认对方终端送达回执）" else "点击发送后未能明确确认新气泡显示，结果未知（禁止盲目重发）")
@@ -1038,7 +1051,10 @@ internal object WeChatVerifiedSendOcr {
             val tapMidY = (box[1] + box[3]) / 2
             svc.dispatchNormTap(tapLeftX, tapMidY, durationMs = 70L)
             delay(650L)
-            var imeRes = svc.commitTextToFocusedInput(text)
+            fun canCommit() = !AgentRuntime.devicePaused.value && currentSinglePrimaryWinId(svc) == winId &&
+                VerifiedSendOcrPolicy.sameSession(preContact, WeChatIsolationController.engine.getActiveVerifiedContact(nowMsProvider()))
+            if (!canCommit()) return ExecResult(false, "ocr_verified", errorCode = "WINDOW_CONTEXT_CHANGED", detail = "输入前会话已改变")
+            var imeRes = svc.commitTextToFocusedInput(text, requireEmpty = true)
             if (!imeRes.optBoolean("verifiedBySurrounding", false) && ImeCommitPolicy.shouldRetryImeCommit(
                     imeRes.optBoolean("commitInvoked", false),
                     imeRes.optBoolean("committed", false),
@@ -1048,7 +1064,8 @@ internal object WeChatVerifiedSendOcr {
                 logDiag("IME session not started yet (commitInvoked=false); re-tapping input once and retrying once")
                 svc.dispatchNormTap(tapLeftX, tapMidY, durationMs = 70L)
                 delay(900L)
-                imeRes = svc.commitTextToFocusedInput(text)
+                if (!canCommit()) return ExecResult(false, "ocr_verified", errorCode = "WINDOW_CONTEXT_CHANGED", detail = "重试前会话已改变")
+                imeRes = svc.commitTextToFocusedInput(text, requireEmpty = true)
             }
             val surroundVerified = imeRes.optBoolean("verifiedBySurrounding", false)
             logDiag("IME commitToFocusedInput ok=" + imeRes.optBoolean("ok") + " surroundVerified=" + surroundVerified)
@@ -1056,7 +1073,9 @@ internal object WeChatVerifiedSendOcr {
             if (!surroundVerified) {
                 synchronized(sendStateLock) { lastVerifiedExactInput = null }
                 if (imeRes.optBoolean("commitInvoked", false) || imeRes.optBoolean("clearInvoked", false)) {
-                    val cleaned = runCatching { svc.clearFocusedInputAndVerify() }.getOrDefault(false)
+                    val cleaned = clearDraftOnlyIfProvenOwnText(
+                        svc, winId, preContact.stableContactId, preContact.serverVerificationId, text, nowMsProvider(),
+                    )
                     logDiag("IME unverified after commitInvoked=true -> cleanup cleared=" + cleaned)
                     if (svc.inspectImeVisibleForReconcile()) {
                         svc.performGlobalNamedAction("back")
@@ -1091,7 +1110,7 @@ internal object WeChatVerifiedSendOcr {
             }
             val hasSend = postScan != null && postScan.ok && postScan.hasSendButton && postScan.sendBoundsNorm != null
             val textOk = postScan != null && postScan.inputText.isNotEmpty() && (
-                VerifiedSendOcrPolicy.inputTextSufficientlyMatches(postScan.inputText, text) || surroundVerified
+                postScan.inputText == text || svc.focusedInputExactlyMatches(text)
             )
             logDiag("IME commit post-hide scan ok=${postScan?.ok} reason=${postScan?.reason} hasSend=$hasSend textOk=$textOk inputLen=${postScan?.inputText?.length}")
             if (!hasSend || !textOk) {
@@ -1170,39 +1189,17 @@ internal object WeChatVerifiedSendOcr {
 
         val reqX = action.optInt("x", -1)
         val reqY = action.optInt("y", -1)
-        val cachedPreTap = synchronized(sendStateLock) {
-            val nowTap = nowMsProvider()
-            val pt = lastPreTapScanCache
-            if (pt != null &&
-                pt.stableContactId == contact.stableContactId &&
-                pt.serverVerificationId == contact.serverVerificationId &&
-                pt.windowId == winId &&
-                nowTap >= pt.capturedAtMs && nowTap - pt.capturedAtMs <= PRE_TAP_CACHE_TTL_MS &&
-                pt.scan.ok && pt.scan.hasSendButton && pt.scan.sendBoundsNorm != null
-            ) {
-                lastPreTapScanCache = null
-                pt.scan
-            } else {
-                null
-            }
-        }
-        val scan = if (cachedPreTap != null && !svc.inspectImeVisibleForReconcile()) {
-            logDiag("pre-tap fast-path: reusing verified merged post-commit scan cache")
-            cachedPreTap
-        } else {
-            captureSingleWindow(svc, overlayGate, winId, allowIme = true) { bmp ->
-                scanBitmap(bmp, contact.displayTitle, includeBubbles = true, includeMessageBubbles = true)
-            }
+        // Always rescan the actual chat at the tap boundary, including compound RPCs.
+        val scan = captureSingleWindow(svc, overlayGate, winId, allowIme = true) { bmp ->
+            scanBitmap(bmp, contact.displayTitle, includeBubbles = true, includeMessageBubbles = true)
         }
         val cachedExact = synchronized(sendStateLock) {
             VerifiedSendOcrPolicy.validExactInputFor(
                 lastVerifiedExactInput, contact.stableContactId, contact.serverVerificationId, winId, nowMsProvider(),
             )
         }
-        val preTapTextOk = cachedExact != null && scan != null && (
-            VerifiedSendOcrPolicy.inputTextSufficientlyMatches(scan.inputText, cachedExact.text) ||
-                (cachedExact.surroundProven && scan.inputText.isNotEmpty())
-        )
+        val preTapTextOk = cachedExact != null && scan != null &&
+            (scan.inputText == cachedExact.text || svc.focusedInputExactlyMatches(cachedExact.text))
         if (scan == null || !scan.ok || !scan.hasSendButton || scan.sendBoundsNorm == null || !preTapTextOk) {
             logDiag("pre-tap scan rejected ok=${scan?.ok} reason=${scan?.reason} hasSend=${scan?.hasSendButton} inputLen=${scan?.inputText?.length} cachedExact=${cachedExact != null}")
             if (cachedExact != null) {
@@ -1240,13 +1237,6 @@ internal object WeChatVerifiedSendOcr {
         WeChatIsolationController.setPrepareFlowActive(true)
         try {
             verifyGuard()?.let { return it }
-            val leftOfCaret = svc.readFocusedLeftOfCaret()
-            if (!leftOfCaret.isNullOrEmpty() &&
-                VerifiedSendOcrPolicy.canonicalForCompare(leftOfCaret) != VerifiedSendOcrPolicy.canonicalForCompare(exactReply)
-            ) {
-                synchronized(sendStateLock) { lastVerifiedExactInput = null }
-                return ExecResult(false, "ocr_verified", errorCode = "PRE_SEND_INPUT_TEXT_MISMATCH", detail = "focused caret-left text changed before send tap")
-            }
             if (svc.inspectImeVisibleForReconcile()) {
                 val fg = svc.getVisibleAppWindowMetas().singleOrNull()
                 if (fg != null && fg.pkg == WECHAT_PACKAGE && fg.isFocused) {
@@ -1258,10 +1248,8 @@ internal object WeChatVerifiedSendOcr {
                 }
                 val rescanSendBounds = rescanAfterIme?.sendBoundsNorm
                 val rescanTextOk = rescanAfterIme != null && rescanAfterIme.ok && rescanAfterIme.hasSendButton &&
-                    rescanSendBounds != null && (
-                        VerifiedSendOcrPolicy.inputTextSufficientlyMatches(rescanAfterIme.inputText, exactReply) ||
-                            (cachedExact.surroundProven && rescanAfterIme.inputText.isNotEmpty())
-                    )
+                    rescanSendBounds != null &&
+                    (rescanAfterIme.inputText == exactReply || svc.focusedInputExactlyMatches(exactReply))
                 if (!rescanTextOk) {
                     synchronized(sendStateLock) { lastVerifiedExactInput = null }
                     return ExecResult(
@@ -1280,6 +1268,15 @@ internal object WeChatVerifiedSendOcr {
                 return ExecResult(false, "ocr_verified", errorCode = "WINDOW_CONTEXT_CHANGED", detail = "window changed immediately before tap")
             }
             verifyGuard()?.let { return it }
+
+            if (!svc.focusedInputExactlyMatches(exactReply)) {
+                synchronized(sendStateLock) { lastVerifiedExactInput = null }
+                return ExecResult(false, "ocr_verified", errorCode = "PRE_SEND_INPUT_TEXT_MISMATCH", detail = "完整输入内容不可读或已变化")
+            }
+            val live = WeChatIsolationController.engine.getActiveVerifiedContact(nowMsProvider())
+            if (AgentRuntime.devicePaused.value || !VerifiedSendOcrPolicy.sameSession(contact, live) ||
+                currentSinglePrimaryWinId(svc) != winId
+            ) return ExecResult(false, "ocr_verified", errorCode = "WINDOW_CONTEXT_CHANGED", detail = "发送前会话已改变")
 
             val baselineGroups = clusterRightBubbleGroups(activeScan.bubbleBlocks)
                 .map { VerifiedSendOcrPolicy.BubbleGroupView(it.text, it.bounds) }
@@ -1336,7 +1333,7 @@ internal object WeChatVerifiedSendOcr {
                     )
                     if (found != null) {
                         confirmedSeen = true
-                        WeChatOcrChatNavigator.recordRecentSelfReply(contact.stableContactId, exactReply)
+                        WeChatOcrChatNavigator.recordConfirmedReply(contact, exactReply)
                         synchronized(sendStateLock) {
                             confirmedBubbleCredential = VerifiedSendOcrPolicy.ConfirmedBubbleCredential(
                                 stableContactId = contact.stableContactId,
@@ -1433,29 +1430,22 @@ internal object WeChatVerifiedSendOcr {
         (r[3] * 1000 / h).coerceIn(0, 1000),
     )
 
-    private suspend fun clearDraftOnlyIfProvenOwnText(
+    internal suspend fun clearDraftOnlyIfProvenOwnText(
         svc: AgentAccessibilityService,
         expectedWinId: Int,
         expectedStableContactId: String,
         expectedServerVerificationId: String,
         expectedText: String,
         nowMs: Long,
-    ) {
-        if (expectedWinId <= 0 || expectedText.isBlank()) return
-        if (currentSinglePrimaryWinId(svc) != expectedWinId) return
-        val liveContact = WeChatIsolationController.engine.getActiveVerifiedContact(nowMs) ?: return
-        if (liveContact.windowId != expectedWinId ||
-            liveContact.stableContactId != expectedStableContactId ||
-            liveContact.serverVerificationId != expectedServerVerificationId
-        ) {
-            return
-        }
-        val left = runCatching { svc.readFocusedLeftOfCaret() }.getOrNull() ?: return
-        if (left.isBlank()) return
-        if (VerifiedSendOcrPolicy.canonicalForCompare(left) == VerifiedSendOcrPolicy.canonicalForCompare(expectedText) ||
-            VerifiedSendOcrPolicy.inputTextSufficientlyMatches(left, expectedText)
-        ) {
-            runCatching { svc.clearFocusedInputAndVerify() }
+    ): Boolean {
+        if (expectedWinId <= 0 || expectedText.isBlank() || expectedServerVerificationId.isBlank()) return false
+        val original = WeChatIsolationController.engine.getActiveVerifiedContact(nowMs) ?: return false
+        if (original.windowId != expectedWinId || original.stableContactId != expectedStableContactId ||
+            original.serverVerificationId != expectedServerVerificationId
+        ) return false
+        return svc.clearFocusedInputAndVerify(expectedText) {
+            !AgentRuntime.devicePaused.value && currentSinglePrimaryWinId(svc) == expectedWinId &&
+                VerifiedSendOcrPolicy.sameSession(original, WeChatIsolationController.engine.getActiveVerifiedContact())
         }
     }
 
@@ -1948,21 +1938,11 @@ internal object WeChatVerifiedSendOcr {
 
             override suspend fun readSurroundingLeftText(): String = svc.readFocusedLeftOfCaret().orEmpty()
 
-            override suspend fun clearInputDraft(): Boolean {
-                return runCatching {
-                    var cleared = svc.clearFocusedInputAndVerify()
-                    if (!cleared) {
-                        delay(450L)
-                        cleared = svc.clearFocusedInputAndVerify()
-                    }
-                    if (svc.inspectImeVisibleForReconcile()) {
-                        svc.performGlobalNamedAction("back")
-                        delay(500L)
-                    }
-                    WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
-                    cleared
-                }.getOrDefault(false)
-            }
+            override suspend fun clearInputDraft(draft: WeChatEsp32PinyinDraftController.StagedHardwareDraft): Boolean =
+                clearDraftOnlyIfProvenOwnText(
+                    svc, draft.windowId, draft.stableContactId, draft.serverVerificationId,
+                    draft.targetText, System.currentTimeMillis(),
+                )
 
             override suspend fun tapSendAndConfirmBubble(
                 contact: VerifiedContactSession,
@@ -1988,7 +1968,12 @@ internal object WeChatVerifiedSendOcr {
                         .put("x", sendCenterNorm.first)
                         .put("y", sendCenterNorm.second)
                         .toString()
+                    if (!preScan.ok || !preScan.hasSendButton || !svc.focusedInputExactlyMatches(expectedText) ||
+                        AgentRuntime.devicePaused.value || currentSinglePrimaryWinId(svc) != contact.windowId ||
+                        !VerifiedSendOcrPolicy.sameSession(contact, WeChatIsolationController.engine.getActiveVerifiedContact())
+                    ) return false to "PRE_SEND_INPUT_TEXT_MISMATCH"
                     val tapAck = esp32Bridge.sendCommandAndWait(tapCmd, timeoutMs = 3500L)
+                    WeChatOcrChatNavigator.recordRecentSelfReply(contact.stableContactId, expectedText)
                     val tapAckOk = !tapAck.isNullOrBlank() && !tapAck.contains("\"ok\":false")
                     if (!tapAckOk) {
                         return false to "ESP32_SEND_TAP_ACK_UNKNOWN"
@@ -2016,6 +2001,7 @@ internal object WeChatVerifiedSendOcr {
                                 expectedText,
                             )
                             if (found != null) {
+                                WeChatOcrChatNavigator.recordConfirmedReply(contact, expectedText)
                                 return true to "verified_ocr_send_tap_confirmed"
                             }
                         }

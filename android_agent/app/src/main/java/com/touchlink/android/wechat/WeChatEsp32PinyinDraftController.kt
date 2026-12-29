@@ -131,7 +131,7 @@ internal object WeChatEsp32PinyinDraftController {
         suspend fun inspectChatDraft(contact: VerifiedContactSession, hideImeFirst: Boolean): ChatDraftSnapshot
         suspend fun captureCandidateBlocks(contact: VerifiedContactSession): List<OcrLineBlock>
         suspend fun readSurroundingLeftText(): String
-        suspend fun clearInputDraft(): Boolean
+        suspend fun clearInputDraft(draft: WeChatEsp32PinyinDraftController.StagedHardwareDraft): Boolean
         fun setControlledHardwareInputActive(active: Boolean) {}
         suspend fun tapSendAndConfirmBubble(
             contact: VerifiedContactSession,

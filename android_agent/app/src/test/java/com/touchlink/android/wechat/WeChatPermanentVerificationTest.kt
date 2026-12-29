@@ -38,21 +38,48 @@ class WeChatPermanentVerificationTest {
         syncedAtMs = 10_000L,
     )
 
+    private fun resetSharedVerification() {
+        val controller = WeChatIsolationController
+        controller.installPermanentVaultStore({ null }, {})
+        controller.setPrepareFlowActive(false)
+        controller.disableLiveReception("reset")
+        controller.liveEngine.clearSwitchCheckpoints()
+        controller.liveEngine.resetSession("reset", preserveSwitchCheckpoints = false, clearHistoryScrollBlock = true)
+        controller.clearManagedProfile(settings = AgentSettings())
+        controller.engine.resetAllVerificationForManagedChange()
+        controller.engine.updateProfileProbe(ProfileProbeSnapshot())
+        controller.syncSettings(AgentSettings())
+        AgentRuntime.setDevicePaused(false)
+        AgentRuntime.setWechatVerification(false, "")
+        AgentRuntime.setWechatContactVerifyStatus("未核验联系人微信号")
+        AgentRuntime.resetUnreadReconcileDiag()
+        AgentRuntime.clearLogs()
+    }
+
+    private var wasPaused = false
+
     @Before
     fun setUp() {
-        AgentRuntime.clearLogs()
-        WeChatIsolationController.installPermanentVaultStore({ null }, {})
-        WeChatIsolationController.clearManagedProfile(settings = baseSettings)
+        wasPaused = AgentRuntime.devicePaused.value
+        resetSharedVerification()
         WeChatIsolationController.syncSettings(baseSettings)
         WeChatIsolationController.applyManagedProfile(managedProfile, baseSettings)
     }
 
     @After
     fun tearDown() {
-        WeChatIsolationController.installPermanentVaultStore({ null }, {})
-        WeChatIsolationController.disableLiveReception("teardown")
-        WeChatIsolationController.clearManagedProfile(settings = baseSettings)
-        AgentRuntime.clearLogs()
+        resetSharedVerification()
+        AgentRuntime.setDevicePaused(wasPaused)
+    }
+
+    @Test
+    fun resetClearsPreviousVaultAndManagedBinding() {
+        resetSharedVerification()
+        assertFalse(WeChatIsolationController.hasActiveManagedProfile(baseSettings.deviceId))
+        assertNull(WeChatIsolationController.engine.getActiveVerifiedContact())
+        assertNull(WeChatIsolationController.engine.exportPermanentVerificationVault())
+        assertFalse(AgentRuntime.wechatPrimaryVerified.value)
+        assertFalse(AgentRuntime.wechatContactVerified.value)
     }
 
     private fun soleWeChatWin(windowId: Int) = listOf(

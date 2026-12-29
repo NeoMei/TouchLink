@@ -229,6 +229,7 @@ class WeChatOcrChatNavigatorTest {
             visibleBubbles = screenAfterSend,
             knownAnchors = listOf("快速消息回复测试 5"),
             deliveredNormKeys = delivered1to5,
+            verifiedSentSelfReplies = listOf(screenAfterSend.last().text),
             lastDeliveredRightSelfPair = null,
             hasExplicitUnreadTrigger = false,
             unreadCountHint = 0,
@@ -284,6 +285,7 @@ class WeChatOcrChatNavigatorTest {
             visibleBubbles = screenWith8,
             knownAnchors = listOf("快遠消息回复测试 6"),
             deliveredNormKeys = noisyDelivered1to6,
+            verifiedSentSelfReplies = listOf(screenWith8.last().text),
             lastDeliveredRightSelfPair = null,
             hasExplicitUnreadTrigger = false,
             unreadCountHint = 0,
@@ -478,7 +480,7 @@ class WeChatOcrChatNavigatorTest {
             lastDeliveredRightSelfPair = null,
             hasExplicitUnreadTrigger = false,
             unreadCountHint = 0,
-            recentSelfReplies = listOf("上一条已确认发出的客服回复", "刚刚点下发送的新客服回复"),
+            verifiedSentSelfReplies = listOf("上一条已确认发出的客服回复", "刚刚点下发送的新客服回复"),
         )
         assertTrue("Expected single sandwiched customer message to be rescued, got $rescued", rescued.size == 1 && rescued.single().text == "刚在发送瞬间插进来的客户新追问")
 

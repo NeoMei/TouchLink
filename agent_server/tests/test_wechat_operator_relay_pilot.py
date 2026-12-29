@@ -3188,6 +3188,7 @@ async def test_sticky_operator_relay_routes_only_when_single_active_takeover(mon
             device_id="dev_stk",
             clone_slot="primary",
             source_msg_id="stk_1",
+            expected_sticky_handle_code="003",
             dedupe_key="op:stk_1",
             stable_contact_id="mgr_wx",
             stable_contact_id_verified=True,
