@@ -2034,11 +2034,14 @@ object LocalScreenOcrCapture {
                 t.startsWith("微信号") -> 0
                 VerifiedOperatorCommand.parse(t) != null -> 0
                 t.startsWith("绑定") -> 1
+                // Always corroborate newest bottom chat lines before older lines above so a
+                // crowded screen can never starve the latest incoming message/sticky reply past .take(10).
+                it.value.boundsNorm[1] >= 550 && it.value.boundsNorm[0] in 100..300 -> 1
                 it.value.boundsNorm[1] in 95..200 && it.value.text.length <= 10 -> 2
                 it.value.boundsNorm[1] < 460 && it.value.text.length <= 12 -> 3
                 else -> 4
             }
-        }.thenBy { it.index }).take(10)
+        }.thenByDescending { it.value.boundsNorm[1] }.thenBy { it.index }).take(12)
 
         if (candidates.isEmpty()) return blocks
         val updated = blocks.toMutableList()
@@ -2047,7 +2050,8 @@ object LocalScreenOcrCapture {
             if (source.isRecycled) break
             val orig = updated[entry.index]
             val isWxId = orig.text.trim().startsWith("微信号") || orig.text.trim().startsWith("WeChat ID")
-            val isOpCmd = VerifiedOperatorCommand.parse(orig.text) != null
+            val isOpCmd = VerifiedOperatorCommand.parse(orig.text) != null ||
+                (orig.boundsNorm[1] >= 550 && orig.boundsNorm[0] in 100..300 && orig.text.trim().length in 2..80)
             val lines = withTimeoutOrNull(1800L) {
                 recognizeContrastRowCrop(source, orig.boundsNorm, context)
             }.orEmpty()
