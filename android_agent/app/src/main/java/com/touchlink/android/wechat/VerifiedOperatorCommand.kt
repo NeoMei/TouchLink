@@ -249,9 +249,15 @@ internal object VerifiedOperatorCommand {
     }
 
     private val SYSTEM_RECEIPT_PREFIX_RE = Regex("""^\s*\[\d{1,6}\]\s*""")
-    private val TERMINAL_RECEIPT_RE = Regex("""^\s*\[\d{1,6}\]\s*(?:已接管|已交还)""")
-    private val ACTIVE_TAKEOVER_RECEIPT_RE = Regex("""^\s*\[\d{1,6}\]\s*(?:已接管|已发给|已转达|已发送|已记录)""")
-    private val CLOSED_TAKEOVER_RECEIPT_RE = Regex("""^\s*\[\d{1,6}\]\s*(?:已交还|已作废|已过期|未指定)""")
+    private val TERMINAL_RECEIPT_RE = Regex(
+        """^\s*\[\d{1,6}\]\s*(?:已接管|已交还|.*已处于.{0,12}人工接管|.*新消息|.*追问|正文已在客服微信界面显示|已受理经理回复)""",
+    )
+    private val ACTIVE_TAKEOVER_RECEIPT_RE = Regex(
+        """^\s*\[\d{1,6}\]\s*(?:已接管|.*已处于.{0,12}人工接管|.*新消息|.*追问|已受理经理回复|正文已在客服微信界面显示|已发给|已转达|已发送|已记录)""",
+    )
+    private val CLOSED_TAKEOVER_RECEIPT_RE = Regex(
+        """^\s*\[\d{1,6}\]\s*(?:已交还|已作废|已过期|尚未接管|不可交还|未指定)""",
+    )
     private val COMMAND_VERB_PREFIX_RE = Regex("""^\s*(?:接管|交还|记录|回|绑定)""")
 
     sealed interface PendingEntry {
