@@ -3873,6 +3873,7 @@ class AgentForegroundService : Service() {
     private val autoDutyWakeChannel = Channel<Unit>(Channel.CONFLATED)
     private val pendingPrimaryNotifications = ConcurrentLinkedQueue<PendingNotificationWake>()
     private val pendingOpenContactQueue = LinkedHashMap<String, com.touchlink.android.wechat.VerifiedContactSession>()
+    private val pendingOpenRetryCountByContact = ConcurrentHashMap<String, Int>()
     private val lastCustomerTailAnchor = ConcurrentHashMap<String, String>()
     @Volatile
     private var lastObservedHomeTopUnread: Int? = null
@@ -4535,6 +4536,21 @@ class AgentForegroundService : Service() {
                     },
                 )
                 autoEnteredFromPatrol = nav.ok
+                if (nav.ok) {
+                    pendingOpenRetryCountByContact.remove(targetToOpen.stableContactId)
+                } else if (!AgentRuntime.devicePaused.value) {
+                    val prevRetries = pendingOpenRetryCountByContact[targetToOpen.stableContactId] ?: 0
+                    if (prevRetries < 2) {
+                        pendingOpenRetryCountByContact[targetToOpen.stableContactId] = prevRetries + 1
+                        synchronized(pendingOpenContactQueue) {
+                            pendingOpenContactQueue.putIfAbsent(targetToOpen.stableContactId, targetToOpen)
+                        }
+                        AgentRuntime.log("AUTO_DUTY", "离屏会话跳转未就绪(${nav.errorCode})，保留队列待重试(${prevRetries + 1}/2) target=${targetToOpen.displayTitle}")
+                    } else {
+                        pendingOpenRetryCountByContact.remove(targetToOpen.stableContactId)
+                        AgentRuntime.log("AUTO_DUTY", "离屏会话跳转连续失败已达上限(${nav.errorCode}) target=${targetToOpen.displayTitle}")
+                    }
+                }
             } finally {
                 WeChatIsolationController.setPrepareFlowActive(false)
                 WeChatIsolationController.engine.revokePrepareWindowTransition()
@@ -4711,7 +4727,8 @@ class AgentForegroundService : Service() {
         }
 
         if (screen is WeChatOcrChatNavigator.PrimaryScreenKind.SearchPage ||
-            screen is WeChatOcrChatNavigator.PrimaryScreenKind.SubPage
+            screen is WeChatOcrChatNavigator.PrimaryScreenKind.SubPage ||
+            screen is WeChatOcrChatNavigator.PrimaryScreenKind.GroupChat
         ) {
             val idleAt = nonHomeIdleSinceAtMs
             val cur = System.currentTimeMillis()
@@ -4829,11 +4846,17 @@ class AgentForegroundService : Service() {
             }
 
             val trailingSelf = visibleBubbles.lastOrNull()?.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
-            val serverTail = WeChatIsolationController.knownManagedContactTails()[sid].orEmpty().trim()
-            val localAnchor = lastCustomerTailAnchor[sid].orEmpty().trim()
+            val rawServerTail = WeChatIsolationController.knownManagedContactTails()[sid].orEmpty().trim()
+            val serverTail = if (WeChatOcrChatNavigator.isMeaningfulTailAnchor(rawServerTail)) rawServerTail else ""
+            val rawLocalAnchor = lastCustomerTailAnchor[sid].orEmpty().trim()
+            val localAnchor = if (WeChatOcrChatNavigator.isMeaningfulTailAnchor(rawLocalAnchor)) rawLocalAnchor else ""
             val deliveredSet = deliveredBubbleNormsByContact.computeIfAbsent(sid) { LinkedHashSet() }
             val deliveredSnapshot = synchronized(deliveredSet) { deliveredSet.toSet() }
             val trackedPair = deliveredAfterSelfPairByContact[sid]
+            val effectiveRecentSelfReplies = (
+                WeChatOcrChatNavigator.getRecentSelfReplies(sid) +
+                    visibleBubbles.filter { it.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF }.map { it.text.trim() }
+                ).filter { it.isNotEmpty() }.distinct()
 
             val rawCandidates = if (visibleBubbles.isNotEmpty() && (richMediaHint.isNotEmpty() || !trailingSelf || deliveredSnapshot.isNotEmpty() || localAnchor.isNotEmpty() || serverTail.isNotEmpty())) {
                 WeChatOcrChatNavigator.collectNewInboundBubblesFromPrivateChat(
@@ -4843,7 +4866,7 @@ class AgentForegroundService : Service() {
                     lastDeliveredRightSelfPair = trackedPair,
                     hasExplicitUnreadTrigger = hasExplicitTrigger,
                     unreadCountHint = maxOf(1, unreadHomeCount),
-                    recentSelfReplies = WeChatOcrChatNavigator.getRecentSelfReplies(sid),
+                    recentSelfReplies = effectiveRecentSelfReplies,
                 )
             } else {
                 emptyList()

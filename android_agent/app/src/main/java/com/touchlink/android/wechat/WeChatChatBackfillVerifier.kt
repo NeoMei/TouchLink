@@ -7274,7 +7274,10 @@ object WeChatChatBackfillVerifier {
                     val maxContainerGap = maxOf(18, (minH * 0.75f).toInt()).coerceAtMost(32)
                     val leftDiff = abs(b[0] - prev.bounds[0])
                     val rightDiff = abs(b[2] - prev.bounds[2])
-                    val alignedInsideBubble = leftDiff <= 45 || (side == ChatBubbleSide.RIGHT_SELF && rightDiff <= 45)
+                    val containedInWidePrev = (prev.bounds[2] - prev.bounds[0]) >= 240 &&
+                        b[0] >= prev.bounds[0] - 20 &&
+                        b[2] <= prev.bounds[2] + 20
+                    val alignedInsideBubble = leftDiff <= 45 || (side == ChatBubbleSide.RIGHT_SELF && rightDiff <= 45) || containedInWidePrev
                     val sameContainer = hasMatchingBubbleContainer(prev, blk)
                     val cardSpanWidth = prev.bubbleBoundsNorm?.takeIf { it.size == 4 }?.let { it[2] - it[0] } ?: 0
                     val provenCardMerge = sameContainer &&
@@ -7286,11 +7289,14 @@ object WeChatChatBackfillVerifier {
                         prev.bounds[1] = minOf(prev.bounds[1], b[1])
                         prev.bounds[2] = maxOf(prev.bounds[2], b[2])
                         prev.bounds[3] = maxOf(prev.bounds[3], b[3])
-                        val mergedSecondary = if (prev.secondaryText.isNotBlank() && blk.secondaryText.isNotBlank()) {
-                            "${prev.secondaryText}\n${blk.secondaryText}"
+                        val hasAnySecondary = prev.secondaryText.isNotBlank() || blk.secondaryText.isNotBlank()
+                        val mergedSecondary = if (hasAnySecondary) {
+                            "${prev.secondaryText.ifBlank { prev.text }}\n${blk.secondaryText.ifBlank { txt }}"
                         } else {
                             ""
                         }
+                        val prevEffSecConf = if (prev.secondaryText.isNotBlank()) prev.secondaryConfidence else prev.confidence
+                        val curEffSecConf = if (blk.secondaryText.isNotBlank()) blk.secondaryConfidence else blk.confidence
                         clustered[clustered.lastIndex] = prev.copy(
                             text = "${prev.text}\n$txt",
                             anchorPrimaryText = "${prev.anchorPrimaryText}\n$anchorTxt",
@@ -7298,7 +7304,7 @@ object WeChatChatBackfillVerifier {
                             isHighConfidenceText = prev.isHighConfidenceText && hasCorroboratedTextConfidence(blk),
                             secondaryText = mergedSecondary,
                             secondaryConfidence = if (mergedSecondary.isNotEmpty()) {
-                                minOf(prev.secondaryConfidence, blk.secondaryConfidence)
+                                minOf(prevEffSecConf, curEffSecConf)
                             } else {
                                 0f
                             },

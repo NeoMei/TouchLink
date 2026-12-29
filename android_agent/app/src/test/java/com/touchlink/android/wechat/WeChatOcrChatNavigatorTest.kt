@@ -428,4 +428,70 @@ class WeChatOcrChatNavigatorTest {
         )
         assertTrue("Expected no replayed bubbles on 1-char OCR jitter, got $out", out.isEmpty())
     }
+
+    @Test
+    fun shortParenthesizedWrappedTailEchoSuppressedWhileRealShortRepliesKept() {
+        val recentSelf = listOf(
+            "已确认，表述没有问题，选项为（A）。",
+            "没问题，已经帮您记下了，好的！",
+        )
+        assertTrue(WeChatOcrChatNavigator.isLikelyWrappedSelfReplyEcho("(A)。", recentSelf))
+        assertTrue(WeChatOcrChatNavigator.isLikelyWrappedSelfReplyEcho("（A）。", recentSelf))
+        assertFalse(WeChatOcrChatNavigator.isLikelyWrappedSelfReplyEcho("好的！", recentSelf))
+        assertFalse(WeChatOcrChatNavigator.isMeaningfulTailAnchor("(A)。"))
+        assertTrue(WeChatOcrChatNavigator.isMeaningfulTailAnchor("Q"))
+        assertTrue(WeChatOcrChatNavigator.isMeaningfulTailAnchor("2"))
+        assertTrue(WeChatOcrChatNavigator.bubblesMatchFuzzy("请确认设有错別字、(A)", "清确认没有錯別字、(A)"))
+    }
+
+    @Test
+    fun homeListTopAnchorRecognizesCollapsedPinnedCountRow() {
+        val collapsedPinnedTop = listOf(
+            blk("微信(3)", 420, 55, 580, 95),
+            blk("16个置顶聊天", 180, 260, 420, 300),
+            blk("酷客", 180, 360, 320, 405),
+        )
+        assertTrue(WeChatOcrChatNavigator.hasHomeListTopAnchor(collapsedPinnedTop))
+    }
+
+    @Test
+    fun sandwichedSingleCustomerMessageBetweenVerifiedAndNewSelfBubblesIsRescued() {
+        fun item(side: WeChatChatBackfillVerifier.ChatBubbleSide, text: String, y: Int) =
+            WeChatChatBackfillVerifier.ParsedChatItem(
+                text = text,
+                side = side,
+                msgType = "text",
+                sectionTimeHint = "",
+                bounds = intArrayOf(180, y, 780, y + 40),
+                isSystemNotice = false,
+            )
+        val visible = listOf(
+            item(WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF, "上一条已确认发出的客服回复", 300),
+            item(WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND, "刚在发送瞬间插进来的客户新追问", 420),
+            item(WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF, "刚刚点下发送的新客服回复", 540),
+        )
+        // Rescued when R1 is a verified anchor / recent self reply
+        val rescued = WeChatOcrChatNavigator.collectNewInboundBubblesFromPrivateChat(
+            visibleBubbles = visible,
+            knownAnchors = listOf("上一条已确认发出的客服回复"),
+            deliveredNormKeys = emptySet(),
+            lastDeliveredRightSelfPair = null,
+            hasExplicitUnreadTrigger = false,
+            unreadCountHint = 0,
+            recentSelfReplies = listOf("上一条已确认发出的客服回复", "刚刚点下发送的新客服回复"),
+        )
+        assertTrue("Expected single sandwiched customer message to be rescued, got $rescued", rescued.size == 1 && rescued.single().text == "刚在发送瞬间插进来的客户新追问")
+
+        // Fails closed on cold start when R1 is unverified old history
+        val coldStart = WeChatOcrChatNavigator.collectNewInboundBubblesFromPrivateChat(
+            visibleBubbles = visible,
+            knownAnchors = listOf("完全无关的更早锚点"),
+            deliveredNormKeys = emptySet(),
+            lastDeliveredRightSelfPair = null,
+            hasExplicitUnreadTrigger = false,
+            unreadCountHint = 0,
+            recentSelfReplies = emptyList(),
+        )
+        assertTrue("Expected cold-start unverified history to fail closed, got $coldStart", coldStart.isEmpty())
+    }
 }
