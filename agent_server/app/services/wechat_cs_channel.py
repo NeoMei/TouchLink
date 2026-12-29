@@ -527,6 +527,47 @@ async def cancel_stale_outbound_for_binding(
     return len(rows)
 
 
+async def count_inflight_accepted_outbound_for_customer(
+    session: AsyncSession,
+    *,
+    subscription_id: str,
+    customer_name: str = "",
+    customer_id: str = "",
+) -> int:
+    from sqlalchemy import and_, func, or_
+    from app.services.wechat_operator_relay import check_duplicate_customer_name
+
+    stmt = select(func.count()).select_from(WeChatCsOutboundMessage).where(
+        WeChatCsOutboundMessage.subscription_id == subscription_id,
+        WeChatCsOutboundMessage.status == "accepted",
+    )
+    cid = (customer_id or "").strip()
+    cname = (customer_name or "").strip()
+    with session.no_autoflush:
+        if cid:
+            dup_cust = False
+            if cname:
+                dup_cust, _ = await check_duplicate_customer_name(
+                    session, subscription_id=subscription_id, customer_name=cname
+                )
+            if dup_cust or not cname:
+                stmt = stmt.where(WeChatCsOutboundMessage.customer_id == cid)
+            else:
+                stmt = stmt.where(
+                    or_(
+                        WeChatCsOutboundMessage.customer_id == cid,
+                        and_(
+                            WeChatCsOutboundMessage.customer_id == "",
+                            WeChatCsOutboundMessage.customer_name == cname,
+                        ),
+                    )
+                )
+        else:
+            stmt = stmt.where(WeChatCsOutboundMessage.customer_name == cname)
+        res = await session.execute(stmt)
+        return int(res.scalar_one() or 0)
+
+
 async def apply_customer_takeover_or_release(
     session: AsyncSession,
     *,
@@ -559,8 +600,15 @@ async def apply_customer_takeover_or_release(
         owner=eff_owner,
     )
     cancelled_cnt = 0
+    in_flight_cnt = 0
     if enabled:
         cancelled_cnt = await cancel_pending_outbound_for_customer(
+            session,
+            subscription_id=sub.id,
+            customer_name=cust.customer_name,
+            customer_id=cust.id,
+        )
+        in_flight_cnt = await count_inflight_accepted_outbound_for_customer(
             session,
             subscription_id=sub.id,
             customer_name=cust.customer_name,
@@ -573,6 +621,7 @@ async def apply_customer_takeover_or_release(
         "assigned_owner": cust.assigned_owner,
         "operator": operator,
         "cancelled_queued_count": cancelled_cnt,
+        "in_flight_accepted_count": in_flight_cnt,
     }
     if extra_meta:
         ev_meta.update(extra_meta)
@@ -669,7 +718,9 @@ async def record_device_home_patrol_clean(
     payload: dict[str, Any] | None = None,
 ) -> bool:
     raw = payload or {}
-    if raw.get("top_header_clean") is not True and raw.get("verified_contacts_clean") is not True:
+    # Require top_header_clean == True (`微信` with zero unread count) before lifting unread-reconcile protection,
+    # preventing premature clearance when unread chats sit inside collapsed `16个置顶聊天` or off-screen rows (P1-03).
+    if raw.get("top_header_clean") is not True:
         return False
     if str(raw.get("wechat_clone_slot") or "").strip().lower() != "primary" or raw.get("android_user_id") != 0:
         return False
@@ -2819,6 +2870,9 @@ async def execute_idempotent_outbound_send(
                                     outcome_verified = True
                                     run_tier2_ime = False
                                 else:
+                                    # Mark may-have-dispatched BEFORE awaiting compound RPC so mid-flight task cancellation
+                                    # or WS drop never persists `failed` (which could trigger duplicate auto-resend in SuperBots)!
+                                    tap_sent = True
                                     try:
                                         cmp_res = await ws_hub.call_rpc(
                                             dev_id,
@@ -2841,11 +2895,12 @@ async def execute_idempotent_outbound_send(
                                         run_tier2_ime = False
                                     else:
                                         cmp_dict = cmp_res if isinstance(cmp_res, dict) else {}
+                                        raw_tap_ok = cmp_dict.get("tap_send_ok")
                                         verification["input_ok"] = bool(cmp_dict.get("input_ok"))
                                         verification["pre_tap_target_verified"] = bool(cmp_dict.get("pre_tap_target_verified"))
                                         verification["pre_tap_text_verified"] = bool(cmp_dict.get("pre_tap_text_verified"))
-                                        verification["tap_send_ok"] = bool(cmp_dict.get("tap_send_ok"))
-                                        if cmp_dict.get("ok") is True and cmp_dict.get("tap_send_ok") is True:
+                                        verification["tap_send_ok"] = bool(raw_tap_ok) if isinstance(raw_tap_ok, bool) else None
+                                        if cmp_dict.get("ok") is True and raw_tap_ok is True:
                                             tap_sent = True
                                             verdict = str(cmp_dict.get("post_send_ui_verdict") or "unknown")
                                             verification["post_send_ui_verdict"] = verdict
@@ -2861,11 +2916,18 @@ async def execute_idempotent_outbound_send(
                                                 final_conf = "unknown"
                                                 err_code = str(cmp_dict.get("error_code") or "POST_SEND_VERIFY_INCONCLUSIVE")
                                                 err_detail = str(cmp_dict.get("error_detail") or "发送后未能确认新气泡上屏，结果未知（禁止盲目重发）")
-                                        else:
+                                        elif raw_tap_ok is False:
+                                            # Device explicitly confirmed it aborted BEFORE tapping Send
+                                            tap_sent = False
                                             final_status = "failed"
                                             final_conf = "failed"
                                             err_code = str(cmp_dict.get("error_code") or "VERIFIED_SEND_FAILED")
                                             err_detail = str(cmp_dict.get("error_detail") or "复合发送前校验未通过，已中止发送")
+                                        else:
+                                            final_status = "unknown"
+                                            final_conf = "unknown"
+                                            err_code = str(cmp_dict.get("error_code") or "SEND_RESULT_UNKNOWN")
+                                            err_detail = str(cmp_dict.get("error_detail") or "复合发送回执缺少明确点击状态，结果未知（禁止盲目重发）")
                                         outcome_verified = True
                                         run_tier2_ime = False
 
@@ -4874,6 +4936,7 @@ async def record_device_chat_live_event(
         is_quote_reply=bool(payload.get("is_quote_reply", False)),
         quoted_msg_id=str(payload.get("quoted_msg_id") or ""),
         quoted_sender_account=str(payload.get("quoted_sender_account") or ""),
+        expected_sticky_handle_code=str(payload.get("expected_sticky_handle_code") or "").strip(),
         deliver_receipt_to_device=bool(payload.get("deliver_receipt_to_device", True)),
         dispatcher=dispatcher,
         webhooks=webhooks,

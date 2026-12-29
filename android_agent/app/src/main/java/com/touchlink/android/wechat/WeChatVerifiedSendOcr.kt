@@ -71,8 +71,8 @@ internal object WeChatVerifiedSendOcr {
         val capturedAtMs: Long,
     )
 
-    private const val PRE_INPUT_CACHE_TTL_MS = 3_500L
-    private const val PRE_TAP_CACHE_TTL_MS = 5_000L
+    private const val PRE_INPUT_CACHE_TTL_MS = 2_500L
+    private const val PRE_TAP_CACHE_TTL_MS = 2_200L
 
     private val sendStateLock = Any()
 
@@ -651,8 +651,8 @@ internal object WeChatVerifiedSendOcr {
         // 2. Input bar geometry. Caller hides IME before verified_send_chat snapshot so input bar is in bottom band.
         val inputBox = findWhiteInputBox(bmp) ?: return SnapshotScan(false, "input_box_not_found")
         val msgBottomPx = (inputBox[1] - (h * 0.006f).toInt()).coerceAtLeast(topBottomPx + 40)
-        // Post-send verification only checks the newly appended bottom bubble; bottom 55% cleanly covers tall 5-6 line bubbles.
-        val msgTopPx = (msgBottomPx - (h * 0.55f).toInt()).coerceAtLeast(topBottomPx + 8)
+        // Post-send verification checks the newly appended bottom bubble; bottom 78% covers tall multi-line replies up to 240 chars.
+        val msgTopPx = (msgBottomPx - (h * 0.78f).toInt()).coerceAtLeast(topBottomPx + 8)
         val midLines = if (includeBubbles && includeMessageBubbles) {
             recognizeRegion(bmp, 0, msgTopPx, w, msgBottomPx, scale = 1)
         } else {
@@ -749,7 +749,9 @@ internal object WeChatVerifiedSendOcr {
                 val r = (c shr 16) and 0xFF
                 val g = (c shr 8) and 0xFF
                 val b = c and 0xFF
-                if (r in 115..185 && g >= 215 && b in 75..140 && (g - r) >= 45 && (g - b) >= 75) {
+                val isLightOutgoingGreen = r in 105..190 && g >= 185 && b in 65..145 && (g - r) >= 40 && (g - b) >= 55
+                val isDarkOutgoingGreen = g in 70..195 && r <= 95 && (g - r) >= 25 && (g - b) >= 30
+                if (isLightOutgoingGreen || isDarkOutgoingGreen) {
                     flags[gy * cols + gx] = true
                 }
             }
@@ -1097,7 +1099,14 @@ internal object WeChatVerifiedSendOcr {
                     lastVerifiedExactInput = null
                     lastPreTapScanCache = null
                 }
-                runCatching { svc.clearFocusedInputAndVerify() }
+                clearDraftOnlyIfProvenOwnText(
+                    svc = svc,
+                    expectedWinId = winId,
+                    expectedStableContactId = preContact.stableContactId,
+                    expectedServerVerificationId = preContact.serverVerificationId,
+                    expectedText = text,
+                    nowMs = nowMsProvider(),
+                )
                 return ExecResult(
                     false, "ocr_verified",
                     errorCode = INPUT_TEXT_MISMATCH,
@@ -1197,16 +1206,31 @@ internal object WeChatVerifiedSendOcr {
         if (scan == null || !scan.ok || !scan.hasSendButton || scan.sendBoundsNorm == null || !preTapTextOk) {
             logDiag("pre-tap scan rejected ok=${scan?.ok} reason=${scan?.reason} hasSend=${scan?.hasSendButton} inputLen=${scan?.inputText?.length} cachedExact=${cachedExact != null}")
             if (cachedExact != null) {
-                runCatching { svc.clearFocusedInputAndVerify() }
+                clearDraftOnlyIfProvenOwnText(
+                    svc = svc,
+                    expectedWinId = winId,
+                    expectedStableContactId = contact.stableContactId,
+                    expectedServerVerificationId = contact.serverVerificationId,
+                    expectedText = cachedExact.text,
+                    nowMs = nowMsProvider(),
+                )
             }
             return ExecResult(false, "ocr_verified", errorCode = "PRE_SEND_INPUT_TEXT_MISMATCH", detail = "pre-tap exact committed text or green send button not verified")
         }
         val exactReply = cachedExact.text
-        val sb = scan.sendBoundsNorm
-        val scx = (sb[0] + sb[2]) / 2
-        val scy = (sb[1] + sb[3]) / 2
+        var activeScan = scan
+        var sb = activeScan.sendBoundsNorm!!
+        var scx = (sb[0] + sb[2]) / 2
+        var scy = (sb[1] + sb[3]) / 2
         if (reqX in 0..1000 && reqY in 0..1000 && (abs(scx - reqX) > 45 || abs(scy - reqY) > 45)) {
-            runCatching { svc.clearFocusedInputAndVerify() }
+            clearDraftOnlyIfProvenOwnText(
+                svc = svc,
+                expectedWinId = winId,
+                expectedStableContactId = contact.stableContactId,
+                expectedServerVerificationId = contact.serverVerificationId,
+                expectedText = exactReply,
+                nowMs = nowMsProvider(),
+            )
             return ExecResult(
                 false, "ocr_verified", errorCode = "SEND_BUTTON_POSITION_CHANGED",
                 detail = "send button moved ($reqX,$reqY -> $scx,$scy)",
@@ -1229,9 +1253,35 @@ internal object WeChatVerifiedSendOcr {
                     svc.performGlobalNamedAction("back")
                     delay(700L)
                 }
+                val rescanAfterIme = captureSingleWindow(svc, overlayGate, winId, allowIme = false) { bmp ->
+                    scanBitmap(bmp, contact.displayTitle, includeBubbles = true, includeMessageBubbles = true)
+                }
+                val rescanSendBounds = rescanAfterIme?.sendBoundsNorm
+                val rescanTextOk = rescanAfterIme != null && rescanAfterIme.ok && rescanAfterIme.hasSendButton &&
+                    rescanSendBounds != null && (
+                        VerifiedSendOcrPolicy.inputTextSufficientlyMatches(rescanAfterIme.inputText, exactReply) ||
+                            (cachedExact.surroundProven && rescanAfterIme.inputText.isNotEmpty())
+                    )
+                if (!rescanTextOk) {
+                    synchronized(sendStateLock) { lastVerifiedExactInput = null }
+                    return ExecResult(
+                        false, "ocr_verified",
+                        errorCode = "PRE_SEND_INPUT_TEXT_MISMATCH",
+                        detail = "post-IME-hide send button or input text re-verification failed",
+                    )
+                }
+                val verifiedRescan = rescanAfterIme!!
+                activeScan = verifiedRescan
+                sb = rescanSendBounds!!
+                scx = (sb[0] + sb[2]) / 2
+                scy = (sb[1] + sb[3]) / 2
             }
+            if (currentSinglePrimaryWinId(svc) != winId) {
+                return ExecResult(false, "ocr_verified", errorCode = "WINDOW_CONTEXT_CHANGED", detail = "window changed immediately before tap")
+            }
+            verifyGuard()?.let { return it }
 
-            val baselineGroups = clusterRightBubbleGroups(scan.bubbleBlocks)
+            val baselineGroups = clusterRightBubbleGroups(activeScan.bubbleBlocks)
                 .map { VerifiedSendOcrPolicy.BubbleGroupView(it.text, it.bounds) }
                 .filter { VerifiedSendOcrPolicy.isRightBubbleGroup(it.bounds) }
                 .sortedBy { it.bounds[3] }
@@ -1383,6 +1433,32 @@ internal object WeChatVerifiedSendOcr {
         (r[3] * 1000 / h).coerceIn(0, 1000),
     )
 
+    private suspend fun clearDraftOnlyIfProvenOwnText(
+        svc: AgentAccessibilityService,
+        expectedWinId: Int,
+        expectedStableContactId: String,
+        expectedServerVerificationId: String,
+        expectedText: String,
+        nowMs: Long,
+    ) {
+        if (expectedWinId <= 0 || expectedText.isBlank()) return
+        if (currentSinglePrimaryWinId(svc) != expectedWinId) return
+        val liveContact = WeChatIsolationController.engine.getActiveVerifiedContact(nowMs) ?: return
+        if (liveContact.windowId != expectedWinId ||
+            liveContact.stableContactId != expectedStableContactId ||
+            liveContact.serverVerificationId != expectedServerVerificationId
+        ) {
+            return
+        }
+        val left = runCatching { svc.readFocusedLeftOfCaret() }.getOrNull() ?: return
+        if (left.isBlank()) return
+        if (VerifiedSendOcrPolicy.canonicalForCompare(left) == VerifiedSendOcrPolicy.canonicalForCompare(expectedText) ||
+            VerifiedSendOcrPolicy.inputTextSufficientlyMatches(left, expectedText)
+        ) {
+            runCatching { svc.clearFocusedInputAndVerify() }
+        }
+    }
+
     private fun isNearWhite(c: Int): Boolean {
         val r = (c shr 16) and 0xFF
         val g = (c shr 8) and 0xFF
@@ -1390,25 +1466,41 @@ internal object WeChatVerifiedSendOcr {
         return r >= 253 && g >= 253 && b >= 253
     }
 
-    private fun findWhiteInputBox(bmp: Bitmap): IntArray? {
+    private fun isDarkInputBoxFill(c: Int): Boolean {
+        val r = (c shr 16) and 0xFF
+        val g = (c shr 8) and 0xFF
+        val b = c and 0xFF
+        return r in 38..64 && abs(r - g) <= 6 && abs(g - b) <= 6
+    }
+
+    private fun isDarkInputBarSurrounding(c: Int): Boolean {
+        val r = (c shr 16) and 0xFF
+        val g = (c shr 8) and 0xFF
+        val b = c and 0xFF
+        return maxOf(r, maxOf(g, b)) <= 34
+    }
+
+    private fun findInputBoxWithPredicates(
+        bmp: Bitmap,
+        isBoxInterior: (Int) -> Boolean,
+        isBoxExterior: (Int) -> Boolean,
+    ): IntArray? {
         val w = bmp.width
         val h = bmp.height
         val minY = (h * 0.62f).toInt()
         val maxY = (h * 0.985f).toInt()
-        // WeChat chat input box interior is pure #FFFFFF (255), whereas the surrounding bottom bar is #F7F7F7 (247)
-        // and message bubbles above are white too. Anchor on left border (x in 0.105..0.14w, white after non-white)
-        // and right border (x in 0.68..0.795w, white before non-white 247 bar), so text strokes inside never break it.
+        // Support standard AND large-font WeChat layouts (right edge down to ~0.60w when Send button expands).
         data class RowEdge(val y: Int, val left: Int, val right: Int)
         val edges = ArrayList<RowEdge>()
         var y = minY
         while (y < maxY) {
             var left = -1
-            var lx = (w * 0.105f).toInt()
-            val lxEnd = (w * 0.14f).toInt()
+            var lx = (w * 0.095f).toInt().coerceAtLeast(2)
+            val lxEnd = (w * 0.16f).toInt()
             while (lx < lxEnd) {
-                if (isNearWhite(bmp.getPixel(lx, y)) &&
-                    !isNearWhite(bmp.getPixel(lx - 2, y)) &&
-                    isNearWhite(bmp.getPixel((lx + 8).coerceAtMost(w - 1), y))
+                if (isBoxInterior(bmp.getPixel(lx, y)) &&
+                    isBoxExterior(bmp.getPixel(lx - 2, y)) &&
+                    isBoxInterior(bmp.getPixel((lx + 8).coerceAtMost(w - 1), y))
                 ) {
                     left = lx
                     break
@@ -1417,19 +1509,19 @@ internal object WeChatVerifiedSendOcr {
             }
             if (left >= 0) {
                 var right = -1
-                var rx = (w * 0.795f).toInt()
-                val rxEnd = (w * 0.68f).toInt()
+                var rx = (w * 0.825f).toInt().coerceAtMost(w - 3)
+                val rxEnd = (w * 0.58f).toInt()
                 while (rx > rxEnd) {
-                    if (isNearWhite(bmp.getPixel(rx, y)) &&
-                        !isNearWhite(bmp.getPixel((rx + 2).coerceAtMost(w - 1), y)) &&
-                        isNearWhite(bmp.getPixel((rx - 8).coerceAtLeast(0), y))
+                    if (isBoxInterior(bmp.getPixel(rx, y)) &&
+                        isBoxExterior(bmp.getPixel((rx + 2).coerceAtMost(w - 1), y)) &&
+                        isBoxInterior(bmp.getPixel((rx - 8).coerceAtLeast(0), y))
                     ) {
                         right = rx
                         break
                     }
                     rx--
                 }
-                if (right > left && (right - left) >= (w * 0.58f).toInt()) {
+                if (right > left && (right - left) >= (w * 0.46f).toInt()) {
                     edges.add(RowEdge(y, left, right))
                 }
             }
@@ -1445,7 +1537,7 @@ internal object WeChatVerifiedSendOcr {
                 lastRun.add(e)
             }
         }
-        val validRuns = runs.filter { it.last().y - it.first().y >= 44 }
+        val validRuns = runs.filter { it.last().y - it.first().y >= 40 }
         if (validRuns.isEmpty()) return null
         val run = validRuns.last()
         val lefts = run.map { it.left }.sorted()
@@ -1454,8 +1546,20 @@ internal object WeChatVerifiedSendOcr {
         val x2 = rights[rights.size / 2]
         val y1 = run.first().y
         val y2 = run.last().y
-        if (x2 - x1 < w * 0.55f) return null
+        if (x2 - x1 < w * 0.45f) return null
         return intArrayOf(x1, y1, x2, y2)
+    }
+
+    private fun findWhiteInputBox(bmp: Bitmap): IntArray? {
+        return findInputBoxWithPredicates(
+            bmp = bmp,
+            isBoxInterior = { isNearWhite(it) },
+            isBoxExterior = { !isNearWhite(it) },
+        ) ?: findInputBoxWithPredicates(
+            bmp = bmp,
+            isBoxInterior = { isDarkInputBoxFill(it) },
+            isBoxExterior = { isDarkInputBarSurrounding(it) },
+        )
     }
 
     private suspend fun readInputBoxText(bmp: Bitmap, textRoiPx: IntArray, bottomLines: List<OcrLineBlock>): String {
@@ -1466,7 +1570,10 @@ internal object WeChatVerifiedSendOcr {
         val y1 = textRoiPx[1].coerceIn(0, h - 1)
         val y2 = textRoiPx[3].coerceIn(y1 + 1, h)
 
-        // Dark-pixel evidence (real typed text is near-black #191919 ~ gray 25, cursor line is thin <4px wide)
+        // Ink-pixel evidence (light mode: near-black #191919 <95 on #FFFFFF; dark mode: light ink >140 on #2C2C2C)
+        val cornerSample = bmp.getPixel((x1 + 2).coerceAtMost(w - 1), (y1 + 2).coerceAtMost(h - 1))
+        val cornerGray = (((cornerSample shr 16) and 0xFF) + ((cornerSample shr 8) and 0xFF) + (cornerSample and 0xFF)) / 3
+        val isDarkBox = cornerGray < 90
         var darkPixels = 0
         var darkCols = 0
         for (x in x1 until x2 step 2) {
@@ -1474,7 +1581,8 @@ internal object WeChatVerifiedSendOcr {
             for (y in y1 until y2) {
                 val c = bmp.getPixel(x, y)
                 val g = (((c shr 16) and 0xFF) + ((c shr 8) and 0xFF) + (c and 0xFF)) / 3
-                if (g < 95) {
+                val isInk = if (isDarkBox) g > 140 else g < 95
+                if (isInk) {
                     darkPixels++
                     colDark++
                 }

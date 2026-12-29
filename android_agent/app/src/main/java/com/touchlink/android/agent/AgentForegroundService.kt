@@ -3306,16 +3306,17 @@ class AgentForegroundService : Service() {
         if (dedupeKey in submittedOperatorDedupeKeys) {
             return reject("DUPLICATE_OPERATOR_COMMAND", "该条经理指令已自动执行过")
         }
+        val expectedStickyHandle = (pendingEntry as? VerifiedOperatorCommand.PendingEntry.StickyReply)
+            ?.expectedHandleCode
+            .orEmpty()
+            .trim()
         val verifiedMsg = msg.copy(
             contentText = canonicalOut,
             sourceMsgId = "op_$idHash",
             dedupeKey = dedupeKey,
+            expectedStickyHandleCode = expectedStickyHandle,
         )
         if (!operatorActionInFlight.compareAndSet(false, true)) return
-        if (!rememberSubmittedOperatorDedupeKey(dedupeKey)) {
-            operatorActionInFlight.set(false)
-            return
-        }
         stagedOperatorCommand.set(null)
         pendingOperatorReply.set(null)
         floatingBall.clearOperatorActionPrompt()
@@ -3329,13 +3330,17 @@ class AgentForegroundService : Service() {
         }
         val logHandle = when (pendingEntry) {
             is VerifiedOperatorCommand.PendingEntry.Command -> pendingEntry.parsed.handleCode
-            is VerifiedOperatorCommand.PendingEntry.StickyReply -> "auto"
+            is VerifiedOperatorCommand.PendingEntry.StickyReply -> expectedStickyHandle.ifEmpty { "auto" }
         }
         AgentRuntime.log("RELAY", "auto-executing manager command kind=$logKind handle=$logHandle rescued=$usedSecondaryRescue")
         reportOperatorOverlay("正在自动执行经理指令", summary)
         scope.launch {
             try {
-                val outcome = submitOperatorCommandResult(verifiedMsg, notifyManager = true)
+                val outcome = submitOperatorCommandResult(
+                    msg = verifiedMsg,
+                    notifyManager = true,
+                    dedupeKeyToRememberOnDeliveredOrUnknown = dedupeKey,
+                )
                 reportOperatorOverlay(outcome.first, outcome.second)
             } finally {
                 operatorActionInFlight.set(false)
@@ -3562,13 +3567,23 @@ class AgentForegroundService : Service() {
     private suspend fun submitOperatorCommandResult(
         msg: com.touchlink.android.wechat.LiveInboundMessage,
         notifyManager: Boolean,
+        dedupeKeyToRememberOnDeliveredOrUnknown: String = "",
     ): Pair<String, String> {
+        var wsDispatched = false
         return try {
+            if (AgentRuntime.wsState.value != WsConnState.REGISTERED) {
+                return "经理指令待重连" to "当前未连接服务端，将在重连后重新识别提交"
+            }
+            wsDispatched = true
             val ack = wsClient.pushEventWithAck(
                 "WECHAT_CHAT_LIVE",
                 msg.toWirePayload().put("deliver_receipt_to_device", notifyManager),
                 timeoutMs = 25_000L,
             )
+            // Server received and responded to this dedupeKey (whether accepted or deterministically rejected)
+            if (dedupeKeyToRememberOnDeliveredOrUnknown.isNotBlank()) {
+                rememberSubmittedOperatorDedupeKey(dedupeKeyToRememberOnDeliveredOrUnknown)
+            }
             val accepted = ack.optBoolean("accepted", ack.optBoolean("ok", false))
             val errCode = ack.optString("error_code", "").trim()
             val notifStatus = ack.optString("notification_status", "").trim()
@@ -3587,6 +3602,10 @@ class AgentForegroundService : Service() {
             }
         } catch (e: Exception) {
             AgentRuntime.log("RELAY", "command outcome unknown " + e.javaClass.simpleName)
+            if (wsDispatched && dedupeKeyToRememberOnDeliveredOrUnknown.isNotBlank() && e !is IllegalStateException) {
+                // Frame was dispatched over an active WS session before timeout: fail closed against blind duplicate replay
+                rememberSubmittedOperatorDedupeKey(dedupeKeyToRememberOnDeliveredOrUnknown)
+            }
             if (e is CancellationException) throw e
             "指令结果未知（禁重发）" to "等待服务端回执超时，请先核对工作台与微信界面，勿盲目重发"
         }
@@ -4520,40 +4539,58 @@ class AgentForegroundService : Service() {
                 null
             }
         var autoEnteredFromPatrol = false
-        if (targetToOpen != null && !rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
-            if (soleMeta == null) {
-                WeChatOcrChatNavigator.launchPrimaryWeChatHome(this)
-                delay(750L)
-            }
-            try {
-                WeChatIsolationController.setPrepareFlowActive(true)
-                val nav = WeChatOcrChatNavigator.ensureInTargetPrivateChat(
-                    svc = svc,
-                    targetDisplayName = targetToOpen.displayTitle,
-                    targetStableContactId = targetToOpen.stableContactId,
-                    checkStop = {
-                        if (rpcDispatcher.isBusy() || AgentRuntime.devicePaused.value) "BUSY" else null
-                    },
-                )
-                autoEnteredFromPatrol = nav.ok
-                if (nav.ok) {
-                    pendingOpenRetryCountByContact.remove(targetToOpen.stableContactId)
-                } else if (!AgentRuntime.devicePaused.value) {
-                    val prevRetries = pendingOpenRetryCountByContact[targetToOpen.stableContactId] ?: 0
-                    if (prevRetries < 2) {
-                        pendingOpenRetryCountByContact[targetToOpen.stableContactId] = prevRetries + 1
+        if (targetToOpen != null) {
+            if (rpcDispatcher.isBusy() || WeChatIsolationController.isPrepareFlowActive() || svc.getVisibleAppWindowMetas().size > 1) {
+                // Re-queue without consuming retry budget when preempted by RPC or system/call dialog overlay
+                synchronized(pendingOpenContactQueue) {
+                    pendingOpenContactQueue.putIfAbsent(targetToOpen.stableContactId, targetToOpen)
+                }
+            } else {
+                if (soleMeta == null) {
+                    WeChatOcrChatNavigator.launchPrimaryWeChatHome(this)
+                    delay(750L)
+                }
+                var navCompleted = false
+                try {
+                    WeChatIsolationController.setPrepareFlowActive(true)
+                    val nav = WeChatOcrChatNavigator.ensureInTargetPrivateChat(
+                        svc = svc,
+                        targetDisplayName = targetToOpen.displayTitle,
+                        targetStableContactId = targetToOpen.stableContactId,
+                        checkStop = {
+                            if (rpcDispatcher.isBusy() || AgentRuntime.devicePaused.value) "BUSY" else null
+                        },
+                    )
+                    navCompleted = true
+                    autoEnteredFromPatrol = nav.ok
+                    if (nav.ok) {
+                        pendingOpenRetryCountByContact.remove(targetToOpen.stableContactId)
+                    } else if (!AgentRuntime.devicePaused.value) {
+                        val prevRetries = pendingOpenRetryCountByContact[targetToOpen.stableContactId] ?: 0
+                        if (nav.errorCode == "BUSY") {
+                            synchronized(pendingOpenContactQueue) {
+                                pendingOpenContactQueue.putIfAbsent(targetToOpen.stableContactId, targetToOpen)
+                            }
+                        } else if (prevRetries < 2) {
+                            pendingOpenRetryCountByContact[targetToOpen.stableContactId] = prevRetries + 1
+                            synchronized(pendingOpenContactQueue) {
+                                pendingOpenContactQueue.putIfAbsent(targetToOpen.stableContactId, targetToOpen)
+                            }
+                            AgentRuntime.log("AUTO_DUTY", "离屏会话跳转未就绪(${nav.errorCode})，保留队列待重试(${prevRetries + 1}/2) target=${targetToOpen.displayTitle}")
+                        } else {
+                            pendingOpenRetryCountByContact.remove(targetToOpen.stableContactId)
+                            AgentRuntime.log("AUTO_DUTY", "离屏会话跳转连续失败已达上限(${nav.errorCode}) target=${targetToOpen.displayTitle}")
+                        }
+                    }
+                } finally {
+                    if (!navCompleted && !AgentRuntime.devicePaused.value) {
                         synchronized(pendingOpenContactQueue) {
                             pendingOpenContactQueue.putIfAbsent(targetToOpen.stableContactId, targetToOpen)
                         }
-                        AgentRuntime.log("AUTO_DUTY", "离屏会话跳转未就绪(${nav.errorCode})，保留队列待重试(${prevRetries + 1}/2) target=${targetToOpen.displayTitle}")
-                    } else {
-                        pendingOpenRetryCountByContact.remove(targetToOpen.stableContactId)
-                        AgentRuntime.log("AUTO_DUTY", "离屏会话跳转连续失败已达上限(${nav.errorCode}) target=${targetToOpen.displayTitle}")
                     }
+                    WeChatIsolationController.setPrepareFlowActive(false)
+                    WeChatIsolationController.engine.revokePrepareWindowTransition()
                 }
-            } finally {
-                WeChatIsolationController.setPrepareFlowActive(false)
-                WeChatIsolationController.engine.revokePrepareWindowTransition()
             }
         }
 
@@ -4623,8 +4660,8 @@ class AgentForegroundService : Service() {
             )
             if (hit != null && !rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
                 homeUnreadJumpHopsRemaining = 0
-                if (!hasReportedCleanSinceConnect.get()) {
-                    pushHomeCleanIfApplicable(frame, true, true)
+                if (!hasReportedCleanSinceConnect.get() && frame.topHeaderCleanZeroUnread) {
+                    pushHomeCleanIfApplicable(frame, true, false)
                 }
                 val knownTail = serverTails[hit.contact.stableContactId].orEmpty().trim()
                 if (knownTail.isNotEmpty() && lastCustomerTailAnchor[hit.contact.stableContactId].isNullOrBlank()) {
@@ -4661,7 +4698,8 @@ class AgentForegroundService : Service() {
                     autoEnteredFromPatrol = true
                 }
             } else {
-                pushHomeCleanIfApplicable(frame, false, true)
+                // Only report clean when topHeaderCleanZeroUnread is genuinely true (never prematurely clear needs_unread_reconcile while unread > 0 or inside collapsed pinned chats)
+                pushHomeCleanIfApplicable(frame, false, frame.topHeaderCleanZeroUnread)
                 val patrolNow = System.currentTimeMillis()
                 val topUnread = WeChatOcrChatNavigator.parseTopWeChatUnreadCount(frame.blocks)
                 val prevTopUnread = lastObservedHomeTopUnread
@@ -4736,14 +4774,29 @@ class AgentForegroundService : Service() {
                 nonHomeIdleSinceAtMs = cur
             } else if (cur - idleAt >= 4_000L && !rpcDispatcher.isBusyOrRecentlyActive(5_500L)) {
                 nonHomeIdleSinceAtMs = 0L
-                if (svc.inspectImeVisibleForReconcile()) {
+                if (svc.inspectImeVisibleForReconcile() &&
+                    WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId == frame.windowId
+                ) {
                     svc.performGlobalNamedAction("back")
                     delay(500L)
                 }
-                WeChatIsolationController.engine.authorizePrepareWindowTransition(frame.windowId)
-                svc.performGlobalNamedAction("back")
-                delay(650L)
-                WeChatIsolationController.engine.revokePrepareWindowTransition()
+                val afterImeFrame = if (!rpcDispatcher.isBusy()) {
+                    WeChatOcrChatNavigator.captureSilentPrimaryWindowOcr(svc)
+                } else {
+                    null
+                }
+                val afterImeKind = afterImeFrame?.let { WeChatOcrChatNavigator.classifyScreen(it) }
+                if (afterImeFrame != null &&
+                    !rpcDispatcher.isBusy() &&
+                    (afterImeKind is WeChatOcrChatNavigator.PrimaryScreenKind.SearchPage ||
+                        afterImeKind is WeChatOcrChatNavigator.PrimaryScreenKind.SubPage ||
+                        afterImeKind is WeChatOcrChatNavigator.PrimaryScreenKind.GroupChat)
+                ) {
+                    WeChatIsolationController.engine.authorizePrepareWindowTransition(afterImeFrame.windowId)
+                    svc.performGlobalNamedAction("back")
+                    delay(650L)
+                    WeChatIsolationController.engine.revokePrepareWindowTransition()
+                }
                 lastPrivateChatAutoOcrAtMs = 0L
             }
             return
@@ -4853,8 +4906,9 @@ class AgentForegroundService : Service() {
             val deliveredSet = deliveredBubbleNormsByContact.computeIfAbsent(sid) { LinkedHashSet() }
             val deliveredSnapshot = synchronized(deliveredSet) { deliveredSet.toSet() }
             val trackedPair = deliveredAfterSelfPairByContact[sid]
+            val verifiedSentReplies = WeChatOcrChatNavigator.getRecentSelfReplies(sid)
             val effectiveRecentSelfReplies = (
-                WeChatOcrChatNavigator.getRecentSelfReplies(sid) +
+                verifiedSentReplies +
                     visibleBubbles.filter { it.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF }.map { it.text.trim() }
                 ).filter { it.isNotEmpty() }.distinct()
 
@@ -4867,21 +4921,26 @@ class AgentForegroundService : Service() {
                     hasExplicitUnreadTrigger = hasExplicitTrigger,
                     unreadCountHint = maxOf(1, unreadHomeCount),
                     recentSelfReplies = effectiveRecentSelfReplies,
+                    verifiedSentSelfReplies = verifiedSentReplies,
                 )
             } else {
                 emptyList()
             }
 
             // When the latest bubble on screen is our own sent reply (RIGHT_SELF), no rich-media trigger arrived,
-            // and no sandwiched unseen customer bubbles sit above it, record it as the latest anchor so follow-ups are caught in 2s!
+            // and no sandwiched unseen customer bubbles sit above it, record it as the latest anchor ONLY if it was
+            // actually sent in this session (or no prior anchor existed yet), never promoting passive screen history!
             if (richMediaHint.isEmpty() && trailingSelf && rawCandidates.isEmpty()) {
                 val selfTail = visibleBubbles.last().text.trim()
-                if (selfTail.isNotEmpty()) {
+                val selfTailWasSentLive = verifiedSentReplies.any { WeChatOcrChatNavigator.bubblesMatchFuzzy(selfTail, it) }
+                if (selfTail.isNotEmpty() && (selfTailWasSentLive || (localAnchor.isEmpty() && serverTail.isEmpty()))) {
                     lastCustomerTailAnchor[sid] = selfTail
-                    val selfKey = WeChatOcrChatNavigator.normalizeBubbleKey(selfTail).take(48)
-                    val prevPair = deliveredAfterSelfPairByContact[sid]
-                    if (prevPair == null || prevPair.first != selfKey) {
-                        deliveredAfterSelfPairByContact[sid] = selfKey to 0
+                    if (selfTailWasSentLive) {
+                        val selfKey = WeChatOcrChatNavigator.normalizeBubbleKey(selfTail).take(48)
+                        val prevPair = deliveredAfterSelfPairByContact[sid]
+                        if (prevPair == null || prevPair.first != selfKey) {
+                            deliveredAfterSelfPairByContact[sid] = selfKey to 0
+                        }
                     }
                 }
                 val idleAt = nonHomeIdleSinceAtMs
@@ -4976,7 +5035,8 @@ class AgentForegroundService : Service() {
                 if (!rpcDispatcher.isBusy()) {
                     val homeAfter = WeChatOcrChatNavigator.captureSilentPrimaryWindowOcr(svc)
                     if (homeAfter != null &&
-                        WeChatOcrChatNavigator.classifyScreen(homeAfter) is WeChatOcrChatNavigator.PrimaryScreenKind.HomeList
+                        WeChatOcrChatNavigator.classifyScreen(homeAfter) is WeChatOcrChatNavigator.PrimaryScreenKind.HomeList &&
+                        homeAfter.topHeaderCleanZeroUnread
                     ) {
                         pushHomeCleanIfApplicable(homeAfter, true, true)
                     }
@@ -5041,6 +5101,13 @@ class AgentForegroundService : Service() {
                         "AUTO_DUTY",
                         "已实时上报客户新消息 target=${activeContact.displayTitle} occ=${cand.occurrenceAfterRightSelf} len=${cand.text.length}",
                     )
+                } else {
+                    // Preserve strict per-contact ACK cursor order: never advance past an unconfirmed earlier bubble (P1-02)
+                    AgentRuntime.log(
+                        "AUTO_DUTY",
+                        "客户消息上报未获确认，暂停推进后续游标待下一轮重投 target=${activeContact.displayTitle} occ=${cand.occurrenceAfterRightSelf}",
+                    )
+                    break
                 }
             }
 

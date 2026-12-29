@@ -4748,14 +4748,17 @@ class AgentAccessibilityService : AccessibilityService() {
 
         return@withContext try {
             val beforeSlice = readFocusedSurroundingSliceOrNull(16384, 16384)
-            val beforeLeftLen = beforeSlice?.leftOfCaret?.length ?: 0
-            val beforeRightLen = beforeSlice?.rightOfCaret?.length ?: 0
+                ?: return@withContext false
+            val beforeLeftLen = beforeSlice.leftOfCaret.length
+            val beforeRightLen = beforeSlice.rightOfCaret.length
             if (!sliceIsEmpty(beforeSlice)) {
-                // 1) Delete exact surrounding character counts around cursor (works regardless of offset convention).
-                val delBefore = (if (beforeSlice != null) beforeLeftLen else 8192).coerceAtLeast(1).coerceAtMost(16384)
-                val delAfter = (if (beforeSlice != null) beforeRightLen else 8192).coerceAtLeast(1).coerceAtMost(16384)
-                runCatching { conn.deleteSurroundingText(delBefore, delAfter) }
-                delay(250L)
+                // 1) Delete exact surrounding character counts around cursor (never blindly delete 8192 when unreadable).
+                val delBefore = beforeLeftLen.coerceIn(0, 16384)
+                val delAfter = beforeRightLen.coerceIn(0, 16384)
+                if (delBefore > 0 || delAfter > 0) {
+                    runCatching { conn.deleteSurroundingText(delBefore, delAfter) }
+                    delay(250L)
+                }
 
                 // 2) Verify; if still non-empty, move caret to HOME and delete forward via IME key events.
                 val mid = readFocusedSurroundingSliceOrNull(16384, 16384)

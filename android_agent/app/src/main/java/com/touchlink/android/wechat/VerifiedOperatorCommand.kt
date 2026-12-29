@@ -72,12 +72,32 @@ internal object VerifiedOperatorCommand {
     fun digest(text: String): String = MessageDigest.getInstance("SHA-256")
         .digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 
+    internal fun normalizeOperatorCommandInput(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        for (ch in raw) {
+            when (ch) {
+                in '０'..'９' -> sb.append(('0'.code + (ch.code - '０'.code)).toChar())
+                '［' -> sb.append('[')
+                '］' -> sb.append(']')
+                '還' -> sb.append('还')
+                '錄', '録' -> sb.append('录')
+                '記' -> sb.append('记')
+                '紀' -> sb.append('纪')
+                '綁' -> sb.append('绑')
+                '頁' -> sb.append('页')
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
     // OCR may omit the spaces separating Chinese command words and the short code.
     // Never guess digits, punctuation, or the reply body.
     fun parse(text: String): ParsedCommand? {
-        val t = text.trim()
-        if (t.isEmpty() || t.any { it.isISOControl() }) return null
-        Regex("""(接管|交还) *(\d{1,6})[\s。.！!]*""").matchEntire(t)?.let { m ->
+        val rawTrimmed = text.trim()
+        if (rawTrimmed.isEmpty() || rawTrimmed.any { it.isISOControl() }) return null
+        val norm = normalizeOperatorCommandInput(rawTrimmed)
+        Regex("""(接管|交还)[\s\u3000]*(\d{1,6})[\s\u3000。.！!]*""").matchEntire(norm)?.let { m ->
             val verb = m.groupValues[1]
             val code = m.groupValues[2]
             val kind = if (verb == "接管") Kind.TAKEOVER else Kind.RELEASE
@@ -87,7 +107,7 @@ internal object VerifiedOperatorCommand {
                 canonicalText = "$verb $code",
             )
         }
-        Regex("""记录 *(\d{1,6})(?: +(?:第)?(\d{1,4})页?)?[\s。.！!]*""").matchEntire(t)?.let { m ->
+        Regex("""(?:记录|纪录)[\s\u3000]*(\d{1,6})(?:[\s\u3000]+(?:第)?(\d{1,4})页?)?[\s\u3000。.！!]*""").matchEntire(norm)?.let { m ->
             val code = m.groupValues[1]
             val rawPage = m.groupValues[2]
             val pageNum = if (rawPage.isEmpty()) 1 else rawPage.toIntOrNull()?.takeIf { it >= 1 } ?: return null
@@ -99,8 +119,9 @@ internal object VerifiedOperatorCommand {
                 page = pageNum,
             )
         }
-        Regex("""回 *(\d{1,6})(?:[ \u3000]*[,，:：、][ \u3000]*| +|(?=[一-鿿]))(.{1,160})""").matchEntire(t)?.let { m ->
-            val code = m.groupValues[1]
+        // Extract replyBody from original rawTrimmed so Traditional/full-width chars inside customer reply body stay intact!
+        Regex("""回[\s\u3000]*([0-9０-９]{1,6})(?:[ \u3000]*[,，:：、][ \u3000]*| +|(?=[一-鿿]))(.{1,160})""").matchEntire(rawTrimmed)?.let { m ->
+            val code = normalizeOperatorCommandInput(m.groupValues[1])
             val body = m.groupValues[2]
             return ParsedCommand(
                 kind = Kind.REPLY,
@@ -248,17 +269,28 @@ internal object VerifiedOperatorCommand {
         )
     }
 
-    private val SYSTEM_RECEIPT_PREFIX_RE = Regex("""^\s*\[\d{1,6}\]\s*""")
-    private val TERMINAL_RECEIPT_RE = Regex(
-        """^\s*\[\d{1,6}\]\s*(?:已接管|已交还|.*已处于.{0,12}人工接管|.*新消息|.*追问|正文已在客服微信界面显示|已受理经理回复)""",
+    private val SYSTEM_RECEIPT_PREFIX_RE = Regex("""^\s*\[(\d{1,6})\]\s*""")
+    // Session lifecycle boundary receipts stop ALL backward scanning (preventing replay of historical 接管/交还 above session start/end).
+    private val SESSION_BOUNDARY_RECEIPT_RE = Regex(
+        """^\s*\[\d{1,6}\]\s*(?:已接管|已交还|已作废|已过期|尚未接管|不可交还|未指定|.*已处于.{0,12}人工接管)""",
+    )
+    // Mid-session receipts (customer follow-ups or reply delivery receipts) bound bare-text StickyReply
+    // so an already-receipted reply is not re-sent, while still allowing explicit commands (`交还 003` / `记录 003`)
+    // typed just before a late delivery receipt arrived to be scanned and executed!
+    private val MID_SESSION_RECEIPT_RE = Regex(
+        """^\s*\[\d{1,6}\]\s*(?:.*新消息|.*追问|正文已在客服微信界面显示|已受理经理回复|已发给|已转达|已发送|已记录)""",
     )
     private val ACTIVE_TAKEOVER_RECEIPT_RE = Regex(
-        """^\s*\[\d{1,6}\]\s*(?:已接管|.*已处于.{0,12}人工接管|.*新消息|.*追问|已受理经理回复|正文已在客服微信界面显示|已发给|已转达|已发送|已记录)""",
+        """^\s*\[(\d{1,6})\]\s*(?:已接管|.*已处于.{0,12}人工接管|.*新消息|.*追问|已受理经理回复|正文已在客服微信界面显示|已发给|已转达|已发送|已记录)""",
     )
     private val CLOSED_TAKEOVER_RECEIPT_RE = Regex(
         """^\s*\[\d{1,6}\]\s*(?:已交还|已作废|已过期|尚未接管|不可交还|未指定)""",
     )
-    private val COMMAND_VERB_PREFIX_RE = Regex("""^\s*(?:接管|交还|记录|回|绑定)""")
+    // Block malformed command-like prefixes (including Traditional variants), while allowing normal conversational
+    // sentences starting with "回复..." / "回来..." that are NOT followed by a handle number!
+    private val COMMAND_VERB_PREFIX_RE = Regex(
+        """^\s*(?:接管|交还|记录|纪录|绑定|回(?:[\s\u3000,，:：、]*\d|$))""",
+    )
     private val RECEIPT_TAIL_ECHO_RE = Regex(
         """(?:已[读讀]回[执執]|非客[户戶]已|客服微信界面[显顯]示|已[处處]于.{0,12}人工接管|已取消排[队隊]AI|智能体可恢复接待|已受理[经經]理回[复復]|禁止自[动動]重[发發])""",
     )
@@ -285,31 +317,39 @@ internal object VerifiedOperatorCommand {
         data class StickyReply(
             override val index: Int,
             val text: String,
+            val expectedHandleCode: String = "",
         ) : PendingEntry {
             override val canonicalText: String get() = text
             override val summaryLabel: String get() = "直发回复（${text.codePointCount(0, text.length)}字）"
         }
     }
 
-    fun isSystemReceiptText(text: String): Boolean = SYSTEM_RECEIPT_PREFIX_RE.containsMatchIn(text)
+    fun isSystemReceiptText(text: String): Boolean =
+        SYSTEM_RECEIPT_PREFIX_RE.containsMatchIn(normalizeOperatorCommandInput(text))
 
-    fun isStickyTakeoverActive(visible: List<WeChatChatBackfillVerifier.ParsedChatItem>): Boolean {
+    fun extractStickyActiveHandleCode(visible: List<WeChatChatBackfillVerifier.ParsedChatItem>): String? {
         for (i in visible.lastIndex downTo 0) {
             val item = visible[i]
             if (item.side != WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF) continue
-            val t = item.text
-            if (CLOSED_TAKEOVER_RECEIPT_RE.containsMatchIn(t)) return false
-            if (ACTIVE_TAKEOVER_RECEIPT_RE.containsMatchIn(t)) return true
-            if (t.contains("等待接管")) return false
+            val t = normalizeOperatorCommandInput(item.text)
+            if (CLOSED_TAKEOVER_RECEIPT_RE.containsMatchIn(t)) return null
+            ACTIVE_TAKEOVER_RECEIPT_RE.find(t)?.groupValues?.getOrNull(1)?.takeIf { it.isNotEmpty() }?.let {
+                return it
+            }
+            if (t.contains("等待接管")) return null
         }
-        return false
+        return null
     }
+
+    fun isStickyTakeoverActive(visible: List<WeChatChatBackfillVerifier.ParsedChatItem>): Boolean =
+        extractStickyActiveHandleCode(visible) != null
 
     /**
      * Selects the oldest unexecuted operator command or (when a live `[NNN] 已接管` receipt is the
      * latest receipt on screen) a sticky bare-text reply among trailing LEFT_INBOUND bubbles.
-     * Stops strictly at `[NNN] 已接管` / `[NNN] 已交还` receipts and any non-receipt RIGHT_SELF bubble
-     * so historical `接管` bubbles above a receipt are never re-scanned or replayed.
+     * Stops strictly at `[NNN] 已接管` / `[NNN] 已交还` session boundary receipts and any non-receipt RIGHT_SELF bubble
+     * so historical `接管` bubbles above a receipt are never re-scanned or replayed, while explicit `交还 NNN` / `记录 NNN`
+     * commands typed right before an async reply receipt (`正文已在客服微信界面显示`) are never stranded.
      */
     fun selectPendingOperatorEntry(
         visible: List<WeChatChatBackfillVerifier.ParsedChatItem>,
@@ -319,6 +359,7 @@ internal object VerifiedOperatorCommand {
     ): PendingEntry? {
         if (visible.size < 2) return null
         val leftIndices = ArrayList<Int>()
+        var latestMidSessionReceiptIdx = -1
         var idx = visible.lastIndex
         var seen = 0
         while (idx >= 1 && seen < maxLookback) {
@@ -327,16 +368,22 @@ internal object VerifiedOperatorCommand {
             when (item.side) {
                 WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND -> leftIndices.add(idx)
                 WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF -> {
-                    if (TERMINAL_RECEIPT_RE.containsMatchIn(item.text)) break
-                    if (!isSystemReceiptText(item.text)) break
+                    val normRight = normalizeOperatorCommandInput(item.text)
+                    if (SESSION_BOUNDARY_RECEIPT_RE.containsMatchIn(normRight) || normRight.contains("等待接管")) break
+                    if (!isSystemReceiptText(normRight)) break
+                    if (latestMidSessionReceiptIdx < 0 && MID_SESSION_RECEIPT_RE.containsMatchIn(normRight)) {
+                        latestMidSessionReceiptIdx = idx
+                    }
                 }
                 else -> break
             }
             idx--
         }
-        val stickyEnabled = allowStickyReply && isStickyTakeoverActive(visible)
+        val activeStickyHandle = if (allowStickyReply) extractStickyActiveHandleCode(visible) else null
+        val stickyEnabled = activeStickyHandle != null
         for (candIdx in leftIndices.asReversed()) {
             val rawText = visible[candIdx].text.trim()
+            val normText = normalizeOperatorCommandInput(rawText)
             val anchorText = visible[candIdx - 1].text.trim()
             val parsed = parse(rawText)
             if (parsed != null) {
@@ -346,12 +393,17 @@ internal object VerifiedOperatorCommand {
                 continue
             }
             if (stickyEnabled &&
+                candIdx > latestMidSessionReceiptIdx &&
                 rawText.isNotEmpty() &&
-                !COMMAND_VERB_PREFIX_RE.containsMatchIn(rawText) &&
+                !COMMAND_VERB_PREFIX_RE.containsMatchIn(normText) &&
                 !isLikelyReceiptEchoText(rawText)
             ) {
                 if (!isAlreadySubmitted(anchorText, rawText)) {
-                    return PendingEntry.StickyReply(candIdx, rawText)
+                    return PendingEntry.StickyReply(
+                        index = candIdx,
+                        text = rawText,
+                        expectedHandleCode = activeStickyHandle.orEmpty(),
+                    )
                 }
             }
         }
