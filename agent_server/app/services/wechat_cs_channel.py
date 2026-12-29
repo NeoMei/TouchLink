@@ -2808,6 +2808,67 @@ async def execute_idempotent_outbound_send(
                                         else:
                                             input_pos = fb_input_state["input_pos"]
 
+                            if run_tier2_ime and "wechat.verifiedSendReply" in sess_methods and require_verified_contact and expected_cust_stable_id and not need_post_tier1_reobserve:
+                                verification["send_driver"] = "controlled_a11y_ime"
+                                verification["compound_rpc"] = True
+                                cmp_guard_ok, g_status, g_code, g_detail = await _check_in_lock_guards()
+                                if not cmp_guard_ok:
+                                    final_status = g_status
+                                    err_code = g_code
+                                    err_detail = g_detail
+                                    outcome_verified = True
+                                    run_tier2_ime = False
+                                else:
+                                    try:
+                                        cmp_res = await ws_hub.call_rpc(
+                                            dev_id,
+                                            "wechat.verifiedSendReply",
+                                            {
+                                                "expected_stable_contact_id": expected_cust_stable_id,
+                                                "target_text": reply,
+                                                "require_verified_stable_contact": True,
+                                            },
+                                            timeout=35.0,
+                                        )
+                                    except RpcCallError as cmp_exc:
+                                        final_status = "unknown"
+                                        final_conf = "unknown"
+                                        err_code = "SEND_RESULT_UNKNOWN"
+                                        err_detail = f"复合发送通信异常({cmp_exc})，发送结果未知，禁止盲目重发"
+                                        verification["post_send_ui_verdict"] = "unknown"
+                                        verification["post_send_ui_visible"] = None
+                                        outcome_verified = True
+                                        run_tier2_ime = False
+                                    else:
+                                        cmp_dict = cmp_res if isinstance(cmp_res, dict) else {}
+                                        verification["input_ok"] = bool(cmp_dict.get("input_ok"))
+                                        verification["pre_tap_target_verified"] = bool(cmp_dict.get("pre_tap_target_verified"))
+                                        verification["pre_tap_text_verified"] = bool(cmp_dict.get("pre_tap_text_verified"))
+                                        verification["tap_send_ok"] = bool(cmp_dict.get("tap_send_ok"))
+                                        if cmp_dict.get("ok") is True and cmp_dict.get("tap_send_ok") is True:
+                                            tap_sent = True
+                                            verdict = str(cmp_dict.get("post_send_ui_verdict") or "unknown")
+                                            verification["post_send_ui_verdict"] = verdict
+                                            verification["post_send_ui_visible"] = cmp_dict.get("post_send_ui_visible")
+                                            verification["post_send_ui_detail"] = str(cmp_dict.get("post_send_ui_detail") or "")
+                                            if verdict == "ui_displayed":
+                                                final_status = "ui_displayed"
+                                                final_conf = "ui_verified"
+                                                err_code = ""
+                                                err_detail = ""
+                                            else:
+                                                final_status = "unknown"
+                                                final_conf = "unknown"
+                                                err_code = str(cmp_dict.get("error_code") or "POST_SEND_VERIFY_INCONCLUSIVE")
+                                                err_detail = str(cmp_dict.get("error_detail") or "发送后未能确认新气泡上屏，结果未知（禁止盲目重发）")
+                                        else:
+                                            final_status = "failed"
+                                            final_conf = "failed"
+                                            err_code = str(cmp_dict.get("error_code") or "VERIFIED_SEND_FAILED")
+                                            err_detail = str(cmp_dict.get("error_detail") or "复合发送前校验未通过，已中止发送")
+                                        outcome_verified = True
+                                        run_tier2_ime = False
+
                             if run_tier2_ime:
                                 verification["send_driver"] = "controlled_a11y_ime"
                                 set_action: dict[str, Any] = {

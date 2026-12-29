@@ -647,8 +647,8 @@ internal object WeChatVerifiedSendOcr {
         // 2. Input bar geometry. Caller hides IME before verified_send_chat snapshot so input bar is in bottom band.
         val inputBox = findWhiteInputBox(bmp) ?: return SnapshotScan(false, "input_box_not_found")
         val msgBottomPx = (inputBox[1] - (h * 0.006f).toInt()).coerceAtLeast(topBottomPx + 40)
-        // Post-send verification only checks the newly appended bottom bubble, so scanning the bottom 45% above the input bar is faster and accurate.
-        val msgTopPx = (msgBottomPx - (h * 0.45f).toInt()).coerceAtLeast(topBottomPx + 8)
+        // Post-send verification only checks the newly appended bottom bubble; bottom 55% cleanly covers tall 5-6 line bubbles.
+        val msgTopPx = (msgBottomPx - (h * 0.55f).toInt()).coerceAtLeast(topBottomPx + 8)
         val midLines = if (includeBubbles && includeMessageBubbles) {
             recognizeRegion(bmp, 0, msgTopPx, w, msgBottomPx, scale = 1)
         } else {
@@ -826,6 +826,127 @@ internal object WeChatVerifiedSendOcr {
     }
     internal fun rightBubbleMatchesText(ocrGroupText: String, expectedReply: String): Boolean {
         return VerifiedSendOcrPolicy.rightBubbleMatchesText(ocrGroupText, expectedReply)
+    }
+
+    /**
+     * Compound single-RPC verified send flow (`wechat.verifiedSendReply`).
+     * Eliminates 4-5 redundant server<->device WS roundtrips while keeping every
+     * safety gate intact (window/contact proof, empty input check, A11Y_IME
+     * surround verification, single-BACK IME hide, caret-left check, and post-send
+     * OCR bubble confirmation).
+     */
+    internal suspend fun executeVerifiedSendReplyCompound(
+        svc: AgentAccessibilityService,
+        overlayGate: CaptureOverlayGate?,
+        params: JSONObject,
+        verifyGuard: () -> ExecResult?,
+        nowMsProvider: () -> Long = { System.currentTimeMillis() },
+    ): JSONObject {
+        val t0 = System.currentTimeMillis()
+        val expectedStable = params.optString("expected_stable_contact_id", "").trim()
+        val targetText = params.optString("target_text", "")
+        val reqVerified = params.optBoolean("require_verified_stable_contact", true)
+
+        fun fail(code: String, detail: String, inputOk: Boolean = false, preTargetOk: Boolean = false, preTextOk: Boolean = false): JSONObject =
+            JSONObject()
+                .put("ok", false)
+                .put("send_driver", "controlled_a11y_ime")
+                .put("input_ok", inputOk)
+                .put("pre_tap_target_verified", preTargetOk)
+                .put("pre_tap_text_verified", preTextOk)
+                .put("tap_send_ok", false)
+                .put("post_send_ui_verdict", "not_sent")
+                .put("post_send_ui_visible", false)
+                .put("error_code", code)
+                .put("error_detail", detail)
+                .put("latency_ms", System.currentTimeMillis() - t0)
+
+        if (targetText.isEmpty()) return fail("EMPTY_REPLY_TEXT", "待发送内容为空")
+        verifyGuard()?.let { return fail(it.errorCode.orEmpty().ifBlank { "GUARD_BLOCKED" }, it.detail) }
+        val contact = WeChatIsolationController.engine.getActiveVerifiedContact(nowMsProvider())
+            ?: return fail("STABLE_CONTACT_UNVERIFIED", "当前未处于已核验单聊窗口")
+        if (reqVerified && (contact.stableContactId.isBlank() || (expectedStable.isNotEmpty() && contact.stableContactId != expectedStable))) {
+            return fail("STABLE_CONTACT_MISMATCH", "目标客户微信号不一致，已中止发送")
+        }
+        val winId = contact.windowId
+        if (winId <= 0 || currentSinglePrimaryWinId(svc) != winId) {
+            return fail("WINDOW_CONTEXT_CHANGED", "当前窗口已切换，已中止发送")
+        }
+
+        // Step 1: initial verified snapshot (also seeds preInput cache!)
+        val initEnv = JSONObject()
+        val gd = WeChatIsolationController.engine.checkScreenshotAllowed(nowMsProvider())
+        val envOk = captureAndBuildEnvelope(svc, overlayGate, initEnv, gd, winId, contact)
+        if (!envOk) {
+            return fail("PRE_SEND_TARGET_MISMATCH", "发送前未能核验目标单聊窗口")
+        }
+        val initNodes = initEnv.optJSONArray("nodes")
+        if (initNodes != null) {
+            for (i in 0 until initNodes.length()) {
+                val n = initNodes.optJSONObject(i) ?: continue
+                if (n.optString("cls") == "android.widget.EditText") {
+                    val flags = n.optJSONArray("flags")
+                    var isHint = false
+                    if (flags != null) {
+                        for (j in 0 until flags.length()) if (flags.optString(j) == "showing_hint") isHint = true
+                    }
+                    if (!isHint && n.optString("text", "").isNotEmpty()) {
+                        return fail("CUSTOMER_INPUT_DRAFT_PRESENT", "当前聊天输入框已有未发送草稿，已中止发送以避免覆盖或误发原草稿")
+                    }
+                }
+            }
+        }
+
+        // Step 2: A11Y_IME commit + single-BACK hide + merged postScan (bubbles included!)
+        val setAction = JSONObject()
+            .put("type", "set_text")
+            .put("text", targetText)
+            .put("expected_stable_contact_id", contact.stableContactId)
+            .put("require_verified_stable_contact", reqVerified)
+        val setRes = executeVerifiedOcrSetText(svc, overlayGate, setAction, verifyGuard, nowMsProvider)
+        if (!setRes.ok) {
+            return fail(setRes.errorCode.orEmpty().ifBlank { INPUT_TEXT_MISMATCH }, setRes.detail)
+        }
+
+        val sendBounds = synchronized(sendStateLock) {
+            lastPreTapScanCache?.scan?.sendBoundsNorm?.copyOf()
+        } ?: return fail("PRE_SEND_TARGET_UNCONFIRMED", "写入后未能确认绿色发送按钮位置", inputOk = true)
+        val scx = (sendBounds[0] + sendBounds[2]) / 2
+        val scy = (sendBounds[1] + sendBounds[3]) / 2
+
+        // Step 3: caret-left check + tap send + poll OCR for NEW bottom bubble + recordRecentSelfReply
+        val tapAction = JSONObject()
+            .put("type", "tap")
+            .put("x", scx)
+            .put("y", scy)
+            .put("expected_stable_contact_id", contact.stableContactId)
+            .put("require_verified_stable_contact", reqVerified)
+        val tapRes = executeVerifiedOcrTap(svc, overlayGate, tapAction, verifyGuard, nowMsProvider)
+        if (!tapRes.ok) {
+            return fail(tapRes.errorCode.orEmpty().ifBlank { "PRE_SEND_TARGET_UNCONFIRMED" }, tapRes.detail, inputOk = true, preTargetOk = false, preTextOk = false)
+        }
+        val confirmed = tapRes.detail == "verified_ocr_send_tap_confirmed"
+        // Clear pending credential cleanly when confirmed so next message starts fresh.
+        if (confirmed) {
+            synchronized(sendStateLock) {
+                pendingPostSend = null
+                confirmedBubbleCredential = null
+                lastVerifiedExactInput = null
+            }
+        }
+        return JSONObject()
+            .put("ok", true)
+            .put("send_driver", "controlled_a11y_ime")
+            .put("input_ok", true)
+            .put("pre_tap_target_verified", true)
+            .put("pre_tap_text_verified", true)
+            .put("tap_send_ok", true)
+            .put("post_send_ui_verdict", if (confirmed) "ui_displayed" else "unknown")
+            .put("post_send_ui_visible", if (confirmed) true else JSONObject.NULL)
+            .put("post_send_ui_detail", if (confirmed) "聊天界面气泡已显示发送内容（未确认对方终端送达回执）" else "点击发送后未能明确确认新气泡显示，结果未知（禁止盲目重发）")
+            .put("error_code", if (confirmed) "" else "POST_SEND_VERIFY_INCONCLUSIVE")
+            .put("error_detail", if (confirmed) "" else "发送后未获取到有效界面节点，无法确认是否已上屏")
+            .put("latency_ms", System.currentTimeMillis() - t0)
     }
 
     internal suspend fun executeVerifiedOcrSetText(
