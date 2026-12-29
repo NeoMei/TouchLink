@@ -1559,13 +1559,90 @@ object LocalScreenOcrCapture {
         '長' -> '长'
         '開' -> '开'
         '關' -> '关'
+        '錄', '録' -> '录'
+        '記' -> '记'
+        '紀' -> '纪'
+        '綁' -> '绑'
+        '測' -> '测'
+        '連' -> '连'
+        '遠' -> '远'
+        '號' -> '号'
+        '單' -> '单'
+        '額' -> '额'
+        '購' -> '购'
+        '買' -> '买'
+        '價' -> '价'
+        '錢' -> '钱'
+        '萬' -> '万'
+        '億' -> '亿'
+        '兩' -> '两'
+        '嗎' -> '吗'
         else -> ch
     }
 
+    private fun normalizeFullWidthAsciiForOcrCompare(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        for (ch in raw) {
+            when (ch) {
+                in '０'..'９' -> sb.append(('0'.code + (ch.code - '０'.code)).toChar())
+                in 'Ａ'..'Ｚ' -> sb.append(('A'.code + (ch.code - 'Ａ'.code)).toChar())
+                in 'ａ'..'ｚ' -> sb.append(('a'.code + (ch.code - 'ａ'.code)).toChar())
+                '．' -> sb.append('.')
+                '：' -> sb.append(':')
+                '／' -> sb.append('/')
+                '％' -> sb.append('%')
+                '－' -> sb.append('-')
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    private val OCR_ALNUM_NUMBER_TOKEN_RE = Regex("""[A-Za-z0-9]+(?:[.,:/%\-][A-Za-z0-9]+)*""")
+    private val TRAILING_KAOMOJI_MISREAD_ASCII_RE = Regex("""[、,，]?\([A-Za-z]\)\s*$""")
+    private val TRAILING_NON_ASCII_KAOMOJI_RE = Regex("""[^\u4E00-\u9FFFA-Za-z0-9\s]{3,}\s*$""")
+    private val SEMANTIC_CRITICAL_HAN_CHARS = setOf(
+        '不', '无', '未', '非', '勿', '吗', '呢',
+        '零', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '百', '千', '万', '亿', '两',
+    )
+
+    private fun extractAsciiAndNumericTokensForOcrGuard(raw: String, allowStripTrailingKaomojiArtifact: Boolean): List<String> {
+        var norm = normalizeFullWidthAsciiForOcrCompare(raw.trim())
+        if (allowStripTrailingKaomojiArtifact) {
+            norm = norm.replace(TRAILING_KAOMOJI_MISREAD_ASCII_RE, "")
+        }
+        return OCR_ALNUM_NUMBER_TOKEN_RE.findAll(norm).map { it.value }.toList()
+    }
+
+    internal fun hasSemanticOrTokenConflictForOcrAdoption(primaryRaw: String, secondaryRaw: String): Boolean {
+        val pTrim = primaryRaw.trim()
+        val sTrim = secondaryRaw.trim()
+        val secondaryHasTrailingKaomoji = TRAILING_NON_ASCII_KAOMOJI_RE.containsMatchIn(sTrim) &&
+            (sTrim.contains('(') || sTrim.contains('（') || sTrim.contains(')'))
+        val pTokens = extractAsciiAndNumericTokensForOcrGuard(pTrim, allowStripTrailingKaomojiArtifact = secondaryHasTrailingKaomoji)
+        val sTokens = extractAsciiAndNumericTokensForOcrGuard(sTrim, allowStripTrailingKaomojiArtifact = false)
+        if (pTokens != sTokens) return true
+
+        val pFolded = pTrim.map { foldCommonTraditionalHan(it) }.joinToString("")
+        val sFolded = sTrim.map { foldCommonTraditionalHan(it) }.joinToString("")
+        for (ch in SEMANTIC_CRITICAL_HAN_CHARS) {
+            if (pFolded.count { it == ch } != sFolded.count { it == ch }) return true
+        }
+        // Guard '别' unless it is part of '错别字' in both strings
+        val pBie = pFolded.replace("错别字", "").count { it == '别' }
+        val sBie = sFolded.replace("错别字", "").count { it == '别' }
+        if (pBie != sBie) return true
+        for (kw in listOf("取消", "退款", "退货", "确认", "发货", "开票")) {
+            if (pFolded.contains(kw) != sFolded.contains(kw)) return true
+        }
+        return false
+    }
+
     internal fun extractFoldedHanAndDigits(raw: String): Pair<String, String> {
+        val norm = normalizeFullWidthAsciiForOcrCompare(raw)
         val han = StringBuilder()
         val digits = StringBuilder()
-        for (ch in raw) {
+        for (ch in norm) {
             if (ch in '0'..'9') {
                 digits.append(ch)
                 han.append(ch)
@@ -1593,29 +1670,35 @@ object LocalScreenOcrCapture {
         ) {
             return false
         }
-        // Never rewrite short operator commands without strict command corroboration
-        val cmdPrefixRe = Regex("""^(接管|交还|记录|回)\s*\d{0,4}""")
-        if (cmdPrefixRe.containsMatchIn(p) || cmdPrefixRe.containsMatchIn(s)) return false
+        val pFolded = normalizeFullWidthAsciiForOcrCompare(p).map { foldCommonTraditionalHan(it) }.joinToString("")
+        val sFolded = normalizeFullWidthAsciiForOcrCompare(s).map { foldCommonTraditionalHan(it) }.joinToString("")
+        // Never rewrite operator commands (including Traditional 交還/記錄/綁定) without strict command corroboration
+        val cmdPrefixRe = Regex("""^\s*(?:接管|交还|记录|纪录|绑定|回\s*\d{1,6})""")
+        if (cmdPrefixRe.containsMatchIn(pFolded) || cmdPrefixRe.containsMatchIn(sFolded)) return false
 
+        // Strictly reject ANY model/alphanumeric/decimal/amount/negation discrepancy BEFORE contrast or edit-distance checks!
+        if (hasSemanticOrTokenConflictForOcrAdoption(p, s)) return false
+
+        val (priCore, priDigits) = extractFoldedHanAndDigits(p)
         val (secCore, secDigits) = extractFoldedHanAndDigits(s)
+        if (priDigits != secDigits) return false
         val secHanCount = secCore.count { it.isHanIdeograph() }
         if (secHanCount < 4) return false
+        // Forbid Han insertions/deletions (e.g. "请不要取消订单" -> "请取消订单"): require exact Han+digit core length equality
+        if (priCore.length != secCore.length) return false
 
-        // 1. If any contrast-enhanced ML Kit sample matches PP-OCRv4's exact Han+Digit core (e.g. trailing kaomoji differed)
+        // 1. If any contrast-enhanced ML Kit sample matches PP-OCRv4's exact Han+Digit core and tokens (e.g. trailing kaomoji differed)
         for (sample in contrastRawSamples) {
+            if (hasSemanticOrTokenConflictForOcrAdoption(sample, s)) continue
             val (sampleCore, sampleDigits) = extractFoldedHanAndDigits(sample)
             if (sampleDigits == secDigits && sampleCore == secCore) {
                 return true
             }
         }
 
-        // 2. Digit-safe high-confidence PP-OCRv4 rescue when primary ML Kit is weak (<0.62) and reads the same Han sentence with 1-2 CJK typos (e.g. 设->没, 清->请)
+        // 2. Digit-safe high-confidence PP-OCRv4 rescue when primary ML Kit is weak (<0.62) and reads the same-length Han sentence with 1-2 CJK visual typos (e.g. 设->没, 清->请)
         if (primaryConf.isFinite() && primaryConf >= 0.62f) return false
-        val (priCore, priDigits) = extractFoldedHanAndDigits(p)
-        if (priDigits != secDigits) return false
-        if (kotlin.math.abs(priCore.length - secCore.length) > 2) return false
-        val maxLen = maxOf(priCore.length, secCore.length)
-        if (maxLen < 4) return false
+        val maxLen = secCore.length
         val allowedDist = if (maxLen >= 7) 2 else 1
         return WeChatOcrChatNavigator.boundedEditDistanceForOcr(priCore, secCore, allowedDist) <= allowedDist
     }
@@ -1657,11 +1740,9 @@ object LocalScreenOcrCapture {
             for (contrastParam in listOf(2.2f to -180f, 3.5f to -420f, 1.5f to -70f)) {
                 if (best != null) break
                 val enhanced = runCatching { buildContrastEnhancedRowBitmap(sourceBitmap, rect, contrastParam.first, contrastParam.second) }.getOrNull() ?: continue
-                val lines = try {
-                    withTimeoutOrNull(1500L) { recognizeMlKitPlainLines(enhanced) }.orEmpty()
-                } finally {
-                    runCatching { enhanced.recycle() }
-                }
+                val lines = withTimeoutOrNull(1500L) {
+                    recognizeMlKitPlainLines(enhanced, recycleBitmapOnComplete = true)
+                }.orEmpty()
                 val firstRaw = lines.firstOrNull()?.text?.trim().orEmpty()
                 if (firstRaw.isNotEmpty()) contrastRawSamples.add(firstRaw)
                 canonicalizeForContrastMatch(firstRaw)?.let { contrastSamples.add(it) }
@@ -1678,6 +1759,7 @@ object LocalScreenOcrCapture {
                 }
             }
             if (best == null && secCanon != null &&
+                !hasSemanticOrTokenConflictForOcrAdoption(blk.text, blk.secondaryText) &&
                 isCrossEngineSingleCharConfirmed(contrastSamples, secCanon, blk.secondaryConfidence)
             ) {
                 best = OcrLineBlock(
@@ -1750,6 +1832,11 @@ object LocalScreenOcrCapture {
                 val b = secCanon[i]
                 if (a != b) {
                     if (!a.isHanIdeograph() || !b.isHanIdeograph()) return@filter false
+                    if (foldCommonTraditionalHan(a) in SEMANTIC_CRITICAL_HAN_CHARS ||
+                        foldCommonTraditionalHan(b) in SEMANTIC_CRITICAL_HAN_CHARS
+                    ) {
+                        return@filter false
+                    }
                     diffs++
                 }
             }
@@ -1805,17 +1892,25 @@ object LocalScreenOcrCapture {
         }
     }
 
-    private suspend fun recognizeMlKitPlainLines(bitmap: Bitmap): List<OcrLineBlock> =
+    private suspend fun recognizeMlKitPlainLines(
+        bitmap: Bitmap,
+        recycleBitmapOnComplete: Boolean = false,
+    ): List<OcrLineBlock> =
         suspendCancellableCoroutine { cont ->
             val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+            val widthSnapshot = bitmap.width
+            val heightSnapshot = bitmap.height
+            var ownedByCallback = false
             try {
-                recognizer.process(InputImage.fromBitmap(bitmap, 0))
-                    .addOnCompleteListener { task ->
+                val task = recognizer.process(InputImage.fromBitmap(bitmap, 0))
+                ownedByCallback = true
+                task.addOnCompleteListener { completedTask ->
+                    try {
                         runCatching { recognizer.close() }
                         if (!cont.isActive) return@addOnCompleteListener
-                        if (task.isSuccessful) {
+                        if (completedTask.isSuccessful) {
                             val list = mutableListOf<OcrLineBlock>()
-                            for (tb in task.result.textBlocks) {
+                            for (tb in completedTask.result.textBlocks) {
                                 for (ln in tb.lines) {
                                     val bb = ln.boundingBox ?: continue
                                     val nb = toNormalizedLineBlock(
@@ -1824,8 +1919,8 @@ object LocalScreenOcrCapture {
                                         top = bb.top,
                                         right = bb.right,
                                         bottom = bb.bottom,
-                                        widthPx = bitmap.width,
-                                        heightPx = bitmap.height,
+                                        widthPx = widthSnapshot,
+                                        heightPx = heightSnapshot,
                                         rawConfidence = ln.confidence,
                                     ) ?: continue
                                     list.add(nb)
@@ -1847,9 +1942,17 @@ object LocalScreenOcrCapture {
                         } else {
                             cont.resume(emptyList())
                         }
+                    } finally {
+                        if (recycleBitmapOnComplete) {
+                            runCatching { if (!bitmap.isRecycled) bitmap.recycle() }
+                        }
                     }
+                }
             } catch (t: Throwable) {
                 runCatching { recognizer.close() }
+                if (recycleBitmapOnComplete && !ownedByCallback) {
+                    runCatching { if (!bitmap.isRecycled) bitmap.recycle() }
+                }
                 if (cont.isActive) cont.resume(emptyList())
             }
         }
@@ -3202,8 +3305,31 @@ object LocalScreenOcrCapture {
             val b = c and 0xFF
             // Light-mode WeChat outgoing green (#95EC69) or dark-mode outgoing green (#2B7A4B / #3EB575)
             if (g >= 185 && g - r >= 40 && r - b >= 15 && g - b >= 55) return true
-            if (g in 70..125 && g - r >= 25 && g - b >= 30) return true
+            if (g in 70..195 && r <= 95 && g - r >= 25 && g - b >= 30) return true
             return false
+        }
+
+        fun greenFillExtendsToRightBubbleZone(b: IntArray, cy: Int): Boolean {
+            if (b[2] >= 700) return true
+            val probeYs = intArrayOf(
+                cy.coerceIn(145, 950),
+                (b[1] - 4).coerceIn(145, 950),
+                (b[3] + 4).coerceIn(145, 950),
+            )
+            var furthestGreenX = b[2].coerceIn(0, 999)
+            var misses = 0
+            var nx = (b[2] + 8).coerceIn(0, 900)
+            while (nx <= 885) {
+                if (probeYs.any { py -> isWeChatOutgoingGreenFill(readNorm(nx, py)) }) {
+                    furthestGreenX = nx
+                    misses = 0
+                } else {
+                    misses++
+                    if (misses > 6) break
+                }
+                nx += 8
+            }
+            return furthestGreenX >= 700
         }
 
         fun isChatBubbleFillColor(c: Int): Boolean {
@@ -3435,8 +3561,13 @@ object LocalScreenOcrCapture {
             val isOutgoingGreenCard = menuRows.isEmpty() &&
                 isWeChatOutgoingGreenFill(fill) &&
                 WeChatChatBackfillVerifier.looksLikeChatScreenForMediaSampling(blocks)
+            val leftAvatarOnlyOnGreen = isOutgoingGreenCard &&
+                lx >= 132 && rx <= 865 && mr >= 135 &&
+                hasSquareAvatarInSlot(18, (lx - 10).coerceAtLeast(24), isLeftSlot = true, requireStrictTopAlign = false) &&
+                !hasSquareAvatarInSlot((rx + 10).coerceAtMost(975), 988, isLeftSlot = false, requireStrictTopAlign = false)
+            val rightAnchoredOutgoingGreen = isOutgoingGreenCard && rx >= 700 && mr <= 235 && !leftAvatarOnlyOnGreen
             val rawCSide = when {
-                isOutgoingGreenCard && lx >= 130 && rx <= 910 -> 2
+                rightAnchoredOutgoingGreen && lx >= 130 && rx <= 910 -> 2
                 mr <= 235 && ml >= mr + 45 && lx >= 145 -> 2
                 ml <= 235 && mr >= ml + 45 && rx in 146..855 -> 1
                 rx - lx >= 600 && ml in 115..235 && mr in 115..235 -> {
@@ -3464,8 +3595,8 @@ object LocalScreenOcrCapture {
                 }
                 else -> 0
             }
-            // Outgoing green fill in 1:1 WeChat is exclusively RIGHT_SELF, never LEFT_INBOUND
-            val cSide = if (isOutgoingGreenCard && rawCSide == 1) 2 else rawCSide
+            // Only override to RIGHT_SELF when green container actually reaches the right bubble rail without a left-only avatar
+            val cSide = if (rightAnchoredOutgoingGreen && rawCSide == 1) 2 else rawCSide
             if (cSide == 2) {
                 if (rx > 910) return null
                 val leftMarginChecks = listOf(16, 48, 88, (lx - 18).coerceAtLeast(16))
@@ -3635,7 +3766,7 @@ object LocalScreenOcrCapture {
                     val greenConfirmed = isWeChatOutgoingGreenFill(bubble) && (
                         isWeChatOutgoingGreenFill(readNorm((b[2] + 22).coerceAtMost(840), cy.coerceIn(0, 999))) ||
                             isWeChatOutgoingGreenFill(readNorm(((b[0] + b[2]) / 2).coerceIn(0, 999), (b[3] + 6).coerceIn(0, 999)))
-                        )
+                        ) && greenFillExtendsToRightBubbleZone(b, cy)
                     if (greenConfirmed) {
                         2
                     } else if (looksLikeWideTextBubbleBounds(b)) {

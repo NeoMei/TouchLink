@@ -78,13 +78,25 @@ internal object VerifiedSendOcrPolicy {
         return prev[b.length]
     }
 
+    private val DIGIT_SEQ_RE = Regex("""\d+(?:\.\d+)?""")
+    private val CRITICAL_NEGATION_CHARS = charArrayOf('不', '无', '未', '非', '勿')
+
     /**
      * Strict-but-OCR-tolerant text equivalence. Never uses substring/prefix containment.
      * Short strings (<4 alnum/CJK chars) require exact normalized equality.
+     * All numeric tokens and negation markers must match identically.
      */
     fun inputTextSufficientlyMatches(actual: String, expected: String): Boolean {
         if (actual.isBlank() || expected.isBlank()) return false
-        if (canonicalForCompare(actual) == canonicalForCompare(expected)) return true
+        val ca = canonicalForCompare(actual)
+        val cb = canonicalForCompare(expected)
+        if (ca == cb) return true
+        val digitsA = DIGIT_SEQ_RE.findAll(ca).map { it.value }.toList()
+        val digitsB = DIGIT_SEQ_RE.findAll(cb).map { it.value }.toList()
+        if (digitsA != digitsB) return false
+        for (neg in CRITICAL_NEGATION_CHARS) {
+            if (ca.count { it == neg } != cb.count { it == neg }) return false
+        }
         val a = alnumCjkOnly(actual)
         val b = alnumCjkOnly(expected)
         if (a.isEmpty() || b.isEmpty()) return false
@@ -137,8 +149,8 @@ internal object VerifiedSendOcrPolicy {
         val bottomMatch = matches.lastOrNull() ?: return null
 
         if (baselineBottomBounds == null) {
-            // Only accept "previously no right bubble" when there is no historical matching bubble either.
-            return bottomMatch
+            // Only accept "previously no right bubble" when the match IS the current bottom-most right bubble!
+            return if (rightGroups.isNotEmpty() && bottomMatch === rightGroups.last()) bottomMatch else null
         }
         if (bottomMatch.bounds[3] > baselineBottomBounds[3] + 12) return bottomMatch
         val bottomTextChanged = !rightBubbleMatchesText(baselineBottomText, expectedReply) &&

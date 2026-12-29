@@ -82,13 +82,41 @@ DEFAULT_OPERATOR_RELAY_CONFIG: dict[str, Any] = {
 }
 
 _CMD_TAKEOVER_RE = re.compile(r"^\s*接管[\s\u3000]*(\d{1,6})[\s\u3000。.！!]*$")
-_CMD_HISTORY_RE = re.compile(r"^\s*记录[\s\u3000]*(\d{1,6})(?:[\s\u3000]+(?:第)?(\d{1,4})页?)?[\s\u3000。.！!]*$")
+_CMD_HISTORY_RE = re.compile(r"^\s*(?:记录|纪录)[\s\u3000]*(\d{1,6})(?:[\s\u3000]+(?:第)?(\d{1,4})页?)?[\s\u3000。.！!]*$")
 _CMD_RELEASE_RE = re.compile(r"^\s*交还[\s\u3000]*(\d{1,6})[\s\u3000。.！!]*$")
 _CMD_REPLY_RE = re.compile(
-    r"^\s*回[\s\u3000]*(\d{1,6})(?:[\s\u3000]*[,，:：、][\s\u3000]*|[\s\u3000]+|(?=[\u4e00-\u9fff]))(.+?)\s*$",
+    r"^\s*回[\s\u3000]*([0-9０-９]{1,6})(?:[\s\u3000]*[,，:：、][\s\u3000]*|[\s\u3000]+|(?=[\u4e00-\u9fff]))(.+?)\s*$",
     re.DOTALL,
 )
 _CMD_PAIRING_RE = re.compile(r"^\s*绑定[\s\u3000]+([A-Za-z0-9]{4,16})\s*$")
+_MALFORMED_CMD_PREFIX_RE = re.compile(r"^(?:接管|交还|记录|纪录|绑定|回(?:[\s\u3000,，:：、]*\d|$))")
+_OPERATOR_CMD_GLYPH_TRANSLATION = str.maketrans(
+    {
+        "０": "0",
+        "１": "1",
+        "２": "2",
+        "３": "3",
+        "４": "4",
+        "５": "5",
+        "６": "6",
+        "７": "7",
+        "８": "8",
+        "９": "9",
+        "［": "[",
+        "］": "]",
+        "還": "还",
+        "錄": "录",
+        "録": "录",
+        "記": "记",
+        "紀": "纪",
+        "綁": "绑",
+        "頁": "页",
+    }
+)
+
+
+def _normalize_operator_command_glyphs(raw: str) -> str:
+    return (raw or "").translate(_OPERATOR_CMD_GLYPH_TRANSLATION)
 _LOOP_SUPPRESSION_WINDOW_SEC = 300
 _OPERATOR_RECEIPT_MAX_UTF16_UNITS = _UI_TREE_MAX_UTF16_UNITS - 1
 _GROUP_TITLE_SUFFIX_RE = re.compile(r"[\(（]\d+[\)）]$")
@@ -464,24 +492,32 @@ def parse_operator_command(text: str) -> dict[str, Any]:
     if not stripped:
         return {"kind": "unknown_command", "handle_code": "", "body": "", "error_code": "EMPTY_COMMAND"}
 
-    m = _CMD_TAKEOVER_RE.match(raw)
+    norm_raw = _normalize_operator_command_glyphs(raw)
+    norm_stripped = norm_raw.strip()
+
+    m = _CMD_TAKEOVER_RE.match(norm_raw)
     if m:
         return {"kind": "takeover", "handle_code": m.group(1), "body": "", "error_code": ""}
 
-    m = _CMD_HISTORY_RE.match(raw)
+    m = _CMD_HISTORY_RE.match(norm_raw)
     if m:
         page_num = max(1, int(m.group(2) or 1))
         return {"kind": "history", "handle_code": m.group(1), "body": "", "page": page_num, "error_code": ""}
 
-    m = _CMD_RELEASE_RE.match(raw)
+    m = _CMD_RELEASE_RE.match(norm_raw)
     if m:
         return {"kind": "release", "handle_code": m.group(1), "body": "", "error_code": ""}
 
     m = _CMD_REPLY_RE.match(raw)
     if m:
-        return {"kind": "reply", "handle_code": m.group(1), "body": m.group(2).strip(), "error_code": ""}
+        return {
+            "kind": "reply",
+            "handle_code": _normalize_operator_command_glyphs(m.group(1)),
+            "body": m.group(2).strip(),
+            "error_code": "",
+        }
 
-    if stripped.startswith(("接管", "记录", "回", "交还")):
+    if _MALFORMED_CMD_PREFIX_RE.match(norm_stripped):
         return {
             "kind": "unknown_command",
             "handle_code": "",
@@ -1355,7 +1391,17 @@ async def is_loopback_operator_echo(
             return True
 
     # Also suppress wrapped OCR tail fragments of recent outbound operator receipts
-    # (e.g. `(非客户已读回执)` from `[003] 正文已在客服微信界面显示（非客户已读回执）`).
+    # (e.g. `(非客户已读回执)` from `[003] 正文已在客服微信界面显示（非客户已读回执）`),
+    # while NEVER swallowing valid short-code commands (`记录 037` / `交还 037` quoted in the help text)
+    # or legitimate manager replies that quote words from a forwarded customer question!
+    if parse_pairing_code(text) is not None or parse_operator_command(text)["kind"] in (
+        "takeover",
+        "history",
+        "release",
+        "reply",
+    ):
+        return False
+
     def _fold_echo(s: str) -> str:
         t = (s or "").strip().lstrip("|｜").strip()
         for a, b in (
@@ -1366,7 +1412,10 @@ async def is_loopback_operator_echo(
         return re.sub(r"\s+", "", t)
 
     folded_in = _fold_echo(text)
-    if len(folded_in) >= 4:
+    if len(folded_in) >= 5 and re.search(
+        r"(?:已读回执|非客户已|客服微信界面显示|智能体可恢复接待|已受理经理回复|禁止自动重发)",
+        folded_in,
+    ):
         recent_out = list(
             (
                 await session.execute(
@@ -1385,7 +1434,7 @@ async def is_loopback_operator_echo(
             if ts is not None and ts < cutoff:
                 continue
             folded_out = _fold_echo(row.content_text or "")
-            if folded_out and folded_in in folded_out:
+            if folded_out and (folded_out.endswith(folded_in) or folded_in in folded_out):
                 return True
     return False
 
@@ -3593,6 +3642,7 @@ async def handle_operator_message_event(
     is_quote_reply: bool = False,
     quoted_msg_id: str = "",
     quoted_sender_account: str = "",
+    expected_sticky_handle_code: str = "",
     deliver_receipt_to_device: bool = False,
     dispatcher=None,
     webhooks=None,
@@ -4032,6 +4082,8 @@ async def handle_operator_message_event(
             body = parsed["body"]
             implicit_active_handle = False
             ambiguous_active_codes: list[str] = []
+            sticky_mismatch_resp = ""
+            clean_expected_sticky = _normalize_operator_command_glyphs(expected_sticky_handle_code or "").strip()
             if (
                 kind == "bare_text_blocked"
                 and settings.wechat_cs_sticky_operator_relay
@@ -4057,15 +4109,25 @@ async def handle_operator_message_event(
                     if _as_utc(r.expires_at) is None or _as_utc(r.expires_at) >= now_sticky
                 ]
                 if len(live_active) == 1:
-                    kind = "reply"
-                    handle_code = str(live_active[0].handle_code)
-                    body = clean_text.strip()
-                    implicit_active_handle = True
+                    live_code = str(live_active[0].handle_code)
+                    if clean_expected_sticky and clean_expected_sticky != live_code:
+                        sticky_mismatch_resp = (
+                            f"当前活动接管短号已变更为 {live_code}（与画面短号 {clean_expected_sticky} 不一致），"
+                            f"为防串单已阻断自动发送，请使用「回 {live_code} 正文」确认。"
+                        )
+                    else:
+                        kind = "reply"
+                        handle_code = live_code
+                        body = clean_text.strip()
+                        implicit_active_handle = True
                 elif len(live_active) >= 2:
                     ambiguous_active_codes = sorted({str(r.handle_code) for r in live_active})
 
             if kind in ("bare_text_blocked", "unknown_command"):
-                if ambiguous_active_codes:
+                if sticky_mismatch_resp:
+                    err_code = "STICKY_HANDLE_MISMATCH"
+                    resp = sticky_mismatch_resp
+                elif ambiguous_active_codes:
                     err_code = "AMBIGUOUS_ACTIVE_HANDLES"
                     codes_label = "、".join(ambiguous_active_codes)
                     resp = f"当前您同时接管了多个会话（{codes_label}），请用「回 {ambiguous_active_codes[0]} 正文」指定回复对象，避免发错客户。"
@@ -4124,10 +4186,17 @@ async def handle_operator_message_event(
                     return {"ok": False, "status": "stale", "command_kind": kind, "error_code": "STALE_HANDLE", "detail": resp, "command": serialize_operator_command(cmd_row)}
 
                 exp = _as_utc(handle.expires_at)
+                was_active_before_expiry = handle.status == "active_takeover"
                 if exp is not None and exp < utcnow() and handle.status in ("pending_takeover", "active_takeover"):
                     handle.status = "expired"
                     handle.closed_at = utcnow()
-                if handle.status not in ("pending_takeover", "active_takeover"):
+                allow_expired_active_release = (
+                    kind == "release"
+                    and handle.status == "expired"
+                    and (was_active_before_expiry or int(handle.takeover_version or 0) > 0)
+                    and (handle.operator_id or "").strip() == cfg["operator_id"]
+                )
+                if handle.status not in ("pending_takeover", "active_takeover") and not allow_expired_active_release:
                     resp = f"短号 {handle_code} 已失效（状态={handle.status}），禁止复用旧短号"
                     cmd_row = await _save_cmd(
                         command_kind=kind,
@@ -4245,7 +4314,7 @@ async def handle_operator_message_event(
                             receipt_source_suffix="takeover",
                         )
                     else:
-                        cust, cancelled_cnt, _ = await apply_customer_takeover_or_release(
+                        cust, cancelled_cnt, tk_ev = await apply_customer_takeover_or_release(
                             session,
                             sub=sub,
                             customer_name=cust.customer_name,
@@ -4256,6 +4325,7 @@ async def handle_operator_message_event(
                             actor="human_operator_relay",
                             is_group=bool(cust.is_group),
                         )
+                        in_flight_cnt = int((tk_ev.meta_json or {}).get("in_flight_accepted_count") or 0)
                         handle.status = "active_takeover"
                         handle.operator_id = cfg["operator_id"]
                         handle.takeover_version = int(cust.takeover_version or 0)
@@ -4277,6 +4347,7 @@ async def handle_operator_message_event(
                                 "binding_version": int(sub.binding_version or 1),
                                 "relay_binding_version": int(cfg["relay_binding_version"]),
                                 "cancelled_queued_count": cancelled_cnt,
+                                "in_flight_accepted_count": in_flight_cnt,
                                 "identity_confidence": eff_conf,
                                 "real_device_verified": eff_conf == "verified_device",
                                 "wechat_clone_slot": sub.wechat_clone_slot or "primary",
@@ -4284,10 +4355,11 @@ async def handle_operator_message_event(
                                 "stable_contact_id_verified": bool(eff_conf == "verified_device" and stable_contact_id_verified),
                             },
                         )
+                        inflight_note = f"，另有 {in_flight_cnt} 条AI回复已发往设备执行中" if in_flight_cnt > 0 else ""
                         resp = _fit_operator_receipt_with_name(
                             f"[{handle_code}] 已接管客户「",
                             cust.customer_name,
-                            f"」（已取消排队AI回复 {cancelled_cnt} 条）。发送「记录 {handle_code}」查摘要，「回 {handle_code} 正文」直发，「交还 {handle_code}」交回。",
+                            f"」（已取消排队AI回复 {cancelled_cnt} 条{inflight_note}）。发送「记录 {handle_code}」查摘要，「回 {handle_code} 正文」直发，「交还 {handle_code}」交回。",
                         )
                         cmd_row = await _save_cmd(
                             command_kind="takeover",
@@ -4359,7 +4431,13 @@ async def handle_operator_message_event(
                         receipt_source_suffix=f"history:p{report['page']}",
                     )
                 elif kind == "release":
-                    if handle.status != "active_takeover" or not cust.human_takeover or int(handle.takeover_version or 0) != int(cust.takeover_version or 0):
+                    releasing_expired_active = handle.status == "expired"
+                    if (
+                        handle.status not in ("active_takeover", "expired")
+                        or not cust.human_takeover
+                        or (releasing_expired_active and not was_active_before_expiry and int(handle.takeover_version or 0) <= 0)
+                        or int(handle.takeover_version or 0) != int(cust.takeover_version or 0)
+                    ):
                         resp = f"[{handle_code}] 当前未处于匹配的人工接管状态，不可交还"
                         cmd_row = await _save_cmd(
                             command_kind="release",
@@ -4407,6 +4485,7 @@ async def handle_operator_message_event(
                             "takeover_version": int(cust.takeover_version or 0),
                             "binding_version": int(sub.binding_version or 1),
                             "relay_binding_version": int(cfg["relay_binding_version"]),
+                            "expired_active_release": bool(releasing_expired_active),
                             "identity_confidence": eff_conf,
                             "real_device_verified": eff_conf == "verified_device",
                             "wechat_clone_slot": sub.wechat_clone_slot or "primary",

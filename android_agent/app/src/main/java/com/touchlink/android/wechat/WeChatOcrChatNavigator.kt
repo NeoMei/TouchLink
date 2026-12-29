@@ -412,21 +412,36 @@ internal object WeChatOcrChatNavigator {
         return prev[b.length]
     }
 
+    private val DIGIT_RUN_RE = Regex("""\d+""")
+    private val FUZZY_SEMANTIC_GUARD_CHARS = charArrayOf('不', '无', '未', '非', '勿', '吗', '呢', '?', '？')
+    private val FUZZY_SEMANTIC_GUARD_WORDS = listOf("取消", "退款", "退货", "不要", "不用")
+
+    private fun extractDigitRuns(s: String): List<String> =
+        DIGIT_RUN_RE.findAll(s).map { it.value }.toList()
+
+    private fun hasFuzzySemanticMismatch(na: String, nb: String): Boolean {
+        for (ch in FUZZY_SEMANTIC_GUARD_CHARS) {
+            if (na.count { it == ch } != nb.count { it == ch }) return true
+        }
+        for (kw in FUZZY_SEMANTIC_GUARD_WORDS) {
+            if (na.contains(kw) != nb.contains(kw)) return true
+        }
+        return false
+    }
+
     internal fun bubblesMatchFuzzy(a: String, b: String): Boolean {
         val na = stripLeadingOcrEdgeBar(normalizePreviewKey(a))
         val nb = stripLeadingOcrEdgeBar(normalizePreviewKey(b))
         if (na.isEmpty() || nb.isEmpty()) return false
         if (na == nb) return true
-        val da = trailingDigits(na)
-        val db = trailingDigits(nb)
-        if (da.isNotEmpty() && db.isNotEmpty() && da != db) return false
-        val pLen = minOf(na.length, nb.length, 10)
-        if (pLen >= 4 && (na.startsWith(nb.take(pLen)) || nb.startsWith(na.take(pLen)))) return true
-        val sLen = minOf(na.length, nb.length, 10)
-        if (sLen >= 4 && (na.endsWith(nb.takeLast(sLen)) || nb.endsWith(na.takeLast(sLen)))) return true
+        val digitsA = extractDigitRuns(na)
+        val digitsB = extractDigitRuns(nb)
+        if (digitsA != digitsB) return false
+        if (hasFuzzySemanticMismatch(na, nb)) return false
+        if (kotlin.math.abs(na.length - nb.length) > 1) return false
         val maxLen = maxOf(na.length, nb.length)
         if (maxLen >= 4) {
-            val allowed = if (maxLen >= 8) 2 else 1
+            val allowed = if (na.length == nb.length && maxLen >= 10) 2 else 1
             if (boundedEditDistance(na, nb, allowed) <= allowed) return true
         }
         return false
@@ -525,7 +540,9 @@ internal object WeChatOcrChatNavigator {
         hasExplicitUnreadTrigger: Boolean,
         unreadCountHint: Int,
         recentSelfReplies: List<String> = emptyList(),
+        verifiedSentSelfReplies: List<String>? = null,
     ): List<InboundBubbleCandidate> {
+        val trustedSentSelfReplies = verifiedSentSelfReplies ?: recentSelfReplies
         val clean = visibleBubbles.filter { item ->
             !item.isSystemNotice &&
                 item.text.trim().isNotEmpty() &&
@@ -539,14 +556,17 @@ internal object WeChatOcrChatNavigator {
                 clean = clean,
                 validAnchors = validAnchors,
                 deliveredNormKeys = deliveredNormKeys,
+                lastDeliveredRightSelfPair = lastDeliveredRightSelfPair,
                 recentSelfReplies = recentSelfReplies,
+                verifiedSentSelfReplies = trustedSentSelfReplies,
             )
         }
 
         val lastRightSelfIdx = clean.indexOfLast { it.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF }
 
         if (lastRightSelfIdx >= 0) {
-            val rightSelfKey = normalizeBubbleKey(clean[lastRightSelfIdx].text).take(48)
+            val rightSelfRaw = clean[lastRightSelfIdx].text
+            val rightSelfKey = normalizeBubbleKey(rightSelfRaw).take(48)
             val afterSelf = clean.subList(lastRightSelfIdx + 1, clean.size)
             if (afterSelf.isEmpty()) return emptyList()
 
@@ -557,6 +577,9 @@ internal object WeChatOcrChatNavigator {
             } else {
                 0
             }
+            val rightSelfIsVerifiedSessionAnchor =
+                (lastDeliveredRightSelfPair != null && bubblesMatchFuzzy(lastDeliveredRightSelfPair.first, rightSelfKey)) ||
+                    trustedSentSelfReplies.any { bubblesMatchFuzzy(rightSelfRaw, it) }
 
             val matchesDeliveredOrAnchor: (String) -> Boolean = { rawText ->
                 val nk = normalizeBubbleKey(rawText)
@@ -568,7 +591,9 @@ internal object WeChatOcrChatNavigator {
             val startIdxInAfter = when {
                 trackedCount in 1 until afterSelf.size -> trackedCount
                 trackedCount >= afterSelf.size && afterSelf.all { b -> matchesDeliveredOrAnchor(b.text) } -> return emptyList()
-                trackedCount >= afterSelf.size && !hasExplicitUnreadTrigger && matchesDeliveredOrAnchor(afterSelf.last().text) -> return emptyList()
+                trackedCount >= afterSelf.size && !hasExplicitUnreadTrigger &&
+                    (!rightSelfIsVerifiedSessionAnchor || afterSelf.all { b -> matchesDeliveredOrAnchor(b.text) }) &&
+                    matchesDeliveredOrAnchor(afterSelf.last().text) -> return emptyList()
                 else -> {
                     val lastKnownInAfter = afterSelf.indexOfLast { b -> matchesDeliveredOrAnchor(b.text) }
                     lastKnownInAfter + 1
@@ -576,7 +601,29 @@ internal object WeChatOcrChatNavigator {
             }
 
             val out = ArrayList<InboundBubbleCandidate>()
+            // Rescue any earlier undelivered gap bubbles after a live-session verified RIGHT_SELF reply (P1-02)
+            if (rightSelfIsVerifiedSessionAnchor && startIdxInAfter > 0) {
+                for (gapIdx in 0 until minOf(startIdxInAfter, afterSelf.size)) {
+                    if (afterSelf[gapIdx].side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) continue
+                    val gapTxt = afterSelf[gapIdx].text.trim()
+                    val gapNk = normalizeBubbleKey(gapTxt)
+                    if (gapNk.isNotEmpty() &&
+                        !matchesDeliveredOrAnchor(gapTxt) &&
+                        !isLikelyWrappedSelfReplyEcho(gapTxt, recentSelfReplies)
+                    ) {
+                        out.add(
+                            InboundBubbleCandidate(
+                                text = gapTxt,
+                                normKey = gapNk,
+                                rightSelfAnchorKey = rightSelfKey,
+                                occurrenceAfterRightSelf = gapIdx + 1,
+                            )
+                        )
+                    }
+                }
+            }
             for (idx in startIdxInAfter until afterSelf.size) {
+                if (afterSelf[idx].side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) continue
                 val txt = afterSelf[idx].text.trim()
                 val nk = normalizeBubbleKey(txt)
                 if (nk.isNotEmpty() && !isLikelyWrappedSelfReplyEcho(txt, recentSelfReplies)) {
@@ -642,9 +689,11 @@ internal object WeChatOcrChatNavigator {
         clean: List<WeChatChatBackfillVerifier.ParsedChatItem>,
         validAnchors: List<String>,
         deliveredNormKeys: Set<String>,
+        lastDeliveredRightSelfPair: Pair<String, Int>? = null,
         recentSelfReplies: List<String> = emptyList(),
+        verifiedSentSelfReplies: List<String> = emptyList(),
     ): List<InboundBubbleCandidate> {
-        if (validAnchors.isEmpty() && deliveredNormKeys.isEmpty() && recentSelfReplies.isEmpty()) return emptyList()
+        if (validAnchors.isEmpty() && deliveredNormKeys.isEmpty() && verifiedSentSelfReplies.isEmpty()) return emptyList()
         var trailingSelfStart = clean.size
         while (trailingSelfStart > 0 && clean[trailingSelfStart - 1].side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF) {
             trailingSelfStart--
@@ -662,12 +711,17 @@ internal object WeChatOcrChatNavigator {
                 validAnchors.any { bubblesMatchFuzzy(rawText, it) } ||
                 deliveredNormKeys.any { bubblesMatchFuzzy(nk, it) }
         }
-        // Fail closed unless either an already-delivered anchor appears inside `between`, OR `prevSelfIdx` itself
-        // is a verified known/recent RIGHT_SELF anchor (rescuing single sandwiched customer messages `[R1, M2, R2]`).
+        // Fail closed unless either an already-delivered customer anchor appears inside `between`, OR BOTH:
+        // 1) the trailing RIGHT_SELF bubble was actually sent in this session (`verifiedSentSelfReplies`), AND
+        // 2) `prevSelfIdx` matches the current live tail anchor (`validAnchors` or `lastDeliveredRightSelfPair`).
+        // Never self-authenticate historical `prevSelfIdx` from passive screen bubbles or stale repeated short replies!
         val lastKnownIdx = between.indexOfLast { b -> matchesKnownBubble(b.text) }
-        val prevSelfIsVerifiedAnchor = prevSelfIdx >= 0 && (
+        val trailingSelfWasSentLive = verifiedSentSelfReplies.any { sent ->
+            (trailingSelfStart until clean.size).any { tIdx -> bubblesMatchFuzzy(clean[tIdx].text, sent) }
+        }
+        val prevSelfIsVerifiedAnchor = prevSelfIdx >= 0 && trailingSelfWasSentLive && (
             validAnchors.any { bubblesMatchFuzzy(clean[prevSelfIdx].text, it) } ||
-                recentSelfReplies.any { bubblesMatchFuzzy(clean[prevSelfIdx].text, it) }
+                (lastDeliveredRightSelfPair != null && bubblesMatchFuzzy(clean[prevSelfIdx].text, lastDeliveredRightSelfPair.first))
             )
         if (lastKnownIdx >= between.lastIndex) return emptyList()
         if (lastKnownIdx < 0 && !prevSelfIsVerifiedAnchor) return emptyList()
@@ -1072,17 +1126,18 @@ internal object WeChatOcrChatNavigator {
         checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
         val committed = svc.commitTextToFocusedInput(cleanStableId, clearExisting = true)
         if (!committed.optBoolean("ok", false)) {
-            svc.performGlobalNamedAction("back")
+            if (findSolePrimaryWeChatMeta(svc) != null) {
+                svc.performGlobalNamedAction("back")
+            }
             return NavigationOutcome(false, errorCode = "SEARCH_INPUT_COMMIT_FAILED")
         }
         delay(900L)
-        if (svc.inspectImeVisibleForReconcile()) {
+        if (svc.inspectImeVisibleForReconcile() && findSolePrimaryWeChatMeta(svc) != null) {
             svc.performGlobalNamedAction("back")
             delay(550L)
         }
         val searchFrame = captureSilentPrimaryWindowOcr(svc)
         if (searchFrame == null) {
-            svc.performGlobalNamedAction("back")
             return NavigationOutcome(false, errorCode = "SEARCH_OCR_EMPTY")
         }
         val contactCandidates = searchFrame.blocks.filter { b ->

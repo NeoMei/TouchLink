@@ -555,6 +555,7 @@ data class LiveInboundMessage(
     val delivered: Boolean = false,
     val sourceProof: String = SOURCE_PROOF_A11Y_LIVE_CHAT,
     val captureConsentMode: String = "",
+    val expectedStickyHandleCode: String = "",
 ) {
     fun toWirePayload(): JSONObject = JSONObject().apply {
         if (subscriptionId.isNotBlank()) {
@@ -584,6 +585,9 @@ data class LiveInboundMessage(
         put("is_group", false)
         put("dedupe_key", dedupeKey)
         put("contact_verification_id", contactVerificationId)
+        if (expectedStickyHandleCode.isNotBlank()) {
+            put("expected_sticky_handle_code", expectedStickyHandleCode.trim())
+        }
     }
 }
 
