@@ -173,4 +173,69 @@ class VerifiedOperatorCommandTest {
         assertFalse(p.matches(c.copy(bindingVersion = 3), 2000L))
         assertFalse(p.matches(c.copy(serverVerificationId = ""), 2000L))
     }
+
+    private fun item(side: WeChatChatBackfillVerifier.ChatBubbleSide, text: String, idx: Int) =
+        WeChatChatBackfillVerifier.ParsedChatItem(
+            side = side,
+            text = text,
+            msgType = "text",
+            sectionTimeHint = "",
+            bounds = intArrayOf(150, 150 + idx * 100, 600, 210 + idx * 100),
+            confidence = 0.9f,
+        )
+
+    @Test fun selectsValidCommandBeforeNonCommandAndExecutesBurstInFifoPastReceipts() {
+        val left = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
+        val right = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
+
+        // Valid 接管 003 followed immediately by malformed 003，你好... must NOT be dropped.
+        val visibleMalformedTail = listOf(
+            item(right, "[003] 梅雪峰·003·酷客，等待接管。回复 接管 003", 0),
+            item(left, "接管 003", 1),
+            item(left, "003，你好，我是人工客服，请问有什么问题", 2),
+        )
+        assertEquals(
+            1,
+            VerifiedOperatorCommand.selectPendingOperatorCommandIndex(visibleMalformedTail) { _, _ -> false },
+        )
+
+        // Burst of 接管 003 + 回 003 你好 executes in FIFO order, even after [003] receipt lands below.
+        val visibleBurstWithReceipt = listOf(
+            item(right, "梅雪峰·003·酷客，等待接管。回复 接管 003", 0),
+            item(left, "接管 003", 1),
+            item(left, "回 003 你好", 2),
+            item(right, "[003] 已接管客户「酷客」", 3),
+        )
+        val submitted = mutableSetOf<String>()
+        val first = VerifiedOperatorCommand.selectPendingOperatorCommandIndex(visibleBurstWithReceipt) { a, c ->
+            "$a|${c.canonicalText}" in submitted
+        }
+        assertEquals(1, first)
+        submitted.add("${visibleBurstWithReceipt[0].text}|接管 003")
+
+        val second = VerifiedOperatorCommand.selectPendingOperatorCommandIndex(visibleBurstWithReceipt) { a, c ->
+            "$a|${c.canonicalText}" in submitted
+        }
+        assertEquals(2, second)
+        submitted.add("${visibleBurstWithReceipt[1].text}|回 003 你好")
+
+        assertNull(
+            VerifiedOperatorCommand.selectPendingOperatorCommandIndex(visibleBurstWithReceipt) { a, c ->
+                "$a|${c.canonicalText}" in submitted
+            },
+        )
+    }
+
+    @Test fun stopsBeforeNonReceiptSelfBubbleToPreventReplay() {
+        val left = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
+        val right = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
+        val visible = listOf(
+            item(right, "梅雪峰·003·酷客，等待接管。回复 接管 003", 0),
+            item(left, "接管 003", 1),
+            item(right, "我是人工客服，你有什么问题", 2),
+        )
+        assertNull(
+            VerifiedOperatorCommand.selectPendingOperatorCommandIndex(visible) { _, _ -> false },
+        )
+    }
 }
