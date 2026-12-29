@@ -4807,4 +4807,16 @@ class LocalScreenOcrCaptureTest {
         assertEquals("把图片添加到笔记", outBottom.secondaryText)
         assertEquals(0.99f, outBottom.secondaryConfidence, 0.0001f)
     }
+
+    @Test
+    fun shouldRunContrastConflictMlKitRecheckIncludesBottomBubbleAtCy880() {
+        val block = OcrLineBlock(
+            text = "请确认设有错别字、(A)",
+            boundsNorm = intArrayOf(189, 870, 675, 890),
+            confidence = 0.465f,
+            secondaryText = "请确认没有错别字ヽ(ˋД´)ノ",
+            secondaryConfidence = 0.914f,
+        )
+        assertTrue(LocalScreenOcrCapture.shouldRunContrastConflictMlKitRecheck(block))
+    }
 }

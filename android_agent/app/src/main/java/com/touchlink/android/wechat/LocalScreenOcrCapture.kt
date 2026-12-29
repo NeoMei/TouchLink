@@ -1518,7 +1518,7 @@ object LocalScreenOcrCapture {
         if (s.contains("微信号") || s.contains("wechat", ignoreCase = true)) return false
         if (block.boundsNorm.size != 4) return false
         val cy = (block.boundsNorm[1] + block.boundsNorm[3]) / 2
-        if (cy !in 145..875) return false
+        if (cy !in 145..915) return false
         val cp = WeChatChatBackfillVerifier.canonicalizeCjkSentencePunctuationLine(p) ?: return false
         val cs = WeChatChatBackfillVerifier.canonicalizeCjkSentencePunctuationLine(s) ?: return false
         return cp != cs
@@ -1533,11 +1533,11 @@ object LocalScreenOcrCapture {
         if (sourceBitmap.isRecycled) return blocks
         val candidates = blocks.mapIndexedNotNull { idx, b ->
             if (shouldRunContrastConflictMlKitRecheck(b)) idx to b else null
-        }.take(8)
+        }.sortedByDescending { it.second.boundsNorm[1] }.take(8)
         Log.i(
             LOG_TAG,
             "[LIVE_OCR_RECHECK] candidates=${candidates.size} details=" + candidates.joinToString(",") { (_, b) ->
-                "lines=${b.text.count { it == '\n' } + 1},b=${b.boundsNorm.joinToString(".")}"
+                "pConf=%.3f,secConf=%.3f,b=%s".format(b.confidence, b.secondaryConfidence, b.boundsNorm.joinToString("."))
             },
         )
         if (candidates.isEmpty()) return blocks
