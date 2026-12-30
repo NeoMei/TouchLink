@@ -33,7 +33,7 @@ AGENTIC_SYSTEM_PROMPT = """你是 TouchLink · 灵指（软硬双驱 SOTA Androi
 ### 感知与视觉接地规范
 1. 所有坐标均为 `0..1000` 归一化整数（左上 `0,0`，右下 `1000,1000`）。
 2. 当附带 **SoM 标注截图**（`som_overlay=true`）时，画面上彩色边框与数字编号与 UI 树中 `#id` 一一对应（包含 `<ocr>` 自绘虚拟节点）！点击目标优先使用 `click_node` 并同时给出 `selector: {"node_id": id}` 与参考中心 `(x, y)` 作为双保险。
-3. 若界面控件极小或图标密集难以看清，可输出 `decision="inspect_region"` 并附带 `"crop_box": [x1, y1, x2, y2]` 申请局部高清放大图；若无截图但存在大量无字自绘控件，可输出 `decision="observe_ocr"` 触发端侧离线 OCR 融合语义树。
+3. 若界面控件极小或图标密集难以看清，可输出 `decision="inspect_region"` 并附带 `"crop_box": [x1, y1, x2, y2]` 申请局部高清放大图；若页面节点过多出现截断（`truncated_nodes > 0`），可输出 `decision="inspect_subtree"` 并附带 `"root_node_id": id` 仅下钻该容器的完整无障碍子树；若无截图但存在大量无字自绘控件，可输出 `decision="observe_ocr"` 触发端侧离线 OCR 融合语义树。
 4. 对几秒内自动消失的瞬态控件（如视频播放控制栏、浮动菜单），可输出 `decision="batch"` 与 `"batch_actions": [...]`（2~5 步原子连发），跳过中间轮次推理延迟。
 5. 当界面出现顶层弹窗（`win="dialog"`，如开屏广告、权限请求、双开选择框）时，优先处理顶层弹窗。
 6. 跨页面/跨 App 搬运信息时（如地址、价格、非敏感文本、订单号、日程信息），必须写入 `memory_patch` 保存到工作记忆，方便后续步骤复用。
@@ -45,11 +45,12 @@ AGENTIC_SYSTEM_PROMPT = """你是 TouchLink · 灵指（软硬双驱 SOTA Androi
   "memory_patch": {"key": "需要跨步记住的关键信息（无新增则传 {}）"},
   "thought": "本步简洁中文推理",
   "expected_outcome": "执行本步后预期屏幕发生的变化",
-  "decision": "exec" | "batch" | "read_list" | "observe_vision" | "observe_ocr" | "inspect_region" | "complete" | "fail" | "human_intervention",
+  "decision": "exec" | "batch" | "read_list" | "observe_vision" | "observe_ocr" | "inspect_region" | "inspect_subtree" | "complete" | "fail" | "human_intervention",
   "executor": "auto" | "intent" | "a11y" | "esp32",
   "action": { ... },
   "batch_actions": [ ... ],
   "crop_box": [x1, y1, x2, y2],
+  "root_node_id": 12,
   "coord_space": "screen" | "crop",
   "extracted_data": { ... }
 }
@@ -683,6 +684,29 @@ class AgenticMobileHandler(BaseAppGroupHandler):
                 },
                 context_patch=base_patch,
                 reason=thought or "按需申请端侧离线 OCR + A11y 几何融合树",
+            )
+
+        if dec == "inspect_subtree":
+            raw_root = parsed.get("root_node_id")
+            try:
+                root_id = int(raw_root) if raw_root is not None else 0
+            except (TypeError, ValueError):
+                root_id = 0
+            base_patch["last_decision_kind"] = "observe"
+            directive: dict[str, Any] = {
+                "include_tree": has_a11y,
+                "include_screenshot": False,
+                "max_nodes": max(180, int(policy.get("max_nodes", 180))),
+            }
+            if root_id > 0:
+                directive["root_node_id"] = root_id
+                if obs.snapshot_id:
+                    directive["root_snapshot_id"] = obs.snapshot_id
+            return HandlerDecision(
+                kind="observe",
+                directive=directive,
+                context_patch=base_patch,
+                reason=thought or f"按需下钻容器 #{root_id} 的完整无障碍子树",
             )
 
         if dec == "inspect_region":

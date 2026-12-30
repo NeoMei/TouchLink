@@ -197,6 +197,8 @@ class HybridActionRouter internal constructor(
     suspend fun execute(action: JSONObject, policy: ExecPolicy): ExecResult {
         val type = action.optString("type", "").lowercase()
         val res = executeInternal(action, policy)
+        val frameAge = res.data?.optLong("frame_age_ms", -1L) ?: -1L
+        ActionDiagnosticsRing.global.record(actionType = type, result = res, frameAgeMs = frameAge)
         if (res.ok &&
             res.effectiveDeliveryState() != ExecResult.DELIVERY_NOT_DISPATCHED &&
             CausalFrameGate.isMutatingAction(type)

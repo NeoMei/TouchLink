@@ -740,6 +740,13 @@ internal interface ObservationBridge {
     fun currentActivity(): String
     fun currentActiveWindowId(): Int
     fun captureUiTree(maxNodes: Int, maskPasswords: Boolean, updateCache: Boolean): UiTreeSnapshot?
+    fun captureSubtree(
+        rootNodeId: Int,
+        snapshotId: String?,
+        maxNodes: Int,
+        maskPasswords: Boolean,
+        updateCache: Boolean,
+    ): UiTreeSnapshot? = null
     fun captureUiTreeForObserve(
         maxNodes: Int,
         maskPasswords: Boolean,
@@ -819,6 +826,21 @@ private class DefaultObservationBridge(
 
     override fun captureUiTree(maxNodes: Int, maskPasswords: Boolean, updateCache: Boolean): UiTreeSnapshot? =
         AgentAccessibilityService.instance?.captureUiTree(
+            maxNodes = maxNodes,
+            maskPasswords = maskPasswords,
+            updateCache = updateCache,
+        )
+
+    override fun captureSubtree(
+        rootNodeId: Int,
+        snapshotId: String?,
+        maxNodes: Int,
+        maskPasswords: Boolean,
+        updateCache: Boolean,
+    ): UiTreeSnapshot? =
+        AgentAccessibilityService.instance?.captureSubtree(
+            rootNodeId = rootNodeId,
+            snapshotId = snapshotId,
             maxNodes = maxNodes,
             maskPasswords = maskPasswords,
             updateCache = updateCache,
@@ -1010,6 +1032,8 @@ class ObservationCollector internal constructor(
         expectedBindingEpoch: UnreadReconcileBindingEpoch? = null,
         fuseOcr: Boolean = false,
         cropBox: IntArray? = null,
+        rootNodeId: Int? = null,
+        rootSnapshotId: String? = null,
     ): CollectedObservation {
         val hasA11y = bridge.hasA11y()
         val screenUnlocked = bridge.isDeviceUnlocked()
@@ -1158,6 +1182,25 @@ class ObservationCollector internal constructor(
             (fuseOcr || (includeScreenshot && OcrTreeFuser.shouldAutoFuseOcr(snap)))
 
         var activeSnap: UiTreeSnapshot? = snap
+        if (includeTree && hasA11y && rootNodeId != null && rootNodeId > 0) {
+            val drilled = bridge.captureSubtree(
+                rootNodeId = rootNodeId,
+                snapshotId = rootSnapshotId,
+                maxNodes = maxNodes,
+                maskPasswords = maskPasswords,
+                updateCache = true,
+            )
+            if (drilled != null) {
+                activeSnap = drilled
+                val drilledJson = drilled.toJson()
+                if (drilled.snapshotId.isNotEmpty()) envelope.put("snapshot_id", drilled.snapshotId)
+                envelope.put("tree_hash", drilled.treeHash)
+                envelope.put("node_count", drilled.nodes.size)
+                envelope.put("truncated_nodes", drilled.truncatedNodes)
+                envelope.put("nodes", drilledJson.optJSONArray("nodes") ?: JSONArray())
+                envelope.put("subtree_root_id", rootNodeId)
+            }
+        }
         var finalB64: String? = null
         var somApplied = false
 
