@@ -105,10 +105,15 @@ async def _ensure_user_device(
 ) -> dict[str, Any]:
     """Auto-provisions or rebinds an Android device for the signed-in user (no manual token copying)."""
     dev: Device | None = None
-    if preferred_device_id.strip():
-        candidate = await session.get(Device, preferred_device_id.strip())
-        if candidate is not None and (candidate.owner_user_id in (None, user.id)):
-            dev = candidate
+    preferred_id = preferred_device_id.strip()
+    preferred_taken_by_other = False
+    if preferred_id:
+        candidate = await session.get(Device, preferred_id)
+        if candidate is not None:
+            if candidate.owner_user_id in (None, user.id):
+                dev = candidate
+            else:
+                preferred_taken_by_other = True
     if dev is None:
         res = await session.execute(
             select(Device).where(Device.owner_user_id == user.id).order_by(Device.created_at.asc()).limit(1)
@@ -117,7 +122,12 @@ async def _ensure_user_device(
 
     fresh_token = generate_token("devtok")
     if dev is None:
-        dev_id = preferred_device_id.strip() or f"tl-{user.id[-8:]}-{secrets.token_hex(3)}"
+        if preferred_id and not preferred_taken_by_other:
+            dev_id = preferred_id
+        else:
+            dev_id = f"tl-{user.id[-8:]}-{secrets.token_hex(3)}"
+            while await session.get(Device, dev_id) is not None:
+                dev_id = f"tl-{user.id[-8:]}-{secrets.token_hex(4)}"
         dev = Device(
             id=dev_id,
             tenant_id=None,
