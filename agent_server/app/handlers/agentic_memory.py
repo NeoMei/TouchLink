@@ -332,8 +332,8 @@ def update_execution_incident(
     err_code = str(last_step.error_code or "").strip()
     is_safety_net_intercept = (
         err_code.startswith("SAFETY_NET_")
-        or err_code == "STALE_SNAPSHOT"
-        or last_step.executor_actual in ("safety_net", "fence")
+        or err_code in ("STALE_SNAPSHOT", "STALE_REF", "AMBIGUOUS_TARGET", "PIXEL_SAFETY_NET_CHANGED")
+        or last_step.executor_actual in ("safety_net", "pixel_safety_net", "fence")
     )
     act_type = str((last_action or {}).get("type") or "")
     is_failure = (not last_step.ok) or is_safety_net_intercept or (
@@ -356,8 +356,16 @@ def update_execution_incident(
         if err_code in ("SAFETY_NET_OCCUPIED", "STALE_SNAPSHOT")
         else (
             "safety_net_disappeared"
-            if err_code == "SAFETY_NET_DISAPPEARED"
-            else ("action_error" if not last_step.ok else "no_ui_effect")
+            if err_code in ("SAFETY_NET_DISAPPEARED", "STALE_REF")
+            else (
+                "ambiguous_target"
+                if err_code == "AMBIGUOUS_TARGET"
+                else (
+                    "pixel_safety_net_changed"
+                    if err_code == "PIXEL_SAFETY_NET_CHANGED"
+                    else ("action_error" if not last_step.ok else "no_ui_effect")
+                )
+            )
         )
     )
 
@@ -384,7 +392,11 @@ def format_execution_incident(incident: dict[str, Any] | None) -> str:
     if cat == "safety_net_occupied":
         guidance = "端侧执行前安全网检测到新弹窗或前台切换遮挡了原目标，请先处理当前顶层弹窗或核对前台应用！"
     elif cat == "safety_net_disappeared":
-        guidance = "端侧执行前安全网检测到原目标控件在落指前已消失或大幅移位，请基于最新 UI 树重新定位！"
+        guidance = "端侧检测到原目标控件已消失或快照引用失效（STALE_REF），禁止按旧坐标盲点，请基于最新 UI 树重新定位！"
+    elif cat == "ambiguous_target":
+        guidance = "选择器同时命中了多个独立控件（AMBIGUOUS_TARGET），请使用最新 UI 树中的精确 node_id、res_id 或显式指定 selector.index 消歧！"
+    elif cat == "pixel_safety_net_changed":
+        guidance = "空无障碍树落点像素终审检测到点击区域画面在决策期间已突变（可能有新消息/弹窗顶入），请基于最新截图重新选点！"
     elif cat == "checker_rejected":
         guidance = "独立终审 Checker 核验发现任务目标尚未在当前屏幕上真正闭环，请按终审缺失项补齐最后操作！"
     else:

@@ -6,6 +6,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.a11y.DropOutcome
 import com.touchlink.android.a11y.NativeTextDrop
+import com.touchlink.android.a11y.NodeResolveStatus
 import com.touchlink.android.a11y.NodeSelector
 import com.touchlink.android.a11y.UiNodeSummary
 import com.touchlink.android.a11y.UiTreeSnapshot
@@ -13,7 +14,16 @@ import com.touchlink.android.a11y.isPasswordInputType
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import kotlinx.coroutines.delay
+import org.json.JSONArray
 import org.json.JSONObject
+
+internal data class A11yNodeResolution(
+    val node: A11yNodeHandle?,
+    val summary: UiNodeSummary?,
+    val status: NodeResolveStatus,
+    val candidates: List<UiNodeSummary> = emptyList(),
+    val detail: String = "",
+)
 
 internal interface A11yNodeHandle {
     val isPassword: Boolean
@@ -33,6 +43,20 @@ internal interface A11yNodeHandle {
 internal interface A11yBridge {
     fun isAvailable(): Boolean
     fun findMatchingNode(selector: NodeSelector, snapshotId: String? = null): Pair<A11yNodeHandle?, UiNodeSummary?>
+    fun resolveMatchingNode(
+        selector: NodeSelector,
+        snapshotId: String? = null,
+        strict: Boolean = true,
+    ): A11yNodeResolution {
+        val (node, summary) = findMatchingNode(selector, snapshotId)
+        val status = when {
+            node != null -> NodeResolveStatus.MATCHED
+            summary != null && (summary.src == "ocr" || summary.src == "a11y+ocr") -> NodeResolveStatus.OCR_MATCHED
+            summary != null && selector.nodeId != null -> NodeResolveStatus.STALE_REF
+            else -> NodeResolveStatus.NOT_FOUND
+        }
+        return A11yNodeResolution(node, summary, status)
+    }
     fun findFocusedEditableNode(): A11yNodeHandle?
     suspend fun dispatchNormTap(normX: Int, normY: Int, durationMs: Long, slipPxX: Float = 0f, slipPxY: Float = 0f): Boolean
     suspend fun dispatchNormDoubleTap(normX: Int, normY: Int, dwellMs: Long, gapMs: Long, secondOffsetPxX: Float, secondOffsetPxY: Float): Boolean
@@ -137,6 +161,23 @@ private object DefaultA11yBridge : A11yBridge {
         return node?.let { ServiceA11yNodeHandle(it) } to summary
     }
 
+    override fun resolveMatchingNode(
+        selector: NodeSelector,
+        snapshotId: String?,
+        strict: Boolean,
+    ): A11yNodeResolution {
+        val svc = AgentAccessibilityService.instance
+            ?: return A11yNodeResolution(null, null, NodeResolveStatus.NOT_FOUND, detail = "AccessibilityService unavailable")
+        val resolved = svc.resolveMatchingNode(selector, snapshotId, strict = strict)
+        return A11yNodeResolution(
+            node = resolved.node?.let { ServiceA11yNodeHandle(it) },
+            summary = resolved.summary,
+            status = resolved.status,
+            candidates = resolved.candidates,
+            detail = resolved.detail,
+        )
+    }
+
     override fun findFocusedEditableNode(): A11yNodeHandle? {
         val svc = AgentAccessibilityService.instance ?: return null
         return svc.findFocusedEditableNode()?.let { ServiceA11yNodeHandle(it) }
@@ -213,6 +254,7 @@ class A11yExecutor internal constructor(
         snapshotId: String? = null,
         guardCheck: (() -> ExecResult?)? = null,
         allowClickFallback: Boolean = true,
+        strictRefResolution: Boolean = true,
     ): ExecResult {
         val t0 = System.currentTimeMillis()
         val verifyGuard: () -> ExecResult? = { guardCheck?.invoke() ?: guard.verify(action) }
@@ -231,10 +273,10 @@ class A11yExecutor internal constructor(
         val type = action.optString("type", "").lowercase()
         return when (type) {
             "click_node", "long_click_node" -> clickNode(
-                action, type == "long_click_node", humanize, snapshotId, t0, verifyGuard, allowClickFallback,
+                action, type == "long_click_node", humanize, snapshotId, t0, verifyGuard, allowClickFallback, strictRefResolution,
             )
-            "double_tap" -> doubleTap(action, humanize, snapshotId, t0, verifyGuard)
-            "set_text" -> setText(action, humanize, snapshotId, t0, verifyGuard)
+            "double_tap" -> doubleTap(action, humanize, snapshotId, t0, verifyGuard, strictRefResolution)
+            "set_text" -> setText(action, humanize, snapshotId, t0, verifyGuard, strictRefResolution)
             "scroll_node" -> scrollNode(action, humanize, snapshotId, t0, verifyGuard)
             "wait_node" -> waitNode(action, t0)
             "tap_coord" -> {
@@ -352,19 +394,65 @@ class A11yExecutor internal constructor(
         }
     }
 
+    private fun buildStrictRefFailure(
+        resolution: A11yNodeResolution,
+        t0: Long,
+    ): ExecResult? {
+        return when (resolution.status) {
+            NodeResolveStatus.AMBIGUOUS -> {
+                val candArr = JSONArray().apply {
+                    resolution.candidates.forEach { put(it.toJson()) }
+                }
+                AgentRuntime.log("L2", "[AMBIGUOUS_TARGET] 命中 ${resolution.candidates.size} 个独立控件，拒绝静默盲点")
+                ExecResult(
+                    ok = false,
+                    executorActual = "a11y",
+                    fallbackReason = "a11y_ambiguous_target",
+                    errorCode = "AMBIGUOUS_TARGET",
+                    detail = resolution.detail.ifBlank {
+                        "Selector matched ${resolution.candidates.size} distinct controls; specify selector.index or node_id"
+                    },
+                    latencyMs = System.currentTimeMillis() - t0,
+                    data = JSONObject().put("candidates", candArr),
+                )
+            }
+            NodeResolveStatus.STALE_REF -> {
+                AgentRuntime.log("L2", "[STALE_REF] 快照节点已从实屏消失，拒绝按旧坐标盲点")
+                ExecResult(
+                    ok = false,
+                    executorActual = "a11y",
+                    fallbackReason = "a11y_stale_ref",
+                    errorCode = "STALE_REF",
+                    detail = resolution.detail.ifBlank {
+                        "Snapshot node no longer exists on live screen; re-observe before clicking"
+                    },
+                    latencyMs = System.currentTimeMillis() - t0,
+                )
+            }
+            else -> null
+        }
+    }
+
     private suspend fun doubleTap(
         action: JSONObject,
         humanize: HumanizeMode,
         snapshotId: String?,
         t0: Long,
         verifyGuard: () -> ExecResult?,
+        strictRefResolution: Boolean,
     ): ExecResult {
         var target: Pair<Int, Int>? = null
         val selObj = action.optJSONObject("selector")
         if (selObj != null && selObj.length() > 0) {
-            val (node, summary) = bridge.findMatchingNode(NodeSelector.fromJson(selObj), snapshotId)
-            node?.recycle()
-            target = summary?.let { Humanizer.jitterPointInBounds(it.bounds, humanize) }
+            val resolution = bridge.resolveMatchingNode(NodeSelector.fromJson(selObj), snapshotId, strict = strictRefResolution)
+            resolution.node?.recycle()
+            if (strictRefResolution &&
+                (resolution.status == NodeResolveStatus.AMBIGUOUS ||
+                    (resolution.status == NodeResolveStatus.STALE_REF && !action.optBoolean("allow_stale_coord_fallback", false)))
+            ) {
+                buildStrictRefFailure(resolution, t0)?.let { return it }
+            }
+            target = resolution.summary?.let { Humanizer.jitterPointInBounds(it.bounds, humanize) }
         }
         val (x, y) = target ?: Humanizer.jitterCoord(action.optInt("x", 500), action.optInt("y", 500), humanize, 6)
         val dwell = Humanizer.tapDwellMs(humanize).coerceAtMost(110L)
@@ -448,9 +536,19 @@ class A11yExecutor internal constructor(
         t0: Long,
         verifyGuard: () -> ExecResult?,
         allowClickFallback: Boolean,
+        strictRefResolution: Boolean,
     ): ExecResult {
         val selector = NodeSelector.fromJson(action.optJSONObject("selector"))
-        val (node, summary) = bridge.findMatchingNode(selector, snapshotId)
+        val resolution = bridge.resolveMatchingNode(selector, snapshotId, strict = strictRefResolution)
+        if (strictRefResolution &&
+            (resolution.status == NodeResolveStatus.AMBIGUOUS ||
+                (resolution.status == NodeResolveStatus.STALE_REF && !action.optBoolean("allow_stale_coord_fallback", false)))
+        ) {
+            resolution.node?.recycle()
+            buildStrictRefFailure(resolution, t0)?.let { return it }
+        }
+        val node = resolution.node
+        val summary = resolution.summary
         val touchPoint = summary?.let { Humanizer.jitterPointInBounds(it.bounds, humanize) }
             ?: if (action.has("x") && action.has("y")) {
                 Humanizer.jitterCoord(action.optInt("x"), action.optInt("y"), humanize, maxRadius = 6)
@@ -533,18 +631,30 @@ class A11yExecutor internal constructor(
         snapshotId: String?,
         t0: Long,
         verifyGuard: () -> ExecResult?,
+        strictRefResolution: Boolean,
     ): ExecResult {
         val text = action.optString("text", "")
         val clearFirst = action.optBoolean("clear_first", true)
         val append = action.optBoolean("append", false)
         val submit = action.optBoolean("submit", false)
         val selObj = action.optJSONObject("selector")
-        val selector = if (selObj != null && selObj.length() > 0) {
+        val hasExplicitSelector = selObj != null && selObj.length() > 0
+        val selector = if (hasExplicitSelector) {
             NodeSelector.fromJson(selObj)
         } else {
             NodeSelector(editableOnly = true)
         }
-        val (node, summary) = bridge.findMatchingNode(selector, snapshotId)
+        val useStrict = strictRefResolution && hasExplicitSelector
+        val resolution = bridge.resolveMatchingNode(selector, snapshotId, strict = useStrict)
+        if (useStrict &&
+            (resolution.status == NodeResolveStatus.AMBIGUOUS ||
+                (resolution.status == NodeResolveStatus.STALE_REF && !action.optBoolean("allow_stale_coord_fallback", false)))
+        ) {
+            resolution.node?.recycle()
+            buildStrictRefFailure(resolution, t0)?.let { return it }
+        }
+        val node = resolution.node
+        val summary = resolution.summary
         val center = summary?.let { Humanizer.jitterPointInBounds(it.bounds, humanize) }
             ?: if (action.has("x") && action.has("y")) {
                 Humanizer.jitterCoord(action.optInt("x"), action.optInt("y"), humanize, maxRadius = 6)

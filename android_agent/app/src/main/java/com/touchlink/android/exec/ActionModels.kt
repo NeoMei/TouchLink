@@ -16,6 +16,7 @@ import com.touchlink.android.a11y.SomAnnotator
 import com.touchlink.android.a11y.UiTreeExtractDiagStats
 import com.touchlink.android.a11y.UiTreeExtractor
 import com.touchlink.android.a11y.UiTreeSnapshot
+import com.touchlink.android.capture.CausalFrameGate
 import com.touchlink.android.capture.ScreenCaptureManager
 import com.touchlink.android.overlay.CaptureOverlayGate
 import com.touchlink.android.wechat.GuardDecision
@@ -52,6 +53,9 @@ data class ExecPolicy(
     val expect: JSONObject? = null,
     val deadlineMs: Long = 0L,
     val safetyNet: Boolean = true,
+    val strictRefResolution: Boolean = true,
+    val pixelSafetyNet: Boolean = true,
+    val pixelCheckMinAgeMs: Long = 1200L,
     val safetyMode: SafetyGate.Mode = SafetyGate.Mode.PAYMENTS,
     val blockedPackages: Set<String> = emptySet(),
     val approvalTreeHash: String? = null,
@@ -94,6 +98,9 @@ data class ExecPolicy(
                 expect = obj.optJSONObject("expect"),
                 deadlineMs = obj.optLong("deadline_ms", 0L).coerceIn(0L, 180_000L),
                 safetyNet = obj.optBoolean("safety_net", true),
+                strictRefResolution = obj.optBoolean("strict_ref_resolution", true),
+                pixelSafetyNet = obj.optBoolean("pixel_safety_net", true),
+                pixelCheckMinAgeMs = obj.optLong("pixel_check_min_age_ms", 1200L).coerceIn(0L, 30_000L),
                 safetyMode = SafetyGate.Mode.fromString(obj.optString("safety_mode", "payments")),
                 blockedPackages = blockedSet,
                 approvalTreeHash = obj.optString("approval_tree_hash", "").ifBlank { null },
@@ -811,6 +818,7 @@ private class DefaultObservationBridge(
 
     override fun clearObservationCaches() {
         AgentAccessibilityService.instance?.clearObservationCaches()
+        PixelSnapshotAnchorStore.clear()
     }
 
     override fun getDisplaySize(): Pair<Int, Int> {
@@ -852,6 +860,7 @@ private class DefaultObservationBridge(
 
     override fun clearScreenCaptureCache() {
         screenCapture?.clearCachedFrame()
+        PixelSnapshotAnchorStore.clear()
     }
 
     override suspend fun captureMediaProjection(
@@ -1032,6 +1041,7 @@ class ObservationCollector internal constructor(
             postGuardAllowedValue: Boolean = guardDecision.allowed && blockedDecision.allowed,
         ): CollectedObservation {
             previousObservedSnapshot = null
+            PixelSnapshotAnchorStore.clear()
             bridge.clearObservationCaches()
             bridge.clearScreenCaptureCache()
             val preGuardCount = rawEnvelope.optJSONArray("nodes")?.length() ?: 0
@@ -1230,6 +1240,22 @@ class ObservationCollector internal constructor(
             }
 
             if (includeScreenshot) {
+                val frameTsMs = if (cap.capturedAtMs > 0L) cap.capturedAtMs else System.currentTimeMillis()
+                // Anchor unannotated grayscale pixels under snapshot_id for empty-tree pre-tap verification
+                if (!cap.jpegBase64.isNullOrBlank() && !cap.blocked) {
+                    val anchorSnapId = envelope.optString("snapshot_id", "").ifBlank {
+                        UiTreeExtractor.nextSnapshotId().also { envelope.put("snapshot_id", it) }
+                    }
+                    val anchorFrame = if (cap.source == "media_projection") {
+                        ScreenCaptureManager.activeInstance?.latestGrayFrame()?.takeIf {
+                            kotlin.math.abs(it.capturedAtMs - frameTsMs) <= 500L
+                        }
+                    } else {
+                        null
+                    } ?: GrayFrame.fromJpegBase64(cap.jpegBase64, capturedAtMs = frameTsMs)
+                    PixelSnapshotAnchorStore.put(anchorSnapId, anchorFrame)
+                }
+
                 var outJpeg = cap.jpegBase64
                 var outSom = cap.somApplied
                 if (wantOcrFusion && somOverlay && outJpeg != null && activeSnap != null && activeSnap.nodes.isNotEmpty()) {
@@ -1244,6 +1270,11 @@ class ObservationCollector internal constructor(
                 somApplied = outSom
                 if (outJpeg != null) {
                     envelope.put("screenshot_b64", outJpeg)
+                    envelope.put("captured_at_ms", frameTsMs)
+                    envelope.put("frame_age_ms", max(0L, System.currentTimeMillis() - frameTsMs))
+                    if (cap.frameUnchangedAfterAction) {
+                        envelope.put("frame_unchanged_after_action", true)
+                    }
                 } else {
                     envelope.put("screenshot_b64", JSONObject.NULL)
                 }
@@ -1461,10 +1492,11 @@ class ObservationCollector internal constructor(
                     ScreenshotCaptureResult(null, "blocked_wechat_isolation", blocked = true)
                 } else {
                     bridge.invalidateScreenCaptureAtOrBefore(engine.lastIsolationBlockedAtMs())
+                    val minFreshMs = max(System.currentTimeMillis(), CausalFrameGate.minRequiredFrameTimeMs())
                     bridge.captureMediaProjection(
                         somNodes = somNodes,
                         quality = quality,
-                        minFrameTimeMs = System.currentTimeMillis(),
+                        minFrameTimeMs = minFreshMs,
                     )
                 }
             }
@@ -1472,7 +1504,7 @@ class ObservationCollector internal constructor(
             bridge.captureMediaProjection(
                 somNodes = somNodes,
                 quality = quality,
-                minFrameTimeMs = 0L,
+                minFrameTimeMs = CausalFrameGate.minRequiredFrameTimeMs(),
             )
         }
     }

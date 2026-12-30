@@ -1,16 +1,28 @@
 package com.touchlink.android.exec
 
 import com.touchlink.android.a11y.AgentAccessibilityService
+import com.touchlink.android.a11y.NodeResolveStatus
 import com.touchlink.android.a11y.NodeSelector
+import com.touchlink.android.a11y.UiNodeSummary
 import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.agent.AgentRuntime
+import com.touchlink.android.capture.CausalFrameGate
+import com.touchlink.android.capture.ScreenCaptureManager
 import com.touchlink.android.wechat.SOURCE_PROOF_OCR_CONTACT_PROFILE
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import com.touchlink.android.wechat.WeChatIsolationController
 import com.touchlink.android.wechat.WeChatVerifiedSendOcr
 import kotlinx.coroutines.delay
+import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.random.Random
+
+internal data class RouterSelectorResolution(
+    val center: Pair<Int, Int>?,
+    val status: NodeResolveStatus = NodeResolveStatus.MATCHED,
+    val candidates: List<UiNodeSummary> = emptyList(),
+    val detail: String = "",
+)
 
 internal interface RouterA11yBridge {
     fun hasService(): Boolean
@@ -20,6 +32,21 @@ internal interface RouterA11yBridge {
     fun getCachedSnapshot(snapshotId: String?): UiTreeSnapshot? = null
     fun eventsSince(sinceMs: Long): List<String>
     fun resolveSelectorCenter(selObj: JSONObject, humanize: HumanizeMode, snapshotId: String?): Pair<Int, Int>?
+    fun resolveSelectorStrict(
+        selObj: JSONObject,
+        humanize: HumanizeMode,
+        snapshotId: String?,
+        strict: Boolean,
+    ): RouterSelectorResolution {
+        val center = resolveSelectorCenter(selObj, humanize, snapshotId)
+        return RouterSelectorResolution(
+            center = center,
+            status = if (center != null) NodeResolveStatus.MATCHED else NodeResolveStatus.NOT_FOUND,
+        )
+    }
+    fun getPixelAnchor(snapshotId: String?): GrayFrame? = null
+    suspend fun captureLiveGrayFrame(): GrayFrame? = null
+    fun onMutatingActionCompleted(ackMs: Long, settleFloorMs: Long) {}
 }
 
 internal object VerifiedSendRoutingPolicy {
@@ -102,6 +129,50 @@ private object DefaultRouterA11yBridge : RouterA11yBridge {
         runCatching { node?.recycle() }
         return summary?.let { Humanizer.jitterPointInBounds(it.bounds, humanize) }
     }
+
+    override fun resolveSelectorStrict(
+        selObj: JSONObject,
+        humanize: HumanizeMode,
+        snapshotId: String?,
+        strict: Boolean,
+    ): RouterSelectorResolution {
+        val svc = AgentAccessibilityService.instance
+            ?: return RouterSelectorResolution(null, NodeResolveStatus.NOT_FOUND)
+        val resolved = svc.resolveMatchingNode(NodeSelector.fromJson(selObj), snapshotId, strict = strict)
+        @Suppress("DEPRECATION")
+        runCatching { resolved.node?.recycle() }
+        return RouterSelectorResolution(
+            center = resolved.summary?.let { Humanizer.jitterPointInBounds(it.bounds, humanize) },
+            status = resolved.status,
+            candidates = resolved.candidates,
+            detail = resolved.detail,
+        )
+    }
+
+    override fun getPixelAnchor(snapshotId: String?): GrayFrame? = PixelSnapshotAnchorStore.get(snapshotId)
+
+    override suspend fun captureLiveGrayFrame(): GrayFrame? {
+        val svc = AgentAccessibilityService.instance
+        if (svc != null && !svc.isDeviceInteractiveAndUnlocked()) return null
+        val guardDecision = svc?.evaluateLiveGuardForCapture()
+            ?: WeChatIsolationController.engine.checkScreenshotAllowed()
+        if (!guardDecision.allowed) return null
+        ScreenCaptureManager.activeInstance?.latestGrayFrame()?.let { return it }
+        if (svc != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            val cap = svc.takeScreenshotJpegBase64(quality = 65, maxDim = 480, somNodes = null, overlayGate = null)
+            if (!cap.blocked && !cap.jpegBase64.isNullOrBlank()) {
+                return GrayFrame.fromJpegBase64(
+                    cap.jpegBase64,
+                    capturedAtMs = if (cap.capturedAtMs > 0L) cap.capturedAtMs else System.currentTimeMillis(),
+                )
+            }
+        }
+        return null
+    }
+
+    override fun onMutatingActionCompleted(ackMs: Long, settleFloorMs: Long) {
+        CausalFrameGate.recordMutatingActionAck(ackMs = ackMs, settleFloorMs = settleFloorMs)
+    }
 }
 
 class HybridActionRouter internal constructor(
@@ -124,6 +195,18 @@ class HybridActionRouter internal constructor(
     )
 
     suspend fun execute(action: JSONObject, policy: ExecPolicy): ExecResult {
+        val type = action.optString("type", "").lowercase()
+        val res = executeInternal(action, policy)
+        if (res.ok && CausalFrameGate.isMutatingAction(type)) {
+            bridge.onMutatingActionCompleted(
+                ackMs = System.currentTimeMillis(),
+                settleFloorMs = CausalFrameGate.settleFloorForExecutor(res.executorActual),
+            )
+        }
+        return res
+    }
+
+    private suspend fun executeInternal(action: JSONObject, policy: ExecPolicy): ExecResult {
         val rawType = action.optString("type", "").lowercase()
         val requireVerifiedStable = VerifiedSendRoutingPolicy.isVerifiedStableRequired(action)
         val expectedStable = action.optString("expected_stable_contact_id", "").trim()
@@ -332,11 +415,60 @@ class HybridActionRouter internal constructor(
             }
         }
 
+        // Empty-A11y-tree / Clean-OS / pure-coordinate 64x64 local pixel patch verifier (TL-02)
+        if (!requireVerifiedStable &&
+            effectivePolicy.safetyNet &&
+            effectivePolicy.pixelSafetyNet &&
+            type in PixelPatchSafetyNet.VALIDATED_ACTIONS &&
+            !effectivePolicy.snapshotId.isNullOrBlank() &&
+            (preValidatedLiveSnap == null || preValidatedLiveSnap.nodes.isEmpty())
+        ) {
+            val targetPt = resolvePixelCheckPoint(effectiveAction, healedCenterOverride)
+            if (targetPt != null) {
+                val refFrame = bridge.getPixelAnchor(effectivePolicy.snapshotId)
+                if (refFrame != null) {
+                    val nowCheckMs = System.currentTimeMillis()
+                    if (effectivePolicy.pixelCheckMinAgeMs == 0L ||
+                        (nowCheckMs - refFrame.capturedAtMs) >= effectivePolicy.pixelCheckMinAgeMs
+                    ) {
+                        val liveFrame = bridge.captureLiveGrayFrame()
+                        if (liveFrame != null) {
+                            when (val pVerdict = PixelPatchSafetyNet.evaluate(
+                                refFrame = refFrame,
+                                liveFrame = liveFrame,
+                                normX = targetPt.first,
+                                normY = targetPt.second,
+                                nowMs = nowCheckMs,
+                                minAgeMs = effectivePolicy.pixelCheckMinAgeMs,
+                            )) {
+                                is PixelSafetyNetVerdict.Intercepted -> {
+                                    AgentRuntime.log("SAFE", "[${pVerdict.errorCode}] 空树像素终审拦截($type): ${pVerdict.detail}")
+                                    return ExecResult(
+                                        ok = false,
+                                        executorActual = "pixel_safety_net",
+                                        fallbackReason = "pixel_safety_net_changed",
+                                        errorCode = pVerdict.errorCode,
+                                        detail = pVerdict.detail,
+                                        data = pVerdict.metrics.toJson(),
+                                    )
+                                }
+                                is PixelSafetyNetVerdict.Pass -> Unit
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Step 0: Direct L3 ESP32 actions or forced hardware policy
         val isExplicitEspAction = type.startsWith("esp_")
         val isPkgForcedEsp = currentPkg.isNotBlank() && currentPkg in effectivePolicy.esp32OnlyPackages
         if (!requireVerifiedStable && (isExplicitEspAction || effectivePolicy.executor == "esp32")) {
-            val center = healedCenterOverride ?: resolvePointIfA11yAvailable(effectiveAction, humanize, effectivePolicy.snapshotId)
+            val (center, strictErr) = resolvePointWithStrictCheck(
+                effectiveAction, humanize, effectivePolicy.snapshotId, effectivePolicy.strictRefResolution,
+                healedCenterOverride,
+            )
+            if (strictErr != null) return strictErr
             verifyGuard()?.let { return it }
             val espRes = esp32Executor.executeWithGuard(
                 action = effectiveAction,
@@ -371,7 +503,11 @@ class HybridActionRouter internal constructor(
         if (!approved && !preferEditor && VerifiedSendRoutingPolicy.canUseStealthEsp32(requireVerifiedStable, humanize, effectivePolicy.executor) &&
             esp32Executor.isReady() && canFallbackToEsp32(type)
         ) {
-            val pt = healedCenterOverride ?: resolvePointIfA11yAvailable(effectiveAction, humanize, effectivePolicy.snapshotId)
+            val (pt, strictErr) = resolvePointWithStrictCheck(
+                effectiveAction, humanize, effectivePolicy.snapshotId, effectivePolicy.strictRefResolution,
+                healedCenterOverride,
+            )
+            if (strictErr != null) return strictErr
             val needsCoords = type in setOf("click_node", "long_click_node", "tap_coord", "double_tap")
             if (!needsCoords || pt != null) {
                 verifyGuard()?.let { return it }
@@ -395,7 +531,11 @@ class HybridActionRouter internal constructor(
         // If current package is marked esp32-only for UI interactions, skip L2 A11y
         if (!requireVerifiedStable && isPkgForcedEsp) {
             AgentRuntime.log("RTR", "包名 $currentPkg 命中强制硬件策略，直走 ESP32")
-            val center = healedCenterOverride ?: resolvePointIfA11yAvailable(effectiveAction, humanize, effectivePolicy.snapshotId)
+            val (center, strictErr) = resolvePointWithStrictCheck(
+                effectiveAction, humanize, effectivePolicy.snapshotId, effectivePolicy.strictRefResolution,
+                healedCenterOverride,
+            )
+            if (strictErr != null) return strictErr
             verifyGuard()?.let { return it }
             val res = esp32Executor.executeWithGuard(
                 action = effectiveAction,
@@ -458,8 +598,10 @@ class HybridActionRouter internal constructor(
             snapshotId = effectivePolicy.snapshotId,
             guardCheck = dispatchGuard,
             allowClickFallback = !approved,
+            strictRefResolution = effectivePolicy.strictRefResolution,
         )
         if (!l2Result.ok && ActionIsolationGuard.isBlockedResult(l2Result)) return l2Result
+        if (!l2Result.ok && isStrictRefFailure(l2Result)) return l2Result
         if (requireVerifiedStable && !l2Result.ok) {
             verifyGuard()?.let { return it }
             return l2Result.copy(
@@ -563,6 +705,66 @@ class HybridActionRouter internal constructor(
         if (!res.ok || policy.expect == null) return res
         val met = a11yExecutor.verifyExpect(policy.expect, beforeHash)
         return res.copy(expectMet = met)
+    }
+
+    private fun isStrictRefFailure(res: ExecResult): Boolean =
+        res.errorCode in setOf("STALE_REF", "AMBIGUOUS_TARGET") ||
+            res.fallbackReason in setOf("a11y_stale_ref", "a11y_ambiguous_target")
+
+    private fun resolvePixelCheckPoint(
+        action: JSONObject,
+        healedCenter: Pair<Int, Int>?,
+    ): Pair<Int, Int>? {
+        if (healedCenter != null) return healedCenter
+        val x = if (action.has("x")) action.optInt("x", -1) else -1
+        val y = if (action.has("y")) action.optInt("y", -1) else -1
+        if (x in 0..1000 && y in 0..1000) return x to y
+        return null
+    }
+
+    private fun resolvePointWithStrictCheck(
+        action: JSONObject,
+        humanize: HumanizeMode,
+        snapshotId: String?,
+        strictRefResolution: Boolean,
+        healedCenterOverride: Pair<Int, Int>?,
+    ): Pair<Pair<Int, Int>?, ExecResult?> {
+        if (healedCenterOverride != null) return healedCenterOverride to null
+        val selObj = action.optJSONObject("selector")
+        if (bridge.hasService() && selObj != null && selObj.length() > 0) {
+            val res = bridge.resolveSelectorStrict(selObj, humanize, snapshotId, strict = strictRefResolution)
+            if (strictRefResolution) {
+                if (res.status == NodeResolveStatus.AMBIGUOUS) {
+                    val candArr = JSONArray().apply { res.candidates.forEach { put(it.toJson()) } }
+                    return null to ExecResult(
+                        ok = false,
+                        executorActual = "a11y",
+                        fallbackReason = "a11y_ambiguous_target",
+                        errorCode = "AMBIGUOUS_TARGET",
+                        detail = res.detail.ifBlank {
+                            "Selector matched ${res.candidates.size} distinct controls; specify selector.index or node_id"
+                        },
+                        data = JSONObject().put("candidates", candArr),
+                    )
+                }
+                if (res.status == NodeResolveStatus.STALE_REF && !action.optBoolean("allow_stale_coord_fallback", false)) {
+                    return null to ExecResult(
+                        ok = false,
+                        executorActual = "a11y",
+                        fallbackReason = "a11y_stale_ref",
+                        errorCode = "STALE_REF",
+                        detail = res.detail.ifBlank {
+                            "Snapshot node no longer exists on live screen; re-observe before clicking"
+                        },
+                    )
+                }
+            }
+            if (res.center != null) return res.center to null
+        }
+        if (action.has("x") && action.has("y")) {
+            return Humanizer.jitterCoord(action.optInt("x"), action.optInt("y"), humanize, maxRadius = 6) to null
+        }
+        return null to null
     }
 
     private fun resolvePointIfA11yAvailable(

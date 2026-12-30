@@ -73,10 +73,12 @@ data class NodeSelector(
     val editableOnly: Boolean = false,
     val scrollableOnly: Boolean = false,
     val index: Int = 0,
+    val hasExplicitIndex: Boolean = false,
 ) {
     companion object {
         fun fromJson(obj: JSONObject?): NodeSelector {
             if (obj == null) return NodeSelector()
+            val explicitIdx = obj.has("index") && !obj.isNull("index")
             return NodeSelector(
                 nodeId = if (obj.has("node_id") && !obj.isNull("node_id")) obj.optInt("node_id") else null,
                 resId = obj.optString("res_id", "").ifBlank { null },
@@ -89,8 +91,102 @@ data class NodeSelector(
                 editableOnly = obj.optBoolean("editable_only", false),
                 scrollableOnly = obj.optBoolean("scrollable_only", false),
                 index = obj.optInt("index", 0).coerceAtLeast(0),
+                hasExplicitIndex = explicitIdx,
             )
         }
+    }
+}
+
+enum class NodeResolveStatus {
+    MATCHED,
+    OCR_MATCHED,
+    STALE_REF,
+    AMBIGUOUS,
+    NOT_FOUND,
+}
+
+data class ResolvedNodeMatch(
+    val node: AccessibilityNodeInfo?,
+    val summary: UiNodeSummary?,
+    val status: NodeResolveStatus,
+    val candidates: List<UiNodeSummary> = emptyList(),
+    val detail: String = "",
+)
+
+internal object StrictSelectorResolver {
+    private const val SAME_CONTROL_CENTER_DIST = 28.0
+    private const val MAX_AMBIGUOUS_CANDIDATES = 5
+
+    /**
+     * Collapses nested matches that refer to the same visual control (e.g., clickable container + child TextView)
+     * so strict ambiguity detection only fires when multiple distinct on-screen controls match a selector.
+     */
+    fun <T> collapseSameControlMatches(
+        items: List<Pair<T, UiNodeSummary>>,
+    ): List<Pair<T, UiNodeSummary>> {
+        if (items.size <= 1) return items
+        val distinct = ArrayList<Pair<T, UiNodeSummary>>(items.size)
+        for (entry in items) {
+            val cand = entry.second
+            val existingIdx = distinct.indexOfFirst { (_, kept) -> isSameVisualControl(kept, cand) }
+            if (existingIdx < 0) {
+                distinct.add(entry)
+            } else {
+                val existing = distinct[existingIdx].second
+                val candBetter = (cand.isInteractive() && !existing.isInteractive()) ||
+                    (cand.isInteractive() == existing.isInteractive() && rectArea(cand.bounds) < rectArea(existing.bounds))
+                if (candBetter) {
+                    distinct[existingIdx] = entry
+                }
+            }
+        }
+        return distinct
+    }
+
+    fun <T> resolve(
+        items: List<Pair<T, UiNodeSummary>>,
+        selector: NodeSelector,
+        targetSummary: UiNodeSummary? = null,
+    ): Triple<NodeResolveStatus, Pair<T, UiNodeSummary>?, List<UiNodeSummary>> {
+        if (items.isEmpty()) {
+            if (targetSummary != null) {
+                return if (targetSummary.src == "ocr" || targetSummary.src == "a11y+ocr") {
+                    Triple(NodeResolveStatus.OCR_MATCHED, null, emptyList())
+                } else {
+                    Triple(NodeResolveStatus.STALE_REF, null, emptyList())
+                }
+            }
+            return Triple(NodeResolveStatus.NOT_FOUND, null, emptyList())
+        }
+
+        val distinct = collapseSameControlMatches(items)
+        if (distinct.size > 1 && !selector.hasExplicitIndex) {
+            return Triple(
+                NodeResolveStatus.AMBIGUOUS,
+                null,
+                distinct.map { it.second }.take(MAX_AMBIGUOUS_CANDIDATES),
+            )
+        }
+        val pool = if (selector.hasExplicitIndex) items else distinct
+        val pickedIdx = selector.index.coerceIn(0, pool.size - 1)
+        return Triple(NodeResolveStatus.MATCHED, pool[pickedIdx], emptyList())
+    }
+
+    private fun isSameVisualControl(a: UiNodeSummary, b: UiNodeSummary): Boolean {
+        if (a.bounds.size != 4 || b.bounds.size != 4) return false
+        val (ax, ay) = a.centerNorm()
+        val (bx, by) = b.centerNorm()
+        val dx = (ax - bx).toDouble()
+        val dy = (ay - by).toDouble()
+        if (kotlin.math.hypot(dx, dy) > SAME_CONTROL_CENTER_DIST) return false
+        val aContainsB = bx in (a.bounds[0] - 8)..(a.bounds[2] + 8) && by in (a.bounds[1] - 8)..(a.bounds[3] + 8)
+        val bContainsA = ax in (b.bounds[0] - 8)..(b.bounds[2] + 8) && ay in (b.bounds[1] - 8)..(b.bounds[3] + 8)
+        return aContainsB || bContainsA
+    }
+
+    private fun rectArea(b: IntArray): Int {
+        if (b.size != 4) return Int.MAX_VALUE
+        return max(1, b[2] - b[0]) * max(1, b[3] - b[1])
     }
 }
 
@@ -100,6 +196,8 @@ data class ScreenshotCaptureResult(
     val blocked: Boolean,
     val somApplied: Boolean = false,
     val visualHash: String = "",
+    val capturedAtMs: Long = 0L,
+    val frameUnchangedAfterAction: Boolean = false,
 )
 
 class AgentAccessibilityService : AccessibilityService() {
@@ -3522,9 +3620,20 @@ class AgentAccessibilityService : AccessibilityService() {
         selector: NodeSelector,
         snapshotId: String? = null,
     ): Pair<AccessibilityNodeInfo?, UiNodeSummary?> {
+        val resolved = resolveMatchingNode(selector, snapshotId, strict = false)
+        return resolved.node to resolved.summary
+    }
+
+    fun resolveMatchingNode(
+        selector: NodeSelector,
+        snapshotId: String? = null,
+        strict: Boolean = true,
+    ): ResolvedNodeMatch {
         val (screenW, screenH) = getScreenSize()
         val collected = collectInteractiveWindows(screenW, screenH)
-        if (collected.appWindows.isEmpty()) return null to null
+        if (collected.appWindows.isEmpty()) {
+            return ResolvedNodeMatch(null, null, NodeResolveStatus.NOT_FOUND, detail = "No active app windows")
+        }
 
         val cachedTarget = selector.nodeId?.let { getCachedNodeSummaryWithMode(it, snapshotId) }
         val targetSummary = cachedTarget?.first
@@ -3570,16 +3679,65 @@ class AgentAccessibilityService : AccessibilityService() {
         }
 
         if (matches.isEmpty()) {
-            if (targetSummary != null) return null to targetSummary
+            if (targetSummary != null) {
+                return if (targetSummary.src == "ocr" || targetSummary.src == "a11y+ocr") {
+                    ResolvedNodeMatch(null, targetSummary, NodeResolveStatus.OCR_MATCHED)
+                } else {
+                    ResolvedNodeMatch(
+                        node = null,
+                        summary = targetSummary,
+                        status = NodeResolveStatus.STALE_REF,
+                        detail = "Snapshot node #${targetSummary.id} (${targetSummary.text.ifBlank { targetSummary.desc.ifBlank { targetSummary.res } }}) no longer exists on live screen",
+                    )
+                }
+            }
             val cachedMatches = getCachedSnapshot(snapshotId)?.nodes?.filter { n ->
                 (n.src == "ocr" || n.src == "a11y+ocr") && OcrTreeFuser.matchesSelectorOnSummary(n, selector)
             }.orEmpty()
             if (cachedMatches.isNotEmpty()) {
+                if (strict && cachedMatches.size > 1 && !selector.hasExplicitIndex) {
+                    return ResolvedNodeMatch(
+                        node = null,
+                        summary = null,
+                        status = NodeResolveStatus.AMBIGUOUS,
+                        candidates = cachedMatches.take(5),
+                        detail = "Selector matched ${cachedMatches.size} OCR nodes; specify selector.index or node_id",
+                    )
+                }
                 val idx = selector.index.coerceIn(0, cachedMatches.size - 1)
-                return null to cachedMatches[idx]
+                return ResolvedNodeMatch(null, cachedMatches[idx], NodeResolveStatus.OCR_MATCHED)
             }
-            return null to null
+            return ResolvedNodeMatch(null, null, NodeResolveStatus.NOT_FOUND, detail = "No matching live node")
         }
+
+        val summaries = matches.map { nodeToSummary(it, screenW, screenH) }
+        if (strict) {
+            val paired = matches.indices.map { i -> matches[i] to summaries[i] }
+            val (status, pickedPair, candidates) = StrictSelectorResolver.resolve(paired, selector, targetSummary)
+            if (status == NodeResolveStatus.AMBIGUOUS) {
+                for (m in matches) {
+                    @Suppress("DEPRECATION")
+                    runCatching { m.recycle() }
+                }
+                return ResolvedNodeMatch(
+                    node = null,
+                    summary = null,
+                    status = NodeResolveStatus.AMBIGUOUS,
+                    candidates = candidates,
+                    detail = "Selector matched ${candidates.size} distinct controls; specify selector.index or node_id",
+                )
+            }
+            val pickedNode = pickedPair?.first
+            for (m in matches) {
+                if (m !== pickedNode) {
+                    @Suppress("DEPRECATION")
+                    runCatching { m.recycle() }
+                }
+            }
+            val summary = targetSummary ?: pickedPair?.second
+            return ResolvedNodeMatch(pickedNode, summary, NodeResolveStatus.MATCHED)
+        }
+
         val pickedIdx = selector.index.coerceIn(0, matches.size - 1)
         val picked = matches[pickedIdx]
         for (i in matches.indices) {
@@ -3588,8 +3746,8 @@ class AgentAccessibilityService : AccessibilityService() {
                 runCatching { matches[i].recycle() }
             }
         }
-        val summary = targetSummary ?: nodeToSummary(picked, screenW, screenH)
-        return picked to summary
+        val summary = targetSummary ?: summaries[pickedIdx]
+        return ResolvedNodeMatch(picked, summary, NodeResolveStatus.MATCHED)
     }
 
     private fun matchesSummary(
@@ -4536,9 +4694,14 @@ class AgentAccessibilityService : AccessibilityService() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return ScreenshotCaptureResult(null, "a11y_unsupported", false)
         }
-        val elapsed = System.currentTimeMillis() - lastScreenshotTimeMs
-        if (elapsed in 0..1080L) {
-            delay(1080L - elapsed)
+        val nowBeforeShot = System.currentTimeMillis()
+        val causalMinMs = com.touchlink.android.capture.CausalFrameGate.minRequiredFrameTimeMs()
+        val causalDelayMs = (causalMinMs - nowBeforeShot).coerceIn(0L, 400L)
+        val elapsed = nowBeforeShot - lastScreenshotTimeMs
+        val throttleDelayMs = if (elapsed in 0..1080L) 1080L - elapsed else 0L
+        val waitMs = max(causalDelayMs, throttleDelayMs)
+        if (waitMs > 0L) {
+            delay(waitMs)
         }
         val guardAfterThrottle = evaluateLiveGuardForCapture()
         if (!guardAfterThrottle.allowed) {
@@ -4632,6 +4795,7 @@ class AgentAccessibilityService : AccessibilityService() {
                                         blocked = false,
                                         somApplied = !somNodes.isNullOrEmpty(),
                                         visualHash = vHash,
+                                        capturedAtMs = System.currentTimeMillis(),
                                     )
                                 } finally {
                                     soft.recycle()
@@ -5334,9 +5498,14 @@ class AgentAccessibilityService : AccessibilityService() {
         if (!isLayoutSupportedPreShot()) {
             return WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.UNSUPPORTED_LAYOUT_OR_ORIENTATION to null
         }
-        val elapsed = System.currentTimeMillis() - lastScreenshotTimeMs
-        if (elapsed in 0..1080L) {
-            delay(1080L - elapsed)
+        val nowBeforeShot = System.currentTimeMillis()
+        val causalMinMs = com.touchlink.android.capture.CausalFrameGate.minRequiredFrameTimeMs()
+        val causalDelayMs = (causalMinMs - nowBeforeShot).coerceIn(0L, 400L)
+        val elapsed = nowBeforeShot - lastScreenshotTimeMs
+        val throttleDelayMs = if (elapsed in 0..1080L) 1080L - elapsed else 0L
+        val waitMs = max(causalDelayMs, throttleDelayMs)
+        if (waitMs > 0L) {
+            delay(waitMs)
         }
         suspend fun runHiddenShot(): Pair<WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason?, UnreadEvidenceWindowCrops?> {
             if (!isLayoutSupportedPreShot()) {
