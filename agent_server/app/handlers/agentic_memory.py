@@ -326,30 +326,40 @@ def update_execution_incident(
     and kept visible in the Operator's context with consecutive failure count until a subsequent
     mutating action succeeds.
     """
-    if is_observe_only:
+    err_code = str(last_step.error_code or "").strip()
+    # A changed screen or a transport-level success does not prove that a
+    # submitted write took effect. A later batch step can also have a stale ref.
+    uncertain = (
+        last_step.delivery_state == "dispatched_unverified"
+        or err_code == "DISPATCHED_UNVERIFIED_DISCONNECT"
+    )
+    if is_observe_only and not uncertain:
         return current_incident
 
-    err_code = str(last_step.error_code or "").strip()
+    safety_category = {
+        "SAFETY_NET_OCCUPIED": "safety_net_occupied",
+        "STALE_SNAPSHOT": "safety_net_occupied",
+        "SAFETY_NET_DISAPPEARED": "safety_net_disappeared",
+        "STALE_REF": "safety_net_disappeared",
+        "AMBIGUOUS_TARGET": "ambiguous_target",
+        "PIXEL_SAFETY_NET_CHANGED": "pixel_safety_net_changed",
+    }.get(err_code)
     is_safety_net_intercept = (
-        err_code.startswith("SAFETY_NET_")
-        or err_code in (
-            "STALE_SNAPSHOT",
-            "STALE_REF",
-            "AMBIGUOUS_TARGET",
-            "PIXEL_SAFETY_NET_CHANGED",
-            "DISPATCHED_UNVERIFIED_DISCONNECT",
-            "TOGGLE_STATE_UNCHANGED",
-            "STALE_GENERATION",
-        )
+        safety_category is not None
+        or err_code.startswith("SAFETY_NET_")
+        or err_code in ("TOGGLE_STATE_UNCHANGED", "STALE_GENERATION")
         or last_step.executor_actual in ("safety_net", "pixel_safety_net", "fence", "rpc_fence")
     )
     act_type = str((last_action or {}).get("type") or "")
-    is_failure = (not last_step.ok) or is_safety_net_intercept or (
-        not screen_changed and act_type not in ("", "wait", "list_packages")
-    )
-
-    if not is_failure:
-        # Subsequent action succeeded and progressed the screen -> clear active incident!
+    # A wait, a read or a pre-dispatch rejection cannot verify a prior write.
+    if (
+        not uncertain
+        and (current_incident or {}).get("category") == "dispatched_unverified"
+        and (last_step.delivery_state == "not_dispatched" or act_type in ("wait", "list_packages"))
+    ):
+        return current_incident
+    progressed = screen_changed or act_type in ("", "wait", "list_packages")
+    if not uncertain and last_step.ok and not is_safety_net_intercept and progressed:
         return None
 
     prev_count = int((current_incident or {}).get("consecutive_failures") or 0)
@@ -359,28 +369,9 @@ def update_execution_incident(
     if act_summary and act_summary not in failed_list:
         failed_list.append(act_summary)
 
-    category = (
-        "safety_net_occupied"
-        if err_code in ("SAFETY_NET_OCCUPIED", "STALE_SNAPSHOT")
-        else (
-            "safety_net_disappeared"
-            if err_code in ("SAFETY_NET_DISAPPEARED", "STALE_REF")
-            else (
-                "ambiguous_target"
-                if err_code == "AMBIGUOUS_TARGET"
-                else (
-                    "pixel_safety_net_changed"
-                    if err_code == "PIXEL_SAFETY_NET_CHANGED"
-                    else (
-                        "dispatched_unverified"
-                        if err_code == "DISPATCHED_UNVERIFIED_DISCONNECT"
-                        or last_step.delivery_state == "dispatched_unverified"
-                        else ("action_error" if not last_step.ok else "no_ui_effect")
-                    )
-                )
-            )
-        )
-    )
+    category = safety_category or ("action_error" if not last_step.ok else "no_ui_effect")
+    if uncertain:
+        category = "dispatched_unverified"
 
     return {
         "opened_step": opened_step,
