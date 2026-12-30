@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -106,11 +107,15 @@ async def _ensure_user_device(
     """Auto-provisions or rebinds an Android device for the signed-in user (no manual token copying)."""
     dev: Device | None = None
     preferred_id = preferred_device_id.strip()
+    if len(preferred_id) > 64:
+        raise HTTPException(status_code=422, detail="Device ID exceeds 64 characters")
     preferred_taken_by_other = False
     if preferred_id:
         candidate = await session.get(Device, preferred_id)
         if candidate is not None:
-            if candidate.owner_user_id in (None, user.id):
+            # A pooled or tenant-provisioned device without a personal owner is
+            # already allocated. Only reuse a device belonging to this account.
+            if candidate.owner_user_id == user.id:
                 dev = candidate
             else:
                 preferred_taken_by_other = True
@@ -128,16 +133,28 @@ async def _ensure_user_device(
             dev_id = f"tl-{user.id[-8:]}-{secrets.token_hex(3)}"
             while await session.get(Device, dev_id) is not None:
                 dev_id = f"tl-{user.id[-8:]}-{secrets.token_hex(4)}"
-        dev = Device(
-            id=dev_id,
-            tenant_id=None,
-            owner_user_id=user.id,
-            pool_name=pool_name or "standard",
-            token_hash=hash_secret(fresh_token),
-            model_name=model_name,
-            status="offline",
-        )
-        session.add(dev)
+        # Another login may allocate the same preferred id between SELECT and
+        # INSERT. Roll back only the failed insert, preserving the account transaction.
+        await session.flush()
+        for attempt in range(3):
+            try:
+                async with session.begin_nested():
+                    dev = Device(
+                        id=dev_id,
+                        tenant_id=None,
+                        owner_user_id=user.id,
+                        pool_name=pool_name or "standard",
+                        token_hash=hash_secret(fresh_token),
+                        model_name=model_name,
+                        status="offline",
+                    )
+                    session.add(dev)
+                    await session.flush()
+                break
+            except IntegrityError:
+                if attempt == 2 or await session.get(Device, dev_id) is None:
+                    raise
+                dev_id = f"tl-{user.id[-8:]}-{secrets.token_hex(4)}"
     else:
         dev.owner_user_id = user.id
         dev.token_hash = hash_secret(fresh_token)
