@@ -119,3 +119,21 @@ def test_monotonic_device_generation_and_dispatched_unverified_incident_guidance
                                     {"steps": [{"policy": {"idempotent": False}}]}])
 def test_writes_never_replay_on_lost_ack(method, params):
     assert not TaskDispatcher._is_disconnect_replay_safe(method, params)
+
+
+@pytest.mark.parametrize("ok,code", [(True, ""), (False, "STALE_REF")])
+def test_unverified_delivery_survives_changed_screen_and_wait(ok, code):
+    def update(incident, action, **kwargs):
+        return update_execution_incident(
+            incident, step_no=5, last_step=RpcExecutionResult(executor_actual="a11y", **kwargs),
+            screen_changed=True, last_action={"type": action}, is_observe_only=False,
+        )
+
+    incident = update(None, "click_node", ok=ok, error_code=code,
+                      delivery_state="dispatched_unverified", retry_disposition="unsafe")
+    assert incident and incident["category"] == "dispatched_unverified"
+    assert "严禁盲目重复点击" in format_execution_incident(incident)
+    assert update(incident, "wait", ok=True, delivery_state="not_dispatched") == incident
+    blocked = update(incident, "click_node", ok=False, error_code="STALE_REF", delivery_state="not_dispatched")
+    assert blocked == incident
+    assert update(incident, "click_node", ok=True, delivery_state="dispatched_verified") is None
