@@ -197,7 +197,10 @@ class HybridActionRouter internal constructor(
     suspend fun execute(action: JSONObject, policy: ExecPolicy): ExecResult {
         val type = action.optString("type", "").lowercase()
         val res = executeInternal(action, policy)
-        if (res.ok && CausalFrameGate.isMutatingAction(type)) {
+        if (res.ok &&
+            res.effectiveDeliveryState() != ExecResult.DELIVERY_NOT_DISPATCHED &&
+            CausalFrameGate.isMutatingAction(type)
+        ) {
             bridge.onMutatingActionCompleted(
                 ackMs = System.currentTimeMillis(),
                 settleFloorMs = CausalFrameGate.settleFloorForExecutor(res.executorActual),
@@ -602,6 +605,7 @@ class HybridActionRouter internal constructor(
         )
         if (!l2Result.ok && ActionIsolationGuard.isBlockedResult(l2Result)) return l2Result
         if (!l2Result.ok && isStrictRefFailure(l2Result)) return l2Result
+        if (!l2Result.ok && isUnsafeReplayFailure(l2Result, effectivePolicy)) return l2Result
         if (requireVerifiedStable && !l2Result.ok) {
             verifyGuard()?.let { return it }
             return l2Result.copy(
@@ -710,6 +714,19 @@ class HybridActionRouter internal constructor(
     private fun isStrictRefFailure(res: ExecResult): Boolean =
         res.errorCode in setOf("STALE_REF", "AMBIGUOUS_TARGET") ||
             res.fallbackReason in setOf("a11y_stale_ref", "a11y_ambiguous_target")
+
+    private fun isUnsafeReplayFailure(res: ExecResult, policy: ExecPolicy): Boolean {
+        if (res.errorCode in setOf("TEXT_EDIT_UNVERIFIED", "TEXT_DROP_STOPPED", "TOGGLE_STATE_UNCHANGED")) {
+            return true
+        }
+        if (!policy.idempotent &&
+            (res.effectiveDeliveryState() == ExecResult.DELIVERY_DISPATCHED_UNVERIFIED ||
+                res.effectiveRetryDisposition() == ExecResult.RETRY_UNSAFE)
+        ) {
+            return true
+        }
+        return false
+    }
 
     private fun resolvePixelCheckPoint(
         action: JSONObject,

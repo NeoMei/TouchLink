@@ -58,6 +58,7 @@ AGENTIC_SYSTEM_PROMPT = """你是 TouchLink · 灵指（软硬双驱 SOTA Androi
 - `open_app`: `{"type":"open_app","package":"包名或中文应用名"}`
 - `open_uri`: `{"type":"open_uri","uri":"scheme://... 或 https://..."}`
 - `click_node`: `{"type":"click_node","selector":{"node_id":12,"text":"搜索"},"x":500,"y":120}`
+- `set_checked`: `{"type":"set_checked","selector":{"node_id":15,"text":"接收新消息通知"},"checked":true}`（幂等开关/复选框：已处于目标状态时直接成功不点击，杜绝误反转）
 - `long_click_node`: `{"type":"long_click_node","selector":{"node_id":12},"x":500,"y":500,"ms":650}`
 - `double_tap`: `{"type":"double_tap","selector":{"node_id":12},"x":500,"y":500}`
 - `set_text` 例 `{"type":"set_text","selector":{"node_id":12},"x":500,"y":930,"text":"内容","clear_first":true,"submit":false}`。普通第三方编辑器优先节点写入和无障碍输入法。仅空白、已聚焦且不提交的编辑器可尝试原生拖放。遇到 TEXT_DROP_STOPPED 或 TEXT_EDIT_UNVERIFIED 时停止，不得改用剪贴板、硬件重试或继续提交。微信沿用独立的受控输入流程。

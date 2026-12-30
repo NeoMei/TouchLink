@@ -76,10 +76,32 @@ class TaskDispatcher:
 
         self._running_jobs: dict[str, asyncio.Task[None]] = {}
         self._device_to_task: dict[str, str] = {}
+        self._device_generations: dict[str, int] = {}
         self._dispatch_lock = asyncio.Lock()
         self._dispatch_event = asyncio.Event()
         self._loop_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
+
+    def _bump_device_generation(self, device_id: str) -> int:
+        next_gen = self._device_generations.get(device_id, 0) + 1
+        self._device_generations[device_id] = next_gen
+        return next_gen
+
+    @staticmethod
+    def _is_disconnect_replay_safe(rpc_method: str, req_params: dict[str, Any]) -> bool:
+        if rpc_method in ("observe.snapshot", "device.list_apps", "device.capabilities"):
+            return True
+        if req_params.get("approval_tree_hash"):
+            return False
+        policy = req_params.get("policy")
+        if isinstance(policy, dict):
+            if policy.get("approval_tree_hash"):
+                return False
+            if policy.get("idempotent") is False:
+                return False
+        if req_params.get("idempotent") is False:
+            return False
+        return True
 
     def start(self) -> None:
         if self._loop_task is None or self._loop_task.done():
@@ -191,11 +213,12 @@ class TaskDispatcher:
             running.cancel()
 
         if device_id and self.ws_hub.is_connected(device_id):
+            cancel_gen = self._bump_device_generation(device_id)
             try:
                 await self.ws_hub.call_rpc(
                     device_id,
                     "task.cancel",
-                    {"task_id": task_id, "reason": reason},
+                    {"task_id": task_id, "reason": reason, "generation_id": cancel_gen},
                     timeout=5.0,
                 )
             except Exception:
@@ -215,6 +238,7 @@ class TaskDispatcher:
         ack_sender=None,
     ) -> dict[str, Any] | None:
         if event_type == "HUMAN_STOP_TRIGGERED":
+            self._bump_device_generation(device_id)
             if payload.get("pause_device", False):
                 self.ws_hub.set_paused(device_id, True)
                 async with self.db.session_factory() as session:
@@ -632,15 +656,32 @@ class TaskDispatcher:
                 raise
 
             grace = settings.disconnect_grace_sec
-            if exc.code == -32010 and grace > 0 and not req_params.get("approval_tree_hash"):
+            if exc.code == -32010 and grace > 0:
+                replay_safe = self._is_disconnect_replay_safe(rpc_method, req_params)
                 logger.warning(
-                    "Task %s lost connection to device %s; waiting up to %.1fs for reconnect",
+                    "Task %s lost connection to device %s (replay_safe=%s); waiting up to %.1fs for reconnect",
                     task_id,
                     device_id,
+                    replay_safe,
                     grace,
                 )
                 reconnected = await self.ws_hub.wait_for_reconnect(device_id, grace)
                 if reconnected:
+                    if not replay_safe:
+                        logger.warning(
+                            "Device %s reconnected after mid-flight disconnect on non-idempotent %s; refusing blind replay",
+                            device_id,
+                            rpc_method,
+                        )
+                        return {
+                            "ok": False,
+                            "executor_actual": "dispatcher",
+                            "fallback_reason": "disconnect_non_idempotent",
+                            "error_code": "DISPATCHED_UNVERIFIED_DISCONNECT",
+                            "delivery_state": "dispatched_unverified",
+                            "retry_disposition": "unsafe",
+                            "detail": f"Device disconnected mid-flight during non-idempotent {rpc_method}; re-observe before deciding",
+                        }
                     logger.info("Device %s reconnected within grace window; retrying %s idempotently", device_id, rpc_method)
                     return await self.ws_hub.call_rpc(device_id, rpc_method, req_params, timeout=timeout_sec)
             raise
@@ -656,6 +697,7 @@ class TaskDispatcher:
         should_env_reset = True
         acquired_device_lock = False
         device_lock_owner = f"task:{task_id}"
+        task_generation_id = self._bump_device_generation(device_id)
 
         try:
             # --- Phase 1: Short DB read to load initial task/tenant/group/device/skills ---
@@ -762,6 +804,8 @@ class TaskDispatcher:
                 req_params = dict(decision.directive or {})
                 req_params.setdefault("task_id", ctx.task_id)
                 req_params.setdefault("step_id", ctx.step_count)
+                if rpc_method in ("action.exec", "action.batch", "action.read_list"):
+                    req_params.setdefault("generation_id", task_generation_id)
 
                 base_timeout = max(10.0, step_timeout_ms / 1000.0)
                 if rpc_method == "action.batch":

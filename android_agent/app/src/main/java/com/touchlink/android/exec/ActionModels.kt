@@ -119,7 +119,51 @@ data class ExecResult(
     val data: JSONObject? = null,
     val expectMet: Boolean? = null,
     val errorCode: String? = null,
+    val deliveryState: String = "", // not_dispatched | dispatched_verified | dispatched_unverified
+    val retryDisposition: String = "", // safe | unsafe
 ) {
+    companion object {
+        const val DELIVERY_NOT_DISPATCHED = "not_dispatched"
+        const val DELIVERY_DISPATCHED_VERIFIED = "dispatched_verified"
+        const val DELIVERY_DISPATCHED_UNVERIFIED = "dispatched_unverified"
+        const val RETRY_SAFE = "safe"
+        const val RETRY_UNSAFE = "unsafe"
+    }
+
+    fun effectiveDeliveryState(): String {
+        if (deliveryState.isNotBlank()) return deliveryState
+        return when {
+            ok -> DELIVERY_DISPATCHED_VERIFIED
+            errorCode in setOf(
+                "STALE_REF",
+                "AMBIGUOUS_TARGET",
+                "STALE_GENERATION",
+                "SAFETY_NET_OCCUPIED",
+                "SAFETY_NET_DISAPPEARED",
+                "PIXEL_SAFETY_NET_CHANGED",
+                "SAFETY_GATE_BLOCKED",
+                "A11Y_OFF",
+                "VERIFIED_SEND_ACTION_REJECTED",
+            ) -> DELIVERY_NOT_DISPATCHED
+            fallbackReason in setOf(
+                "a11y_disabled",
+                "a11y_node_not_found",
+                "a11y_password_field",
+                "a11y_stale_ref",
+                "a11y_ambiguous_target",
+                "a11y_unsupported_action",
+            ) -> DELIVERY_NOT_DISPATCHED
+            errorCode in setOf("TEXT_EDIT_UNVERIFIED", "TEXT_DROP_STOPPED", "TOGGLE_STATE_UNCHANGED") ||
+                fallbackReason in setOf("a11y_edit_unverified", "a11y_ime_unverified") -> DELIVERY_DISPATCHED_UNVERIFIED
+            else -> DELIVERY_DISPATCHED_UNVERIFIED
+        }
+    }
+
+    fun effectiveRetryDisposition(): String {
+        if (retryDisposition.isNotBlank()) return retryDisposition
+        return if (effectiveDeliveryState() == DELIVERY_NOT_DISPATCHED) RETRY_SAFE else RETRY_UNSAFE
+    }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("ok", ok)
         put("executor_actual", executorActual)
@@ -128,6 +172,8 @@ data class ExecResult(
         if (expectMet != null) put("expect_met", expectMet)
         if (detail.isNotBlank()) put("detail", detail)
         put("latency_ms", latencyMs)
+        put("delivery_state", effectiveDeliveryState())
+        put("retry_disposition", effectiveRetryDisposition())
         if (data != null) put("data", data)
     }
 }

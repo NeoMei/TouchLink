@@ -19,6 +19,7 @@ object CausalFrameGate {
         "long_click_node",
         "double_tap",
         "set_text",
+        "set_checked",
         "scroll_node",
         "tap_coord",
         "swipe_coord",
