@@ -350,7 +350,10 @@ class A11yExecutor internal constructor(
             "double_tap" -> doubleTap(action, humanize, snapshotId, t0, verifyGuard, strictRefResolution)
             "set_text" -> setText(action, humanize, snapshotId, t0, verifyGuard, strictRefResolution)
             "scroll_node" -> scrollNode(action, humanize, snapshotId, t0, verifyGuard)
-            "wait_node" -> waitNode(action, t0)
+            "wait_node" -> waitNode(action, t0).copy(
+                deliveryState = ExecResult.DELIVERY_NOT_DISPATCHED,
+                retryDisposition = ExecResult.RETRY_SAFE,
+            )
             "tap_coord" -> {
                 val rawX = action.optInt("x", 500)
                 val rawY = action.optInt("y", 500)

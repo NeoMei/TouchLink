@@ -205,6 +205,26 @@ class AccuracyT1HardeningTest {
     }
 
     @Test
+    fun shiftedCoordinateKeepsBoundedLabelsAndResourceIdentity() {
+        for (field in listOf("text", "desc")) {
+            val label = "a".repeat(if (field == "text") 240 else 200)
+            val btn = UiNodeSummary(7, "Button", "demo:id/save",
+                if (field == "text") label else "", if (field == "desc") label else "",
+                intArrayOf(200, 200, 500, 280), listOf("clickable"))
+            val ref = UiTreeSnapshot(1L, "demo", "Main", 1080, 2400, "old", listOf(btn))
+            val live = ref.copy(treeHash = "new", nodes = listOf(btn.copy(bounds = intArrayOf(200, 380, 500, 460))))
+            val tap = JSONObject().put("type", "tap_coord").put("x", 350).put("y", 240)
+            val shifted = PreExecutionSafetyNet.evaluate(tap, ref, live, HumanizeMode.OFF) as SafetyNetVerdict.Pass
+            assertTrue(shifted.wasShifted)
+            val selector = shifted.action.getJSONObject("selector")
+            assertEquals(btn.res, selector.getString("res_id"))
+            assertFalse(selector.has(field))
+            assertEquals(label, selector.getString(field + "_contains"))
+            assertFalse(tap.has("selector"))
+        }
+    }
+
+    @Test
     fun rebindUsesPrefixForBoundedText() {
         val label = "a".repeat(240)
         val selector = rebindAfterScroll(UiNodeSummary(1, "Button", "button", label, "",

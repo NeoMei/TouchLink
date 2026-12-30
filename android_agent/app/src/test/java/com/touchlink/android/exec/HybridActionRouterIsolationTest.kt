@@ -939,6 +939,23 @@ class HybridActionRouterIsolationTest {
     }
 
     @Test
+    fun optionalNodeTimeoutCanContinueWithoutReportingInput() = runBlocking {
+        val h = sandbox()
+        val runner = BatchRunner(h.router, ObservationCollector(android.app.Application(), null))
+        val wait = JSONObject().put("type", "wait_node").put("timeout_ms", 300)
+            .put("selector", JSONObject().put("text", "absent"))
+        val result = runner.executeBatch(JSONObject().put("return_final_observe", false)
+            .put("policy", JSONObject().put("humanize", "off"))
+            .put("steps", JSONArray().put(JSONObject().put("action", wait).put("on_fail", "continue"))
+                .put(JSONObject(wait.toString()).put("state", "disappear"))))
+        assertFalse(result.getBoolean("ok"))
+        assertEquals(2, result.getInt("executed_steps"))
+        assertEquals("not_dispatched", result.getString("delivery_state"))
+        assertEquals("safe", result.getString("retry_disposition"))
+        assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+    }
+
+    @Test
     fun batchRunnerAbortsImmediatelyOnIsolationRejectionEvenWhenStopOnErrorFalse() = runBlocking {
         val h = createHarness(verifyPrimary = true)
         val batchRunner = BatchRunner(h.router, ObservationCollector(android.app.Application(), null))
