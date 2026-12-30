@@ -303,7 +303,8 @@ async def test_ws_resilience_malformed_frame_handshake_timeout_paused_and_mcp_le
 
 
 @pytest.mark.asyncio
-async def test_disconnect_grace_reconnect_and_cancel_webhook(live_server_hardening):
+@pytest.mark.parametrize("lose_observation", [False, True])
+async def test_disconnect_grace_reconnect_and_cancel_webhook(live_server_hardening, lose_observation):
     base = live_server_hardening["base_url"]
     ws_url = live_server_hardening["ws_url"]
     app = live_server_hardening["app"]
@@ -388,6 +389,10 @@ async def test_disconnect_grace_reconnect_and_cancel_webhook(live_server_hardeni
                     method = req.get("method")
                     if method == "observe.snapshot":
                         observations.append(method)
+                        if lose_observation:
+                            await ws2.send(json.dumps({"jsonrpc": "2.0", "id": req["id"],
+                                                       "error": {"code": -32008, "message": "timeout"}}))
+                            continue
                         await ws2.send(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {
                             "ok": True, "observation": {"pkg": "com.demo", "nodes": []}}}))
                     elif method == "action.batch":
@@ -406,8 +411,7 @@ async def test_disconnect_grace_reconnect_and_cancel_webhook(live_server_hardeni
                             )
                         )
                     elif method == "env.reset":
-                        await ws2.send(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}}))
-                        break
+                        pytest.fail("Do not reset an uncertain device")
 
         dev_task = asyncio.create_task(run_flaky_device())
         await asyncio.sleep(0.3)

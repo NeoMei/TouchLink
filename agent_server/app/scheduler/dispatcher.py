@@ -836,12 +836,18 @@ class TaskDispatcher:
                 if parsed_res.error_code == "DISPATCHED_UNVERIFIED_DISCONNECT":
                     # Record fresh evidence even for deterministic handlers. Never let
                     # a missing or stale observation authorize another write.
-                    evidence = await self.ws_hub.call_rpc(
-                        device_id, "observe.snapshot",
-                        {"task_id": ctx.task_id, "include_tree": True, "include_screenshot": False},
-                        timeout=base_timeout,
-                    )
-                    parsed_res.observation = RpcExecutionResult.model_validate(evidence).observation
+                    try:
+                        evidence = await self.ws_hub.call_rpc(
+                            device_id, "observe.snapshot",
+                            {"task_id": ctx.task_id, "include_tree": True, "include_screenshot": False},
+                            timeout=base_timeout,
+                        )
+                        parsed_res.observation = RpcExecutionResult.model_validate(evidence).observation
+                    except Exception as exc:
+                        # A second disconnect must not turn an uncertain write into
+                        # a failure followed by env.reset. Cancellation still propagates.
+                        logger.warning("Reconciliation observation unavailable (%s)", type(exc).__name__)
+                        parsed_res.observation = None
                 obs = redact_observation(
                     parsed_res.observation or ObservationEnvelope(),
                     mask_otp=bool(eff_policy.get("mask_otp", True)),
