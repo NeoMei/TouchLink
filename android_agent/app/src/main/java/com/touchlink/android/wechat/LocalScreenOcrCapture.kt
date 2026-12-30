@@ -1793,8 +1793,7 @@ object LocalScreenOcrCapture {
                 if (best == null) {
                     Log.i(
                         LOG_TAG,
-                        "[LIVE_OCR_RECHECK] miss param=$contrastParam lines=[" +
-                            lines.joinToString("|") { "${it.text.trim()}(conf=${it.confidence},y=${it.boundsNorm[1]})" } + "]",
+                        "[LIVE_OCR_RECHECK] miss param=$contrastParam count=${lines.size}",
                     )
                 }
             }

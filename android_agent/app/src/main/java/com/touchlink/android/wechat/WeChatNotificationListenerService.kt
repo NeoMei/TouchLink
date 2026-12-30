@@ -3,6 +3,8 @@ package com.touchlink.android.wechat
 import android.app.ActivityOptions
 import android.app.Notification
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Intent
 import android.content.ComponentName
 import android.content.Context
 import android.os.Build
@@ -29,6 +31,7 @@ class WeChatNotificationListenerService : NotificationListenerService() {
     )
 
     companion object {
+        private var owner: WeChatNotificationListenerService? = null
         private val _connected = MutableStateFlow(false)
         val connected: StateFlow<Boolean> = _connected.asStateFlow()
         private val recentPrimaryChatIntents = ConcurrentHashMap<String, CachedChatIntent>()
@@ -76,15 +79,29 @@ class WeChatNotificationListenerService : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        owner = this
         _connected.value = true
         WeChatIsolationController.onNotificationListenerStateChanged(true)
     }
 
-    override fun onListenerDisconnected() {
+    private fun detach() {
+        // A late destroy from a previous binding must not clear a newer listener.
+        if (owner !== this) return
+        owner = null
         _connected.value = false
         recentPrimaryChatIntents.clear()
         WeChatIsolationController.onNotificationListenerStateChanged(false)
+        requestRebindIfEnabled(this)
+    }
+
+    override fun onListenerDisconnected() {
         super.onListenerDisconnected()
+        detach()
+    }
+
+    override fun onDestroy() {
+        detach()
+        super.onDestroy()
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -169,5 +186,14 @@ class WeChatNotificationListenerService : NotificationListenerService() {
             stableContactId = "",
             sourceMsgId = sbn.key.orEmpty(),
         )
+    }
+}
+
+/** Package replacement can leave an authorized listener disconnected before hosting starts. */
+class NotificationRebindReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            WeChatNotificationListenerService.requestRebindIfEnabled(context)
+        }
     }
 }

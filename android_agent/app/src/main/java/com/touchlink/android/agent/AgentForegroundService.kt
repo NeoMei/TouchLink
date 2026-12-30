@@ -75,6 +75,7 @@ import com.touchlink.android.wechat.WeChatPrivacySanitizer
 import com.touchlink.android.wechat.WeChatUiGuidance
 import com.touchlink.android.wechat.WECHAT_PACKAGE
 import android.provider.Settings
+import com.touchlink.android.wechat.PatrolRecovery
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -3899,7 +3900,9 @@ class AgentForegroundService : Service() {
         val receivedAtMs: Long,
     )
 
+    private var patrolBinding: com.touchlink.android.wechat.WeChatBindingSnapshot? = null
     private var autoDutyLoopJob: Job? = null
+    private var listenerWatchJob: Job? = null
     private val autoDutyWakeChannel = Channel<Unit>(Channel.CONFLATED)
     private val pendingPrimaryNotifications = ConcurrentLinkedQueue<PendingNotificationWake>()
     private val pendingOpenContactQueue = LinkedHashMap<String, com.touchlink.android.wechat.VerifiedContactSession>()
@@ -3933,6 +3936,7 @@ class AgentForegroundService : Service() {
     private val lastSeenHomeRowTimeByContact = ConcurrentHashMap<String, String>()
     private val deliveredBubbleNormsByContact = ConcurrentHashMap<String, LinkedHashSet<String>>()
     private val deliveredAfterSelfPairByContact = ConcurrentHashMap<String, Pair<String, Int>>()
+    private val unreadHomeTriggerAtMs = ConcurrentHashMap<String, Long>()
     private val unreadHomeTriggerCountByContact = ConcurrentHashMap<String, Int>()
     private val unreadHomePreviewByContact = ConcurrentHashMap<String, String>()
     private val wechatRichMediaPreviewRe =
@@ -4215,21 +4219,79 @@ class AgentForegroundService : Service() {
     private fun startAutoDutyWatcher() {
         if (autoDutyLoopJob?.isActive == true) return
         autoDutyStartedAtMs = System.currentTimeMillis()
+        listenerWatchJob?.cancel()
+        listenerWatchJob = scope.launch {
+            while (isActive && AgentRuntime.remoteActive.value) {
+                checkNotificationBinding()
+                delay(1_500L)
+            }
+        }
         autoDutyLoopJob = scope.launch {
             while (isActive && AgentRuntime.remoteActive.value) {
-                runCatching { autoDutyTick() }
+                try {
+                    autoDutyTick()
+                } catch (ce: CancellationException) {
+                    if (!isActive) throw ce
+                    AgentRuntime.log("AUTO_DUTY", "patrol_interrupted")
+                } catch (e: Exception) {
+                    AgentRuntime.log("AUTO_DUTY", "patrol_failed type=${e.javaClass.simpleName}")
+                }
                 withTimeoutOrNull(1500L) { autoDutyWakeChannel.receive() }
             }
         }
     }
 
     private fun stopAutoDutyWatcher() {
+        listenerWatchJob?.cancel()
+        listenerWatchJob = null
         autoDutyLoopJob?.cancel()
         autoDutyLoopJob = null
         showingPermissionGuidanceBanner = false
         pendingPrimaryNotifications.clear()
-        synchronized(pendingOpenContactQueue) { pendingOpenContactQueue.clear() }
+        resetPatrolState()
+        patrolBinding = null
         floatingBall.clearGuidanceAction()
+    }
+
+    // Run independently of accessibility startup and long OCR calls.
+    private fun checkNotificationBinding() {
+        if (WeChatNotificationListenerService.connected.value) {
+            notifRebindConsecutiveAttempts = 0
+            notifUnboundAlertLogged = false
+            lastNotifRebindAttemptAtMs = 0L
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (!PatrolRecovery.shouldRebind(
+                WeChatIsolationController.isNotificationListenerEnabled(this), false,
+                now - autoDutyStartedAtMs, now - lastNotifRebindAttemptAtMs,
+            )
+        ) return
+        lastNotifRebindAttemptAtMs = now
+        notifRebindConsecutiveAttempts++
+        WeChatNotificationListenerService.requestRebindIfEnabled(this)
+        if (notifRebindConsecutiveAttempts >= 2 && !notifUnboundAlertLogged) {
+            notifUnboundAlertLogged = true
+            AgentRuntime.log("ISO", "[ALERT] 微信通知监听已授权但系统未绑定，后台通知唤醒暂不可用")
+            updateNotif("通知监听未连接，请检查通知读取权限")
+        }
+    }
+
+    private fun resetPatrolState() {
+        synchronized(pendingOpenContactQueue) { pendingOpenContactQueue.clear() }
+        pendingOpenRetryCountByContact.clear()
+        recentNotifTextByContact.clear()
+        unreadHomeTriggerAtMs.clear()
+        unreadHomeTriggerCountByContact.clear()
+        unreadHomePreviewByContact.clear()
+        lastCustomerTailAnchor.clear()
+        deliveredBubbleNormsByContact.clear()
+        deliveredAfterSelfPairByContact.clear()
+        lastSeenHomePreviewByContact.clear()
+        checkedServerTailPairByContact.clear()
+        lastSeenHomeRowTimeByContact.clear()
+        hasReportedCleanSinceConnect.set(false)
+        lastHomeCleanReportAtMs = 0L
     }
 
     private suspend fun autoDutyTick() {
@@ -4264,19 +4326,6 @@ class AgentForegroundService : Service() {
             System.currentTimeMillis() - autoDutyStartedAtMs >= 4_500L
         ) {
             val listenerEnabled = WeChatIsolationController.isNotificationListenerEnabled(this)
-            val nowMs = System.currentTimeMillis()
-            if (listenerEnabled && nowMs - lastNotifRebindAttemptAtMs >= 30_000L) {
-                lastNotifRebindAttemptAtMs = nowMs
-                notifRebindConsecutiveAttempts++
-                WeChatNotificationListenerService.requestRebindIfEnabled(this)
-                if (notifRebindConsecutiveAttempts >= 2 && !notifUnboundAlertLogged) {
-                    notifUnboundAlertLogged = true
-                    AgentRuntime.log(
-                        "ISO",
-                        "[ALERT] 微信通知监听已授权但连续 $notifRebindConsecutiveAttempts 次重绑未恢复（ColorOS 16 重启后常见），后台通知唤醒暂不可用，请重切「通知读取权限」开关",
-                    )
-                }
-            }
             showingPermissionGuidanceBanner = true
             floatingBall.updateGuidanceAction(
                 visible = true,
@@ -4297,10 +4346,6 @@ class AgentForegroundService : Service() {
             )
             if (render != null) mainHandler.post { applyOverlayRenderState(render) }
         } else {
-            if (WeChatNotificationListenerService.connected.value && (notifRebindConsecutiveAttempts > 0 || notifUnboundAlertLogged)) {
-                notifRebindConsecutiveAttempts = 0
-                notifUnboundAlertLogged = false
-            }
             if (!WeChatIsolationController.engine.hasPendingContactVerification()) {
                 floatingBall.clearGuidanceAction()
                 if (showingPermissionGuidanceBanner) {
@@ -4479,6 +4524,12 @@ class AgentForegroundService : Service() {
         }
 
         val settings = SettingsStore(this).load()
+        val patrolSnapshot = WeChatIsolationController.captureBindingSnapshot(settings)
+        if (patrolBinding != null && patrolBinding != patrolSnapshot) {
+            pendingPrimaryNotifications.clear()
+            resetPatrolState()
+        }
+        patrolBinding = patrolSnapshot
         val boundWechatId = WeChatIsolationController.effectiveBoundWechatId(settings).trim()
         val soleMeta = WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)
 
@@ -4527,15 +4578,16 @@ class AgentForegroundService : Service() {
         val nowMs = System.currentTimeMillis()
         while (true) {
             val wake = pendingPrimaryNotifications.poll() ?: break
-            if (nowMs - wake.receivedAtMs > 60_000L) continue
+            if (!PatrolRecovery.freshWake(nowMs, wake.receivedAtMs)) continue
             val sig = wake.signal
             val bodyText = sig.fullText.ifBlank { sig.text }
             val candidates = WeChatOcrChatNavigator.extractNotificationSenderCandidates(sig.title, bodyText)
             val matched = candidates.firstNotNullOfOrNull { cand ->
                 WeChatIsolationController.engine.findUniquePermanentContactByDisplayTitle(cand, nowMs)
             }
+            if (matched == null) AgentRuntime.log("AUTO_DUTY", "patrol_contact_unresolved")
             if (matched != null) {
-                recentNotifTextByContact[matched.stableContactId] = bodyText to nowMs
+                recentNotifTextByContact[matched.stableContactId] = bodyText to wake.receivedAtMs
                 synchronized(pendingOpenContactQueue) {
                     pendingOpenContactQueue.putIfAbsent(matched.stableContactId, matched)
                 }
@@ -4559,12 +4611,17 @@ class AgentForegroundService : Service() {
         var autoEnteredFromPatrol = false
         if (targetToOpen != null) {
             val sid = targetToOpen.stableContactId
+            if (!PatrolRecovery.freshWake(nowMs, recentNotifTextByContact[sid]?.second ?: 0L)) {
+                pendingOpenRetryCountByContact.remove(sid)
+                return
+            }
             WeChatOcrChatNavigator.withQueuedContact(requeue = {
                 synchronized(pendingOpenContactQueue) { pendingOpenContactQueue.putIfAbsent(sid, targetToOpen) }
             }) {
                 fun interrupted() = AgentRuntime.devicePaused.value || rpcDispatcher.isBusy() ||
                     WeChatIsolationController.isPrepareFlowActive() || svc.getVisibleAppWindowMetas().size > 1
                 if (interrupted()) return@withQueuedContact false
+                if (!targetToOpen.matchesBindingSnapshot(patrolSnapshot)) return@withQueuedContact true
                 if (soleMeta == null) {
                     WeChatOcrChatNavigator.launchPrimaryWeChatHome(this)
                     delay(750L)
@@ -4583,6 +4640,7 @@ class AgentForegroundService : Service() {
                     if (AgentRuntime.devicePaused.value || rpcDispatcher.isBusy() || nav.errorCode == "BUSY") {
                         return@withQueuedContact false
                     }
+                    AgentRuntime.log("AUTO_DUTY", "patrol_navigation ok=${nav.ok}")
                     autoEnteredFromPatrol = nav.ok
                     val retries = pendingOpenRetryCountByContact[sid] ?: 0
                     if (nav.ok || retries >= 2) {
@@ -4623,9 +4681,10 @@ class AgentForegroundService : Service() {
         // automatically detect red unread badges or changed previews on permanently verified Customer / Manager rows!
         val pushHomeCleanIfApplicable: suspend (WeChatOcrChatNavigator.WindowOcrFrame, Boolean, Boolean) -> Unit = { hFrame, forceNow, verifiedClean ->
             val curTs = System.currentTimeMillis()
-            val bindSnap = WeChatIsolationController.captureBindingSnapshot(settings)
+            val bindSnap = patrolSnapshot
             val bv = bindSnap.bindingVersion ?: 0
             if (WeChatOcrChatNavigator.canReportClean(hFrame, verifiedClean) && !AgentRuntime.devicePaused.value &&
+                WeChatIsolationController.isBindingSnapshotStillCurrent(bindSnap) && !rpcDispatcher.isBusy() &&
                 boundWechatId.isNotBlank() &&
                 bindSnap.subscriptionId.isNotBlank() &&
                 bv > 0 &&
@@ -4671,6 +4730,7 @@ class AgentForegroundService : Service() {
                 if (knownTail.isNotEmpty() && lastCustomerTailAnchor[hit.contact.stableContactId].isNullOrBlank()) {
                     lastCustomerTailAnchor[hit.contact.stableContactId] = knownTail
                 }
+                unreadHomeTriggerAtMs[hit.contact.stableContactId] = System.currentTimeMillis()
                 unreadHomeTriggerCountByContact[hit.contact.stableContactId] = hit.unreadCountHint
                 if (hit.preview.isNotBlank()) {
                     unreadHomePreviewByContact[hit.contact.stableContactId] = hit.preview
@@ -4679,7 +4739,7 @@ class AgentForegroundService : Service() {
                 val tapY = ((hit.rowBoundsNorm[1] + hit.rowBoundsNorm[3]) / 2).coerceIn(135, 875)
                 AgentRuntime.log(
                     "AUTO_DUTY",
-                    "首页检测到已核验联系人未读消息 role=${hit.contact.role.liveWire()} target=${hit.contact.displayTitle} count=${hit.unreadCountHint}，自动进入私聊识字",
+                    "首页检测到已核验联系人未读消息 role=${hit.contact.role.liveWire()} count=${hit.unreadCountHint}，自动进入私聊识字",
                 )
                 var openedFrame: WeChatOcrChatNavigator.WindowOcrFrame? = null
                 try {
@@ -4893,12 +4953,18 @@ class AgentForegroundService : Service() {
 
         if (activeContact.role == ContactVerificationRole.CUSTOMER) {
             val sid = activeContact.stableContactId
-            val unreadHomeCount = unreadHomeTriggerCountByContact.remove(sid) ?: 0
-            val unreadHomePreview = unreadHomePreviewByContact.remove(sid).orEmpty().trim()
+            val now = System.currentTimeMillis()
+            if (!PatrolRecovery.freshWake(now, unreadHomeTriggerAtMs[sid] ?: 0L)) {
+                unreadHomeTriggerAtMs.remove(sid)
+                unreadHomeTriggerCountByContact.remove(sid)
+                unreadHomePreviewByContact.remove(sid)
+            }
+            val unreadHomeCount = unreadHomeTriggerCountByContact[sid] ?: 0
+            val unreadHomePreview = unreadHomePreviewByContact[sid].orEmpty().trim()
             val recentNotif = recentNotifTextByContact[sid]
-            val hasFreshNotif = recentNotif != null && (System.currentTimeMillis() - recentNotif.second) <= 60_000L
+            val hasFreshNotif = recentNotif != null && PatrolRecovery.freshWake(System.currentTimeMillis(), recentNotif.second)
+            if (!hasFreshNotif) recentNotifTextByContact.remove(sid)
             val rawNotifText = if (hasFreshNotif) {
-                recentNotifTextByContact.remove(sid)
                 recentNotif?.first.orEmpty().trim()
             } else {
                 ""
@@ -4937,6 +5003,7 @@ class AgentForegroundService : Service() {
             }
 
             if (activeContact.bindingVersion == null || (visibleBubbles.isEmpty() && richMediaHint.isEmpty())) {
+                if (hasExplicitTrigger) AgentRuntime.log("AUTO_DUTY", "patrol_no_bubbles parsed=${parsedBubbles.ok}")
                 return
             }
 
@@ -4973,6 +5040,7 @@ class AgentForegroundService : Service() {
 
             // Never promote passive history, including a common short reply, into a live cursor.
             if (richMediaHint.isEmpty() && trailingSelf && rawCandidates.isEmpty()) {
+                if (hasExplicitTrigger) AgentRuntime.log("AUTO_DUTY", "patrol_trailing_self verified=$confirmedTail")
                 if (confirmedTail) {
                     val selfTail = visibleBubbles.last().text.trim()
                     lastCustomerTailAnchor[sid] = selfTail
@@ -5062,30 +5130,23 @@ class AgentForegroundService : Service() {
                 }
             }
 
-            val needInitialCleanBeforeFlush = !hasReportedCleanSinceConnect.get() && autoEnteredFromPatrol
-            if (needInitialCleanBeforeFlush && !rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
-                WeChatIsolationController.engine.authorizePrepareWindowTransition(frame.windowId)
-                svc.performGlobalNamedAction("back")
-                delay(650L)
-                WeChatIsolationController.engine.revokePrepareWindowTransition()
-                lastPrivateChatAutoOcrAtMs = 0L
-                lastObservedPrivateChatScreen = false
-                if (!rpcDispatcher.isBusy()) {
-                    val homeAfter = WeChatOcrChatNavigator.captureSilentPrimaryWindowOcr(svc)
-                    if (homeAfter != null &&
-                        WeChatOcrChatNavigator.classifyScreen(homeAfter) is WeChatOcrChatNavigator.PrimaryScreenKind.HomeList &&
-                        homeAfter.topHeaderCleanZeroUnread &&
-                        WeChatOcrChatNavigator.findFirstUnreadPermanentContactOnHomeList(
-                            homeAfter, lastSeenHomePreviewByContact.toMutableMap(),
-                            WeChatIsolationController.knownManagedContactTails(),
-                            checkedServerTailPairByContact.toMutableMap(), lastSeenHomeRowTimeByContact.toMutableMap(),
-                        ) == null
-                    ) {
-                        pushHomeCleanIfApplicable(homeAfter, true, true)
-                    }
-                }
+            fun stillCurrent(): Boolean {
+                val decision = WeChatIsolationController.engine.checkScreenshotAllowed()
+                return PatrolRecovery.mayFlush(
+                    bindingCurrent = activeContact.matchesBindingSnapshot(patrolSnapshot) &&
+                        WeChatIsolationController.isBindingSnapshotStillCurrent(patrolSnapshot) &&
+                        activeContact.primaryWechatId == boundWechatId,
+                    verified = decision.allowed && decision.inAppAccountVerified &&
+                        WeChatIsolationController.engine.getActiveVerifiedContact()?.verificationId == activeContact.verificationId,
+                    sameWindow = WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId == frame.windowId,
+                    online = AgentRuntime.wsState.value == WsConnState.REGISTERED,
+                    interrupted = AgentRuntime.devicePaused.value || !svc.isDeviceInteractiveAndUnlocked() ||
+                        rpcDispatcher.isBusy() || WeChatIsolationController.isPrepareFlowActive() || operatorActionInFlight.get(),
+                )
             }
-
+            if (hasExplicitTrigger) {
+                AgentRuntime.log("AUTO_DUTY", "patrol_candidates count=${candidates.size} bubbles=${visibleBubbles.size}")
+            }
             var newlyDeliveredCount = 0
             for (cand in candidates) {
                 val occSuffix = if (cand.rightSelfAnchorKey.isNotEmpty()) {
@@ -5115,9 +5176,18 @@ class AgentForegroundService : Service() {
                     sourceProof = "media_projection_verified_live_chat",
                     captureConsentMode = "explicit_one_time_user_consent",
                 )
-                val ack = runCatching {
+                if (!stillCurrent()) {
+                    AgentRuntime.log("AUTO_DUTY", "patrol_flush_context_changed")
+                    return
+                }
+                val ack = try {
                     wsClient.pushEventWithAck("WECHAT_CHAT_LIVE", directMsg.toWirePayload(), timeoutMs = 10_000L)
-                }.getOrNull()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    null
+                }
+                if (!WeChatIsolationController.isBindingSnapshotStillCurrent(patrolSnapshot)) return
                 val accepted = ack != null && (ack.optBoolean("ok", false) || ack.optBoolean("accepted", false))
                 if (accepted) {
                     newlyDeliveredCount++
@@ -5142,13 +5212,13 @@ class AgentForegroundService : Service() {
                     lastCustomerTailAnchor[sid] = screenTailOverride ?: cand.text
                     AgentRuntime.log(
                         "AUTO_DUTY",
-                        "已实时上报客户新消息 target=${activeContact.displayTitle} occ=${cand.occurrenceAfterRightSelf} len=${cand.text.length}",
+                        "patrol_live_ack duplicate=${ack?.optBoolean("deduplicated", false)}",
                     )
                 } else {
                     // Preserve strict per-contact ACK cursor order: never advance past an unconfirmed earlier bubble (P1-02)
                     AgentRuntime.log(
                         "AUTO_DUTY",
-                        "客户消息上报未获确认，暂停推进后续游标待下一轮重投 target=${activeContact.displayTitle} occ=${cand.occurrenceAfterRightSelf}",
+                        "patrol_live_unconfirmed received=${ack != null}",
                     )
                     break
                 }
@@ -5163,8 +5233,29 @@ class AgentForegroundService : Service() {
                 }
             }
 
-            if (needInitialCleanBeforeFlush) {
+            if (newlyDeliveredCount < candidates.size) return
+            if (newlyDeliveredCount > 0) {
+                unreadHomeTriggerAtMs.remove(sid)
+                unreadHomeTriggerCountByContact.remove(sid)
+                unreadHomePreviewByContact.remove(sid)
+                if (recentNotif != null) recentNotifTextByContact.remove(sid, recentNotif)
+            }
+            // Home clearance protects outbound replies. Never leave a verified chat before LIVE ACK.
+            if (PatrolRecovery.mayReturnHome(
+                    autoEnteredFromPatrol, !hasReportedCleanSinceConnect.get(), candidates.size, newlyDeliveredCount,
+                ) && stillCurrent() && !svc.inspectImeVisibleForReconcile()
+            ) {
                 nonHomeIdleSinceAtMs = 0L
+                WeChatIsolationController.engine.authorizePrepareWindowTransition(frame.windowId)
+                try {
+                    svc.performGlobalNamedAction("back")
+                    delay(650L)
+                } finally {
+                    WeChatIsolationController.engine.revokePrepareWindowTransition()
+                }
+                lastPrivateChatAutoOcrAtMs = 0L
+                lastObservedPrivateChatScreen = false
+                autoDutyWakeChannel.trySend(Unit)
             } else if (newlyDeliveredCount > 0) {
                 // Keep PrivateChat open during active back-and-forth so AI auto-reply sends in-place within seconds!
                 nonHomeIdleSinceAtMs = System.currentTimeMillis()
