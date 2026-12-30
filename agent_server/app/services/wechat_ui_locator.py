@@ -693,7 +693,7 @@ def verify_message_displayed_in_chat(
     """
     Post-send UI verification on the chat screen observation.
     Returns (verdict, detail) where verdict is one of:
-      - 'ui_displayed': reply text (or snippet) appears in the message bubble area outside EditText
+      - 'ui_displayed': full reply appears in a right-side message bubble outside EditText
       - 'failed': reply text is still stuck inside the EditText input box (not sent)
       - 'unknown': UI tree empty or inconclusive; caller must NOT treat as delivered or blindly retry
     """
@@ -707,7 +707,6 @@ def verify_message_displayed_in_chat(
     if not target:
         return "unknown", "回复内容为空"
 
-    snippet = target[: min(len(target), 16)]
     still_in_input = False
     bubble_matched = False
     for n in nodes:
@@ -717,25 +716,17 @@ def verify_message_displayed_in_chat(
             continue
         c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
         if "EditText" in cls and c is not None and c[1] >= 500:
-            if target == txt or (len(snippet) >= 4 and snippet in txt):
+            if target == txt:
                 still_in_input = True
             continue
         if not _is_send_button_cls(cls) and c is not None and 130 <= c[1] <= 900:
-            if target in txt or (len(snippet) >= 4 and snippet in txt):
+            if target == txt and c[0] >= 480:
                 bubble_matched = True
 
     if bubble_matched and not still_in_input:
         return "ui_displayed", "聊天界面气泡已显示发送内容（未确认对方终端送达回执）"
     if still_in_input and not bubble_matched:
         return "failed", "发送点击后文本仍停留在输入框中，消息未发出"
-    if isinstance(inner, dict):
-        ui_diff = inner.get("ui_diff")
-        if isinstance(ui_diff, dict) and isinstance(ui_diff.get("added"), list):
-            for added in ui_diff["added"]:
-                norm_added = " ".join(str(added or "").strip().split())
-                if norm_added and (target in norm_added or (len(snippet) >= 4 and snippet in norm_added)):
-                    if not still_in_input:
-                        return "ui_displayed", "界面增量变更已确认消息气泡上屏"
     return "unknown", "界面树未明确呈现已发送消息气泡，结果未知（禁止盲目重发）"
 
 

@@ -379,12 +379,6 @@ internal object WeChatOcrChatNavigator {
         return !POLLUTED_SHORT_WRAP_TAIL_RE.matches(t)
     }
 
-    private fun trailingDigits(s: String): String {
-        var i = s.length
-        while (i > 0 && s[i - 1].isDigit()) i--
-        return s.substring(i)
-    }
-
     private fun boundedEditDistance(a: String, b: String, maxDist: Int): Int {
         if (kotlin.math.abs(a.length - b.length) > maxDist) return maxDist + 1
         var prev = IntArray(b.length + 1) { it }
@@ -426,6 +420,7 @@ internal object WeChatOcrChatNavigator {
         val nb = stripLeadingOcrEdgeBar(normalizePreviewKey(b))
         if (na.isEmpty() || nb.isEmpty()) return false
         if (VerifiedSendOcrPolicy.criticalTokens(a) != VerifiedSendOcrPolicy.criticalTokens(b)) return false
+        if (VerifiedSendOcrPolicy.criticalHan(na) != VerifiedSendOcrPolicy.criticalHan(nb)) return false
         if (na == nb) return true
         val digitsA = extractDigitRuns(na)
         val digitsB = extractDigitRuns(nb)
@@ -481,7 +476,12 @@ internal object WeChatOcrChatNavigator {
         // Short generic phrases (<6 normalized chars, e.g. "收到", "好的", "已处理") require exact punctuation-canonical equality;
         // longer replies tolerate ML Kit punctuation/1-char OCR jitter while preserving strict criticalTokens & negation checks.
         if (normExp.length < 6) return false
-        return VerifiedSendOcrPolicy.rightBubbleMatchesText(text, expected) || bubblesMatchFuzzy(text, expected)
+        if (VerifiedSendOcrPolicy.criticalHan(normObs) != VerifiedSendOcrPolicy.criticalHan(normExp) ||
+            hasFuzzySemanticMismatch(normObs, normExp)
+        ) return false
+        val obs = normObs.filter(Char::isLetterOrDigit)
+        val exp = normExp.filter(Char::isLetterOrDigit)
+        return exp.length >= 6 && boundedEditDistance(obs, exp, 1) <= 1
     }
 
     internal fun recordRecentSelfReply(stableContactId: String, replyText: String) {
@@ -543,8 +543,22 @@ internal object WeChatOcrChatNavigator {
                 selfRawCanon.length >= candRawCanon.length + 4 && selfRawCanon.endsWith(candRawCanon)
             }
         }
-        val candDigits = trailingDigits(candNorm)
+        val tokens = VerifiedSendOcrPolicy.criticalTokens(trimmedCand)
+        val critical = VerifiedSendOcrPolicy.criticalHan(candNorm)
         for (selfRaw in recentSelfReplies) {
+            // The lossy punctuation stripper erases signs and decimal points. Never
+            // use a sliding fuzzy window to suppress a changed amount or model.
+            if (tokens.isNotEmpty() || VerifiedSendOcrPolicy.criticalTokens(selfRaw).isNotEmpty()) {
+                val rawTail = canonicalizePunctForShortTailEcho(trimmedCand.trimStart('|', '｜'))
+                val rawSelf = canonicalizePunctForShortTailEcho(selfRaw)
+                if (!rawSelf.endsWith(rawTail)) continue
+                val prefix = rawSelf.dropLast(rawTail.length)
+                if (prefix.isNotEmpty() && prefix.last() in "￥¥$€£+＋-－−" && rawTail.first().isDigit()) continue
+                if (VerifiedSendOcrPolicy.criticalTokens(rawSelf) ==
+                    VerifiedSendOcrPolicy.criticalTokens(prefix) + tokens
+                ) return true
+                continue
+            }
             val selfNorm = stripForEchoCompare(selfRaw)
             if (selfNorm.length < candNorm.length) continue
             if (selfNorm.contains(candNorm)) return true
@@ -553,8 +567,10 @@ internal object WeChatOcrChatNavigator {
             val tailStart = (selfNorm.length - candNorm.length).coerceAtLeast(0)
             for (start in tailStart downTo 0) {
                 val window = selfNorm.substring(start, start + candNorm.length)
-                if (trailingDigits(window) != candDigits) continue
-                if (boundedEditDistance(candNorm, window, maxDist) <= maxDist) return true
+                if (boundedEditDistance(candNorm, window, maxDist) <= maxDist &&
+                    VerifiedSendOcrPolicy.criticalHan(window) == critical &&
+                    !hasFuzzySemanticMismatch(candNorm, window)
+                ) return true
             }
         }
         return false
@@ -807,7 +823,7 @@ internal object WeChatOcrChatNavigator {
             }.sortedBy { it.boundsNorm[0] }.joinToString("") { it.text.trim() }
             val count = Regex("""[（(]\s*(\d+)\s*[）)]""").find(suffix)?.groupValues?.get(1)?.toIntOrNull()
             if (count != null) return count
-            if (suffix.any { it in "()（）" }) return null
+            if (suffix.any { it in "()（）" || it.isDigit() }) return null
             clean = true
         }
         return if (clean) 0 else null
@@ -863,12 +879,8 @@ internal object WeChatOcrChatNavigator {
      * many pinned chats are expanded and pushing active/new unpinned chats off the bottom edge.
      */
     internal fun findExpandedPinnedFoldRow(blocks: List<OcrLineBlock>): IntArray? {
-        val hit = blocks.firstOrNull { b ->
-            b.boundsNorm.size == 4 &&
-                ((b.boundsNorm[1] + b.boundsNorm[3]) / 2) in 500..900 &&
-                b.text.trim().contains("折叠置顶聊天")
-        } ?: return null
-        return hit.boundsNorm.copyOf()
+        val hit = pinnedControl(blocks, expand = false) ?: return null
+        return hit.takeIf { (it[1] + it[3]) / 2 >= 500 }?.copyOf()
     }
 
     private fun candidateTextsForRow(b: OcrLineBlock): List<String> {
@@ -1182,12 +1194,12 @@ internal object WeChatOcrChatNavigator {
             delay(650L)
         }
         val searchEntryXCandidates = intArrayOf(840, 862)
-        var inSearch = false
+        var searchWindow: Int? = null
         for ((attemptIdx, sx) in searchEntryXCandidates.withIndex()) {
             if (attemptIdx > 0) {
                 val recheck = captureSilentPrimaryWindowOcr(svc)
-                if (recheck != null && (classifyScreen(recheck) is PrimaryScreenKind.SearchPage || svc.inspectImeVisibleForReconcile())) {
-                    inSearch = true
+                if (recheck != null && classifyScreen(recheck) is PrimaryScreenKind.SearchPage) {
+                    searchWindow = recheck.windowId
                     break
                 }
             }
@@ -1196,24 +1208,28 @@ internal object WeChatOcrChatNavigator {
             svc.dispatchNormTap(sx, 78, durationMs = 75L)
             delay(850L)
             val sf = captureSilentPrimaryWindowOcr(svc)
-            if (sf != null && (classifyScreen(sf) is PrimaryScreenKind.SearchPage || svc.inspectImeVisibleForReconcile())) {
-                inSearch = true
+            if (sf != null && classifyScreen(sf) is PrimaryScreenKind.SearchPage) {
+                searchWindow = sf.windowId
                 break
             }
         }
-        if (!inSearch) {
+        if (searchWindow == null || searchWindow <= 0) {
             return NavigationOutcome(false, errorCode = "SEARCH_OPEN_FAILED")
         }
         checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
-        val committed = svc.commitTextToFocusedInput(cleanStableId, clearExisting = true)
-        if (!committed.optBoolean("ok", false)) {
-            if (findSolePrimaryWeChatMeta(svc) != null) {
+        fun stillSearching() = !AgentRuntime.devicePaused.value &&
+            findSolePrimaryWeChatMeta(svc)?.first?.windowId == searchWindow
+        val committed = svc.commitTextToFocusedInput(cleanStableId, clearExisting = true, stillOwned = ::stillSearching)
+        if (!committed.optBoolean("verifiedBySurrounding", false)) {
+            if (stillSearching()) {
                 svc.performGlobalNamedAction("back")
             }
             return NavigationOutcome(false, errorCode = "SEARCH_INPUT_COMMIT_FAILED")
         }
         delay(900L)
-        if (svc.inspectImeVisibleForReconcile() && findSolePrimaryWeChatMeta(svc) != null) {
+        checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
+        if (!stillSearching()) return NavigationOutcome(false, errorCode = "WINDOW_CONTEXT_CHANGED")
+        if (svc.inspectImeVisibleForReconcile()) {
             svc.performGlobalNamedAction("back")
             delay(550L)
         }

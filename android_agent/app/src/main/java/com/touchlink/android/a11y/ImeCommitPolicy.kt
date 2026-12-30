@@ -85,6 +85,12 @@ internal object ImeCommitPolicy {
         return slice.leftOfCaret.length < maxTrustedLength
     }
 
+    /** A clipped or unknown slice cannot authorize a destructive search-field edit. */
+    fun searchClearLengths(slice: SurroundingSlice?): Pair<Int, Int>? {
+        if (slice == null || !sliceCoversFullLeftOfCaret(slice) || slice.text.length >= 2048) return null
+        return slice.leftOfCaret.length to slice.rightOfCaret.length
+    }
+
     fun isExactSurroundingMatch(slice: SurroundingSlice?, expected: String): Boolean {
         if (slice == null || !sliceCoversFullLeftOfCaret(slice)) return false
         return slice.leftOfCaret == expected && slice.rightOfCaret.isEmpty()

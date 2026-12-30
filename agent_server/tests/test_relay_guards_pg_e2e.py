@@ -1362,3 +1362,72 @@ async def test_operator_receipt_guard_post_serial_hold_cancel_unknown_and_normal
         assert ws_hub.get_wechat_contact_verification(dev_id, cust_ctv_id) is not None
     finally:
         await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_forward_recovery_across_workers_pg(pg_guard_env):
+    """Use a separate disconnected hub, real subscription locks and a local WS recipient."""
+    from app.db.models import WeChatCsInboundEvent
+    from app.gateway.ws_hub import DeviceWsHub
+    from app.services.wechat_operator_relay import retry_customer_forward
+
+    env = pg_guard_env
+    db, sub_id = env["db"], env["sub_id"]
+    phone = _GuardSimPhone(env["ws_url"], env["dev_id"], env["real_tok"], _real_caps())
+    phone.contacts["wxid_wang_mgr"] = ("王经理", "wxid_wang_mgr")
+    phone.contacts["wxid_cust_lin"] = ("林女士", "wxid_cust_lin")
+    await phone.connect()
+    try:
+        bv, _, _ = await _bind_verified_manager_and_customer(env, phone)
+        async with db.session_factory() as session:
+            sub = await session.get(ServiceSubscription, sub_id)
+            handle = await issue_relay_handle(session, sub=sub, customer_ref="stable:wxid_cust_lin", round_seq_hint=1)
+            cust = await session.get(WeChatCsCustomer, handle.customer_id)
+            cust.human_takeover = True
+            cust.assigned_owner = f"human:{handle.operator_id}"
+            handle.status = "active_takeover"
+            handle.takeover_version = cust.takeover_version = 9
+            event = WeChatCsInboundEvent(
+                subscription_id=sub_id, user_id=sub.user_id, seq=999, event_type="inbound_message",
+                customer_id=cust.id, customer_name=cust.customer_name, binding_version=bv,
+                content_text="断线期间新的追问", meta_json={
+                    "forward_status": "pending", "forward_handle": handle.handle_code,
+                    "forward_relay_version": handle.relay_binding_version, "takeover_version": 9,
+                    "forward_retry_at": int(utcnow().timestamp()) + 600,
+                },
+            )
+            session.add(event)
+            await session.commit()
+            source = f"fwd:{sub_id}:{handle.handle_code}:999"
+            event_id = event.id
+        query = select(WeChatCsOperatorMessage).where(WeChatCsOperatorMessage.source_msg_id == source)
+        offline = DeviceWsHub()
+        await retry_customer_forward(db, offline, event_id)
+        async with db.session_factory() as session:
+            row = (await session.scalars(query)).one()
+            assert row.delivery_status == "failed"
+            row_id = row.id
+            # Another server has reserved the same failed row and has not yet received a tap ACK.
+            row.delivery_status = "pending_delivery"
+            row.meta_json = {"reserved_at": int(utcnow().timestamp())}
+            await session.commit()
+        await retry_customer_forward(db, offline, event_id)
+        async with db.session_factory() as session:
+            assert (await session.get(WeChatCsInboundEvent, event_id)).meta_json["forward_status"] == "pending"
+            row = (await session.scalars(query)).one()
+            assert row.id == row_id and row.delivery_status == "pending_delivery"
+            # The reserving worker reports a pre-tap failure.
+            row.delivery_status = "failed"
+            await session.commit()
+
+        before = len(phone.sent_records)
+        await asyncio.gather(*(retry_customer_forward(db, env["ws_hub"], event_id) for _ in range(3)))
+        assert len(phone.sent_records) == before + 1
+        assert phone.sent_records[-1][1] == "wxid_wang_mgr"
+        assert "断线期间新的追问" in phone.sent_records[-1][2]
+        async with db.session_factory() as session:
+            row = (await session.scalars(query)).one()
+            assert row.id == row_id and row.delivery_status == "ui_displayed"
+            assert (await session.get(WeChatCsInboundEvent, event_id)).meta_json["forward_status"] == "ui_displayed"
+    finally:
+        await phone.close()

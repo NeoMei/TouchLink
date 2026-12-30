@@ -411,15 +411,28 @@ async def test_codex_audit_round1_operator_relay_patrol_clean_and_cancel_races(m
             sub_live = await s.get(ServiceSubscription, "sub_aud")
 
         for mode in ["cancel", "pre_tap_abort", "confirmed", "wrong_version", "input_ok", "pre_tap_target_verified", "pre_tap_text_verified",
-                     "post_send_ui_visible", "inflight_takeover"]:
+                     "post_send_ui_visible", "missing_input", "missing_version", "malformed_flag",
+                     "contradictory_abort", "inflight_takeover"]:
             async def mock_call(_device, method, _params, **_kw):
                 assert method == "wechat.verifiedSendReply"
                 assert _params["expected_takeover_version"] == 6
-                if mode in ("confirmed", "wrong_version"):
-                    return {"ok": True, "tap_send_ok": True, "post_send_ui_verdict": "ui_displayed",
-                            "post_send_ui_visible": True, "takeover_version": 6 if mode == "confirmed" else 7}
+                proof = {"ok": True, "tap_send_ok": True, "post_send_ui_verdict": "ui_displayed",
+                         "post_send_ui_visible": True, "takeover_version": 6, "input_ok": True,
+                         "pre_tap_target_verified": True, "pre_tap_text_verified": True}
+                if mode == "wrong_version":
+                    proof["takeover_version"] = 7
+                elif mode == "missing_input":
+                    del proof["input_ok"]
+                elif mode == "missing_version":
+                    del proof["takeover_version"]
+                elif mode == "malformed_flag":
+                    proof["pre_tap_text_verified"] = "false"
+                elif mode == "contradictory_abort":
+                    proof.update(ok=False, tap_send_ok=False)
+                elif mode in proof:
+                    proof[mode] = False
                 if mode not in ("cancel", "pre_tap_abort", "inflight_takeover"):
-                    return {"ok": True, "tap_send_ok": True, "post_send_ui_verdict": "ui_displayed", mode: False}
+                    return proof
                 if mode == "cancel":
                     raise asyncio.CancelledError()
                 if mode == "pre_tap_abort":
@@ -436,7 +449,7 @@ async def test_codex_audit_round1_operator_relay_patrol_clean_and_cancel_races(m
                     )
                     assert (tk_ev.meta_json or {}).get("in_flight_accepted_count") == 1
                     await s2.commit()
-                return {"ok": True, "tap_send_ok": True, "post_send_ui_verdict": "ui_displayed"}
+                return proof
 
             hub.call_rpc = mock_call
             if mode == "cancel":
@@ -646,3 +659,16 @@ async def test_codex_audit_round1_operator_relay_patrol_clean_and_cancel_races(m
             assert op_rows_2[0].delivery_status == "ui_displayed"
     finally:
         await db.close()
+
+
+def test_post_send_requires_full_right_bubble_not_prefix_or_unlocated_diff():
+    from app.services.wechat_ui_locator import verify_message_displayed_in_chat
+
+    target = "您好，您的订单已收到，本次退款金额为100元"
+    node = {"cls": "android.widget.TextView", "text": target.replace("100", "900"), "bounds": [500, 600, 900, 680]}
+    obs = {"nodes": [node], "ui_diff": {"added": [target]}}
+    assert verify_message_displayed_in_chat(obs, target)[0] == "unknown"
+    node.update(text=target, bounds=[50, 600, 450, 680])
+    assert verify_message_displayed_in_chat(obs, target)[0] == "unknown"
+    node.update(bounds=[500, 600, 900, 680])
+    assert verify_message_displayed_in_chat(obs, target)[0] == "ui_displayed"

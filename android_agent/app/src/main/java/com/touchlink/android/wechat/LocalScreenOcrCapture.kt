@@ -65,7 +65,7 @@ object LocalScreenOcrCapture {
     internal const val COLD_SECOND_PASS_INIT_TIMEOUT_MS = 3000L
     private const val LOG_TAG = "TouchLinkOcr"
 
-    internal class SecondPassHealth {
+    internal class SecondPassHealth(private val verifierExpected: Boolean = false) {
         var timeouts = 0L
             private set
         var skips = 0L
@@ -82,7 +82,7 @@ object LocalScreenOcrCapture {
                 "SKIPPED_IN_FLIGHT" -> skips++
                 "VERIFIER_UNAVAILABLE" -> {
                     skips++
-                    return consecutiveFailures >= 3
+                    if (!verifierExpected) return false
                 }
                 "LINE_BUDGET_CAP" -> {
                     // LINE_BUDGET_CAP means PP-OCRv4 ran healthy and verified all priority lines up to MAX_SECOND_PASS_LINES!
@@ -102,11 +102,12 @@ object LocalScreenOcrCapture {
                 blocks.any {
                     it.text.isNotBlank() &&
                         !WeChatChatBackfillVerifier.hasValidHighConfidence(it.confidence) &&
-                        !WeChatChatBackfillVerifier.hasValidHighConfidence(it.secondaryConfidence)
+                        (!WeChatChatBackfillVerifier.hasValidHighConfidence(it.secondaryConfidence) ||
+                            (it.secondaryText.isNotBlank() && hasSemanticOrTokenConflictForOcrAdoption(it.text, it.secondaryText)))
                 }
     }
 
-    private val secondPassHealth = SecondPassHealth()
+    private val secondPassHealth = SecondPassHealth(com.touchlink.android.BuildConfig.PPOCR_ENABLED)
 
     internal data class SecondaryLineResult(
         val text: String,
@@ -1658,6 +1659,7 @@ object LocalScreenOcrCapture {
 
         val pFolded = pTrim.map { foldCommonTraditionalHan(it) }.joinToString("")
         val sFolded = sTrim.map { foldCommonTraditionalHan(it) }.joinToString("")
+        if (VerifiedSendOcrPolicy.criticalHan(pFolded) != VerifiedSendOcrPolicy.criticalHan(sFolded)) return true
         for (ch in SEMANTIC_CRITICAL_HAN_CHARS) {
             if (pFolded.count { it == ch } != sFolded.count { it == ch }) return true
         }
@@ -1693,7 +1695,7 @@ object LocalScreenOcrCapture {
         secondaryConf: Float,
         contrastRawSamples: List<String>,
     ): Boolean {
-        if (!secondaryConf.isFinite() || secondaryConf < 0.90f) return false
+        if (secondaryConf !in 0.90f..1f) return false
         if (primaryConf.isFinite() && primaryConf >= 0.65f) return false
         val p = primaryRaw.trim()
         val s = secondaryRaw.trim()

@@ -4468,6 +4468,10 @@ class AgentForegroundService : Service() {
 
         if (AgentRuntime.wsState.value != WsConnState.REGISTERED) {
             hasReportedCleanSinceConnect.set(false)
+            lastObservedHomeTopUnread = null
+            homeUnreadJumpHopsRemaining = 0
+            pinnedExpansionAttempted = false
+            lastHomeCleanReportAtMs = 0L
             return
         }
         if (!WeChatOcrChatNavigator.canUseSilentWindowOcr(svc)) {
@@ -4700,6 +4704,10 @@ class AgentForegroundService : Service() {
             } else {
                 // Only report clean when topHeaderCleanZeroUnread is genuinely true (never prematurely clear needs_unread_reconcile while unread > 0 or inside collapsed pinned chats)
                 pushHomeCleanIfApplicable(frame, false, true)
+                // The clean report can suspend for up to four seconds.
+                if (AgentRuntime.devicePaused.value ||
+                    WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId != frame.windowId
+                ) return
                 val patrolNow = System.currentTimeMillis()
                 val topUnread = WeChatOcrChatNavigator.parseTopWeChatUnreadCount(frame.blocks)
                 val prevTopUnread = lastObservedHomeTopUnread
@@ -4721,8 +4729,8 @@ class AgentForegroundService : Service() {
                     val atTopAnchor = WeChatOcrChatNavigator.hasHomeListTopAnchor(frame.blocks)
                     when {
                         collapsed != null && (topUnread ?: 0) > 0 && !pinnedExpansionAttempted -> {
-                            pinnedExpansionAttempted = true
                             if (svc.dispatchNormTap((collapsed[0] + collapsed[2]) / 2, (collapsed[1] + collapsed[3]) / 2, durationMs = 75L)) {
+                                pinnedExpansionAttempted = true
                                 expandedByPatrolWindow = frame.windowId
                                 pinnedScanSwipesRemaining = 3
                             }
@@ -4758,6 +4766,9 @@ class AgentForegroundService : Service() {
                             AgentRuntime.log("AUTO_DUTY", "顶部未读上涨且当前屏无匹配联系人，双击微信页签跳下一条未读(剩余=$homeUnreadJumpHopsRemaining)")
                             svc.dispatchNormTap(125, 943, durationMs = 60L)
                             delay(120L)
+                            if (AgentRuntime.devicePaused.value || rpcDispatcher.isBusy() || WeChatIsolationController.isPrepareFlowActive() ||
+                                WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId != frame.windowId
+                            ) return
                             svc.dispatchNormTap(125, 943, durationMs = 60L)
                             lastPrivateChatAutoOcrAtMs = 0L
                         }
