@@ -656,7 +656,12 @@ class TaskDispatcher:
                 raise
 
             grace = settings.disconnect_grace_sec
-            if exc.code == -32010 and grace > 0:
+            policy_obj = req_params.get("policy")
+            has_approval_hash = bool(
+                req_params.get("approval_tree_hash")
+                or (isinstance(policy_obj, dict) and policy_obj.get("approval_tree_hash"))
+            )
+            if exc.code == -32010 and grace > 0 and not has_approval_hash:
                 replay_safe = self._is_disconnect_replay_safe(rpc_method, req_params)
                 logger.warning(
                     "Task %s lost connection to device %s (replay_safe=%s); waiting up to %.1fs for reconnect",
