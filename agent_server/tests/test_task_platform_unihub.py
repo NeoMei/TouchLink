@@ -320,3 +320,36 @@ async def test_unihub_device_exchange_handles_preferred_device_id_owned_by_anoth
             assert login_a2.status_code == 200
             assert login_a2.json()["device"]["device_id"] == "tl-pje110-01"
 
+
+
+@pytest.mark.asyncio
+async def test_device_exchange_preserves_pool_and_parallel_owners(tmp_path):
+    import asyncio
+    from app.api.v1.auth_unihub import _ensure_user_device
+    from app.db.models import Device, User
+
+    app = create_app(database_url=f"sqlite+aiosqlite:///{tmp_path / 'owners.db'}",
+                     redis_url="", bootstrap_demo=False, start_background_loops=False)
+    async with app.router.lifespan_context(app):
+        factory = app.state.db.session_factory
+        async with factory() as db:
+            db.add(Device(id="pool", token_hash="unchanged"))
+            db.add_all(User(id=name, username=name) for name in ("one", "two", "three"))
+            await db.commit()
+
+        async def provision(name, preferred):
+            async with factory() as db:
+                result = await _ensure_user_device(
+                    db, user=await db.get(User, name), preferred_device_id=preferred,
+                )
+                await db.commit()
+                return result["device_id"]
+
+        assert await provision("one", "pool") != "pool"
+        ids = await asyncio.gather(provision("two", "phone"), provision("three", "phone"))
+        assert "phone" in ids and len(set(ids)) == 2
+        async with factory() as db:
+            pool = await db.get(Device, "pool")
+            assert pool.owner_user_id is None and pool.token_hash == "unchanged"
+            for device_id, name in zip(ids, ("two", "three")):
+                assert (await db.get(Device, device_id)).owner_user_id == name
