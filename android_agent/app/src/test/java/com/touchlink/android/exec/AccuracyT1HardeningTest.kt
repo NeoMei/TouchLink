@@ -204,6 +204,16 @@ class AccuracyT1HardeningTest {
         assertTrue(bridge.lastTapY in 820..900)
     }
 
+    @Test
+    fun rebindUsesPrefixForBoundedText() {
+        val label = "a".repeat(240)
+        val selector = rebindAfterScroll(UiNodeSummary(1, "Button", "button", label, "",
+            intArrayOf(10, 980, 500, 999), listOf("clickable")))
+        assertEquals(null, selector.text)
+        assertEquals(label, selector.textContains)
+        assertEquals("button", selector.resId)
+    }
+
     // ==================== Helpers ====================
 
     private fun newRouter(

@@ -292,6 +292,19 @@ private object DefaultA11yBridge : A11yBridge {
         AgentAccessibilityService.instance?.submitViaInputMethod() ?: false
 }
 
+internal fun rebindAfterScroll(summary: UiNodeSummary): NodeSelector {
+    val label = summary.text.takeIf { it.isNotBlank() && it != "***" }
+    // nodeToSummary caps text at 240. A prefix must still resolve uniquely,
+    // and the returned live summary must match before a tap is allowed.
+    return NodeSelector(
+        resId = summary.res.ifBlank { null },
+        text = label?.takeIf { it.length < 240 },
+        textContains = label?.takeIf { it.length >= 240 },
+        desc = summary.desc.ifBlank { null },
+        cls = summary.cls,
+    )
+}
+
 class A11yExecutor internal constructor(
     private val guard: ActionIsolationGuard,
     private val bridge: A11yBridge,
@@ -622,15 +635,12 @@ class A11yExecutor internal constructor(
                 delay(150L)
                 verifyGuard()?.let { return it.afterDispatch() }
                 // Node ids are local to the old snapshot. Rebind using its semantic identity.
-                val liveSelector = if (selector.nodeId == null) selector else NodeSelector(
-                    resId = summary?.res?.ifBlank { null },
-                    text = summary?.text?.takeIf { it.isNotBlank() && it != "***" },
-                    desc = summary?.desc?.ifBlank { null },
-                    cls = summary?.cls,
-                )
+                val liveSelector = if (selector.nodeId == null || summary == null) selector else rebindAfterScroll(summary)
                 val refreshed = bridge.resolveMatchingNode(liveSelector, snapshotId = null, strict = true)
                 refreshed.node?.recycle()
                 if (refreshed.status != NodeResolveStatus.MATCHED || refreshed.summary == null ||
+                    (summary != null && (summary.text != refreshed.summary.text || summary.res != refreshed.summary.res ||
+                        summary.desc != refreshed.summary.desc || summary.cls != refreshed.summary.cls)) ||
                     isBoundsEdgeClipped(refreshed.summary.bounds)
                 ) {
                     return ExecResult(false, "a11y", errorCode = "STALE_REF", detail = "Target unavailable after scroll",
@@ -1087,11 +1097,12 @@ class A11yExecutor internal constructor(
                 }
                 verifyGuard()?.let { return it }
                 ok = matchedNode.performAction(actId)
+                if (!ok) verifyGuard()?.let { return it.afterDispatch() }
             } finally {
                 matchedNode.recycle()
             }
         }
-        if (!ok) {
+        if (matchedNode == null) {
             val pts = Humanizer.synthesizeSwipeTrajectory(x1, y1, x2, y2, 320L, HumanizeMode.OFF, segments = 5, preciseEndStop = precise)
             verifyGuard()?.let { return it }
             ok = bridge.dispatchNormTrajectory(pts)

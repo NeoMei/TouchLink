@@ -99,8 +99,8 @@ class Esp32Executor internal constructor(
         if (ack.isNullOrBlank()) return false
         return runCatching {
             val obj = JSONObject(ack)
-            obj.optBoolean("ok", true)
-        }.getOrElse { !ack.contains("\"ok\":false") }
+            obj.opt("ok") == true
+        }.getOrDefault(false)
     }
 
     suspend fun execute(
@@ -219,6 +219,7 @@ class Esp32Executor internal constructor(
                 }
                 if (!ok) {
                     verifyGuard()?.let { return it }
+                    if (attempted) return ExecResult(false, "esp32", detail = "Swipe ACK missing").afterDispatch()
                     val prof = Humanizer.buildSwipeProfile(rx1, ry1, rx2, ry2, reqMs, humanize)
                     val (mx1, my1) = mapForRotation(prof.x1, prof.y1)
                     val (mx2, my2) = mapForRotation(prof.x2, prof.y2)
@@ -297,14 +298,19 @@ class Esp32Executor internal constructor(
                     verifyGuard()?.let { return it }
                     if (type == "set_text" && humanize != HumanizeMode.STEALTH && bridge.hasA11yService()) {
                         val (sx, sy) = Humanizer.tapMicroSlipPx(humanize)
-                        bridge.dispatchA11yNormTap(fx, fy, Humanizer.tapDwellMs(humanize), sx, sy)
+                        attempted = true
+                        if (!bridge.dispatchA11yNormTap(fx, fy, Humanizer.tapDwellMs(humanize), sx, sy)) {
+                            return ExecResult(false, "esp32", detail = "Focus gesture unconfirmed").afterDispatch()
+                        }
                     } else {
                         val tapCmd = JSONObject()
                             .put("cmd", "tap_abs")
                             .put("x", fx)
                             .put("y", fy)
                             .toString()
-                        sendOnce(tapCmd)
+                        if (!parseAckOk(sendOnce(tapCmd))) {
+                            return ExecResult(false, "esp32", detail = "Focus ACK missing").afterDispatch()
+                        }
                     }
                     delay(Humanizer.focusToPasteDelayMs(humanize))
                     verifyGuard()?.let { return it }
@@ -347,10 +353,10 @@ class Esp32Executor internal constructor(
                 if (clearFirst) {
                     verifyGuard()?.let { return it }
                     checkTarget(wantsDirectType)?.let { return it }
-                    sendOnce(JSONObject().put("cmd", "key").put("mod", 1).put("code", 4).toString())
+                    if (!parseAckOk(sendOnce(JSONObject().put("cmd", "key").put("mod", 1).put("code", 4).toString()))) return ExecResult(false, "esp32", detail = "Edit ACK missing").afterDispatch()
                     delay(Humanizer.keyCadenceDelayMs(humanize))
                     verifyGuard()?.let { return it }
-                    sendOnce(JSONObject().put("cmd", "key").put("mod", 0).put("code", 42).toString())
+                    if (!parseAckOk(sendOnce(JSONObject().put("cmd", "key").put("mod", 0).put("code", 42).toString()))) return ExecResult(false, "esp32", detail = "Edit ACK missing").afterDispatch()
                     delay(Humanizer.keyCadenceDelayMs(humanize))
                     verifyGuard()?.let { return it }
                 }
@@ -361,15 +367,15 @@ class Esp32Executor internal constructor(
                     sendOnce(JSONObject().put("cmd", "text").put("s", text).toString(), timeoutMs = 6000L)
                 } else {
                     verifyGuard()?.let { return it }
-                    var attempted = false
+                    var pasteAttempted = false
                     val pasteAck = bridge.pasteClipboard.withTemporaryText(text, Humanizer.keyCadenceDelayMs(humanize)) {
                         verifyGuard()?.let { return it }
                         checkTarget(false)?.let { return it }
-                        attempted = true
+                        pasteAttempted = true
                         val pasteCmd = JSONObject().put("cmd", "key").put("mod", 1).put("code", 25).toString()
                         sendOnce(pasteCmd)
                     }
-                    if (!attempted && isPureAscii && text.length <= 64) {
+                    if (!pasteAttempted && isPureAscii && text.length <= 64) {
                         verifyGuard()?.let { return it }
                         checkTarget(true)?.let { return it }
                         sendOnce(JSONObject().put("cmd", "text").put("s", text).toString(), timeoutMs = 6000L)
@@ -380,7 +386,7 @@ class Esp32Executor internal constructor(
                     delay(Humanizer.keyCadenceDelayMs(humanize) + 90L)
                     verifyGuard()?.let { return it }
                     val enterCmd = JSONObject().put("cmd", "key").put("mod", 0).put("code", 40).toString()
-                    sendOnce(enterCmd)
+                    if (!parseAckOk(sendOnce(enterCmd))) return ExecResult(false, "esp32", detail = "Submit ACK missing").afterDispatch()
                 }
                 val ok = parseAckOk(ack)
                 AgentRuntime.log("L3", "ESP32 paste_text(len=${text.length}, clear=$clearFirst) ok=$ok")

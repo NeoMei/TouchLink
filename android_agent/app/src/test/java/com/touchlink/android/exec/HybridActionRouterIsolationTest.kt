@@ -231,6 +231,7 @@ class HybridActionRouterIsolationTest {
         var clipWriteCount = 0
         var clipClearCount = 0
         var a11yTapCount = 0
+        var onFocus: (() -> Unit)? = null
         var emergencyStopCount = 0
         var onConnectOrScan: (() -> Unit)? = null
         var onSendCommand: ((String) -> String?)? = null
@@ -268,6 +269,7 @@ class HybridActionRouterIsolationTest {
             slipPxY: Float,
         ): Boolean {
             a11yTapCount++
+            onFocus?.invoke()
             return true
         }
 
@@ -1570,6 +1572,30 @@ class HybridActionRouterIsolationTest {
             assertEquals("TEXT_DROP_STOPPED", result.errorCode)
             assertEquals(listOf("tea"), field.dropped)
             assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+        }
+    }
+
+    @Test
+    fun hardwareFocusLossAndMalformedAcknowledgementsStopInput() = runBlocking {
+        val h = createHarness(verifyPrimary = true)
+        h.esp32Bridge.hasA11y = true
+        h.esp32Bridge.onFocus = { switchToCloneB(h) }
+        val result = h.esp32Executor.execute(
+            JSONObject().put("type", "set_text").put("x", 450).put("y", 500).put("text", "fixture"),
+            humanize = HumanizeMode.NATURAL,
+        )
+        assertEquals(1, h.esp32Bridge.a11yTapCount)
+        assertEquals("CLONE_WINDOW_FORBIDDEN", result.errorCode)
+        assertEquals("dispatched_unverified", result.effectiveDeliveryState())
+        assertEquals("unsafe", result.effectiveRetryDisposition())
+        assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+
+        for (ack in listOf("bad", "{}", """{"ok":false}""")) {
+            val demo = sandbox()
+            demo.esp32Bridge.onSendCommand = { ack }
+            val swipe = demo.esp32Executor.execute(JSONObject().put("type", "esp_swipe"))
+            assertFalse(swipe.ok)
+            assertEquals(1, demo.esp32Bridge.sentCommands.size)
         }
     }
 
