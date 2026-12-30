@@ -118,7 +118,14 @@ class Esp32Executor internal constructor(
         guardCheck: (() -> ExecResult?)? = null,
     ): ExecResult {
         val t0 = System.currentTimeMillis()
-        val verifyGuard: () -> ExecResult? = { guardCheck?.invoke() ?: guard.verify(action) }
+        var attempted = false
+        suspend fun sendOnce(cmd: String, timeoutMs: Long = 2500L): String? {
+            attempted = true
+            return bridge.sendCommandAndWait(cmd, timeoutMs)
+        }
+        val verifyGuard: () -> ExecResult? = {
+            (guardCheck?.invoke() ?: guard.verify(action))?.let { if (attempted) it.afterDispatch() else it }
+        }
         verifyGuard()?.let { return it }
         if (!ensureReady()) {
             return ExecResult(
@@ -126,6 +133,8 @@ class Esp32Executor internal constructor(
                 executorActual = "esp32",
                 fallbackReason = fallbackReason,
                 detail = "ESP32 BLE not connected",
+                deliveryState = ExecResult.DELIVERY_NOT_DISPATCHED,
+                retryDisposition = ExecResult.RETRY_SAFE,
                 latencyMs = System.currentTimeMillis() - t0,
             )
         }
@@ -144,7 +153,7 @@ class Esp32Executor internal constructor(
                 val (x, y) = mapForRotation(jx, jy)
                 val cmd = JSONObject().put("cmd", "tap_abs").put("x", x).put("y", y).toString()
                 verifyGuard()?.let { return it }
-                val ack = bridge.sendCommandAndWait(cmd)
+                val ack = sendOnce(cmd)
                 val ok = parseAckOk(ack)
                 AgentRuntime.log("L3", "ESP32 tap($x,$y) ok=$ok")
                 ExecResult(ok, "esp32", fallbackReason, "esp_tap($x,$y)", System.currentTimeMillis() - t0, jx to jy)
@@ -154,7 +163,7 @@ class Esp32Executor internal constructor(
                 val (x, y) = mapForRotation(jx, jy)
                 val cmd = JSONObject().put("cmd", "double_tap").put("x", x).put("y", y).toString()
                 verifyGuard()?.let { return it }
-                val ack = bridge.sendCommandAndWait(cmd)
+                val ack = sendOnce(cmd)
                 val ok = parseAckOk(ack)
                 ExecResult(ok, "esp32", fallbackReason, "esp_double_tap($x,$y)", System.currentTimeMillis() - t0, jx to jy)
             }
@@ -165,7 +174,7 @@ class Esp32Executor internal constructor(
                 val ms = if (humanize == HumanizeMode.OFF) rawMs else Humanizer.gaussianInt(rawMs.toDouble(), 70.0, 480, 1400)
                 val cmd = JSONObject().put("cmd", "long_press").put("x", x).put("y", y).put("ms", ms).toString()
                 verifyGuard()?.let { return it }
-                val ack = bridge.sendCommandAndWait(cmd, timeoutMs = ms + 2000L)
+                val ack = sendOnce(cmd, timeoutMs = ms + 2000L)
                 val ok = parseAckOk(ack)
                 ExecResult(ok, "esp32", fallbackReason, "esp_long_press($x,$y)", System.currentTimeMillis() - t0, jx to jy)
             }
@@ -205,7 +214,7 @@ class Esp32Executor internal constructor(
                 var ok = false
                 if (streamCmd.toByteArray(Charsets.UTF_8).size <= bridge.maxPayloadBytes() - 12) {
                     verifyGuard()?.let { return it }
-                    ack = bridge.sendCommandAndWait(streamCmd, timeoutMs = prevT + 2200L)
+                    ack = sendOnce(streamCmd, timeoutMs = prevT + 2200L)
                     ok = parseAckOk(ack)
                 }
                 if (!ok) {
@@ -222,7 +231,7 @@ class Esp32Executor internal constructor(
                         .put("ms", prof.durationMs.toInt().coerceIn(120, 1800))
                         .put("precise", precise)
                         .toString()
-                    ack = bridge.sendCommandAndWait(cmd, timeoutMs = prof.durationMs + 2200L)
+                    ack = sendOnce(cmd, timeoutMs = prof.durationMs + 2200L)
                     ok = parseAckOk(ack)
                 }
                 AgentRuntime.log("L3", "ESP32 ${if (type == "drag") "drag" else "swipe"} ok=$ok")
@@ -232,7 +241,7 @@ class Esp32Executor internal constructor(
                 val v = action.optInt("v", -3)
                 val cmd = JSONObject().put("cmd", "scroll").put("v", v).toString()
                 verifyGuard()?.let { return it }
-                val ack = bridge.sendCommandAndWait(cmd)
+                val ack = sendOnce(cmd)
                 val ok = parseAckOk(ack)
                 ExecResult(ok, "esp32", fallbackReason, "esp_scroll($v)", System.currentTimeMillis() - t0)
             }
@@ -254,7 +263,7 @@ class Esp32Executor internal constructor(
                     .put("angle", action.optInt("angle", 45))
                     .toString()
                 verifyGuard()?.let { return it }
-                val ack = bridge.sendCommandAndWait(cmd, timeoutMs = ms + 2200L)
+                val ack = sendOnce(cmd, timeoutMs = ms + 2200L)
                 val ok = parseAckOk(ack)
                 AgentRuntime.log("L3", "ESP32 pinch($dir, $cx,$cy, ${ms}ms) ok=$ok")
                 ExecResult(ok, "esp32", fallbackReason, "esp_pinch($dir)", System.currentTimeMillis() - t0)
@@ -275,7 +284,7 @@ class Esp32Executor internal constructor(
                     .put("ms", ms)
                     .toString()
                 verifyGuard()?.let { return it }
-                val ack = bridge.sendCommandAndWait(cmd, timeoutMs = ms + 2200L)
+                val ack = sendOnce(cmd, timeoutMs = ms + 2200L)
                 val ok = parseAckOk(ack)
                 AgentRuntime.log("L3", "ESP32 rotate(${deg}deg, $cx,$cy, ${ms}ms) ok=$ok")
                 ExecResult(ok, "esp32", fallbackReason, "esp_rotate($deg)", System.currentTimeMillis() - t0)
@@ -295,7 +304,7 @@ class Esp32Executor internal constructor(
                             .put("x", fx)
                             .put("y", fy)
                             .toString()
-                        bridge.sendCommandAndWait(tapCmd)
+                        sendOnce(tapCmd)
                     }
                     delay(Humanizer.focusToPasteDelayMs(humanize))
                     verifyGuard()?.let { return it }
@@ -338,10 +347,10 @@ class Esp32Executor internal constructor(
                 if (clearFirst) {
                     verifyGuard()?.let { return it }
                     checkTarget(wantsDirectType)?.let { return it }
-                    bridge.sendCommandAndWait(JSONObject().put("cmd", "key").put("mod", 1).put("code", 4).toString())
+                    sendOnce(JSONObject().put("cmd", "key").put("mod", 1).put("code", 4).toString())
                     delay(Humanizer.keyCadenceDelayMs(humanize))
                     verifyGuard()?.let { return it }
-                    bridge.sendCommandAndWait(JSONObject().put("cmd", "key").put("mod", 0).put("code", 42).toString())
+                    sendOnce(JSONObject().put("cmd", "key").put("mod", 0).put("code", 42).toString())
                     delay(Humanizer.keyCadenceDelayMs(humanize))
                     verifyGuard()?.let { return it }
                 }
@@ -349,7 +358,7 @@ class Esp32Executor internal constructor(
                 val ack: String? = if (wantsDirectType) {
                     verifyGuard()?.let { return it }
                     checkTarget(true)?.let { return it }
-                    bridge.sendCommandAndWait(JSONObject().put("cmd", "text").put("s", text).toString(), timeoutMs = 6000L)
+                    sendOnce(JSONObject().put("cmd", "text").put("s", text).toString(), timeoutMs = 6000L)
                 } else {
                     verifyGuard()?.let { return it }
                     var attempted = false
@@ -358,12 +367,12 @@ class Esp32Executor internal constructor(
                         checkTarget(false)?.let { return it }
                         attempted = true
                         val pasteCmd = JSONObject().put("cmd", "key").put("mod", 1).put("code", 25).toString()
-                        bridge.sendCommandAndWait(pasteCmd)
+                        sendOnce(pasteCmd)
                     }
                     if (!attempted && isPureAscii && text.length <= 64) {
                         verifyGuard()?.let { return it }
                         checkTarget(true)?.let { return it }
-                        bridge.sendCommandAndWait(JSONObject().put("cmd", "text").put("s", text).toString(), timeoutMs = 6000L)
+                        sendOnce(JSONObject().put("cmd", "text").put("s", text).toString(), timeoutMs = 6000L)
                     } else pasteAck
                 }
 
@@ -371,7 +380,7 @@ class Esp32Executor internal constructor(
                     delay(Humanizer.keyCadenceDelayMs(humanize) + 90L)
                     verifyGuard()?.let { return it }
                     val enterCmd = JSONObject().put("cmd", "key").put("mod", 0).put("code", 40).toString()
-                    bridge.sendCommandAndWait(enterCmd)
+                    sendOnce(enterCmd)
                 }
                 val ok = parseAckOk(ack)
                 AgentRuntime.log("L3", "ESP32 paste_text(len=${text.length}, clear=$clearFirst) ok=$ok")
@@ -391,7 +400,7 @@ class Esp32Executor internal constructor(
                         latencyMs = System.currentTimeMillis() - t0,
                     )
                 }
-                val ack = bridge.sendCommandAndWait(cmd, timeoutMs = 6000L)
+                val ack = sendOnce(cmd, timeoutMs = 6000L)
                 val ok = ack != null && !ack.contains("\"ok\":false")
                 ExecResult(ok, "esp32", fallbackReason, "esp_text(len=${s.length})", System.currentTimeMillis() - t0)
             }
@@ -413,7 +422,7 @@ class Esp32Executor internal constructor(
                         )
                     }
                 }
-                val ack = bridge.sendCommandAndWait(cmd)
+                val ack = sendOnce(cmd)
                 val ok = ack != null && !ack.contains("\"ok\":false")
                 ExecResult(ok, "esp32", fallbackReason, "esp_key($mod,$code)", System.currentTimeMillis() - t0)
             }
@@ -428,7 +437,7 @@ class Esp32Executor internal constructor(
                     else -> JSONObject().put("cmd", "key").put("mod", 0).put("code", 40).toString()
                 }
                 verifyGuard()?.let { return it }
-                val ack = bridge.sendCommandAndWait(cmd)
+                val ack = sendOnce(cmd)
                 val ok = ack != null && !ack.contains("\"ok\":false")
                 ExecResult(ok, "esp32", fallbackReason, "esp_press_key($key)", System.currentTimeMillis() - t0)
             }
@@ -436,7 +445,7 @@ class Esp32Executor internal constructor(
                 val act = action.optString("act", "back")
                 val cmd = JSONObject().put("cmd", "media").put("act", act).toString()
                 verifyGuard()?.let { return it }
-                val ack = bridge.sendCommandAndWait(cmd)
+                val ack = sendOnce(cmd)
                 val ok = ack != null && !ack.contains("\"ok\":false")
                 ExecResult(ok, "esp32", fallbackReason, "esp_media($act)", System.currentTimeMillis() - t0)
             }
@@ -446,7 +455,7 @@ class Esp32Executor internal constructor(
                 val os = action.optString("os", "").trim()
                 if (os.isNotEmpty()) cmdObj.put("os", os)
                 verifyGuard()?.let { return it }
-                val ack = bridge.sendCommandAndWait(cmdObj.toString())
+                val ack = sendOnce(cmdObj.toString())
                 val ok = parseAckOk(ack)
                 ExecResult(ok, "esp32", fallbackReason, "esp_shortcut($act)", System.currentTimeMillis() - t0)
             }
@@ -454,7 +463,7 @@ class Esp32Executor internal constructor(
                 val os = action.optString("os", "android")
                 val cmd = JSONObject().put("cmd", "set_os").put("os", os).toString()
                 verifyGuard()?.let { return it }
-                val ack = bridge.sendCommandAndWait(cmd)
+                val ack = sendOnce(cmd)
                 val ok = parseAckOk(ack)
                 ExecResult(ok, "esp32", fallbackReason, "esp_set_os($os)", System.currentTimeMillis() - t0)
             }

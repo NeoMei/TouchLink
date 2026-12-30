@@ -47,14 +47,16 @@ class ActionDiagnosticsRing(
         const val DEFAULT_CAPACITY = 20
         val global = ActionDiagnosticsRing(DEFAULT_CAPACITY)
 
+        // Free-form executor details can contain arbitrary screen labels, URIs or IME text.
+        // Keep only a numeric step marker and the presence of an input field.
         fun sanitizeDetail(raw: String): String {
-            if (raw.isBlank()) return ""
-            val (otpMasked, _) = SafetyGate.maskSensitiveOtpText(raw)
-            // Strip any quoted input payload fragments to avoid leaking user text in diagnostics
-            val noQuoted = otpMasked.replace(Regex("""text\s*=\s*['"][^'"]*['"]""", RegexOption.IGNORE_CASE), "text=***")
-            return noQuoted.replace('\n', ' ').trim().take(160)
+            val step = Regex("""^step=([0-9]{1,4})\b""").find(raw.take(12))?.value.orEmpty()
+            val marker = if (raw.contains("text=", ignoreCase = true)) "text=***" else ""
+            return "$step $marker".trim()
         }
     }
+
+    init { require(capacity in 1..DEFAULT_CAPACITY) }
 
     private val lock = Any()
     private val ring = ArrayDeque<ActionDiagnosticEntry>(capacity + 1)

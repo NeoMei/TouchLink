@@ -157,7 +157,9 @@ private object DefaultRouterA11yBridge : RouterA11yBridge {
         val guardDecision = svc?.evaluateLiveGuardForCapture()
             ?: WeChatIsolationController.engine.checkScreenshotAllowed()
         if (!guardDecision.allowed) return null
-        ScreenCaptureManager.activeInstance?.latestGrayFrame()?.let { return it }
+        ScreenCaptureManager.activeInstance?.latestGrayFrame()?.takeIf {
+            System.currentTimeMillis() - it.capturedAtMs in 0L..350L
+        }?.let { return it }
         if (svc != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
             val cap = svc.takeScreenshotJpegBase64(quality = 65, maxDim = 480, somNodes = null, overlayGate = null)
             if (!cap.blocked && !cap.jpegBase64.isNullOrBlank()) {
@@ -199,8 +201,7 @@ class HybridActionRouter internal constructor(
         val res = executeInternal(action, policy)
         val frameAge = res.data?.optLong("frame_age_ms", -1L) ?: -1L
         ActionDiagnosticsRing.global.record(actionType = type, result = res, frameAgeMs = frameAge)
-        if (res.ok &&
-            res.effectiveDeliveryState() != ExecResult.DELIVERY_NOT_DISPATCHED &&
+        if (res.effectiveDeliveryState() != ExecResult.DELIVERY_NOT_DISPATCHED &&
             CausalFrameGate.isMutatingAction(type)
         ) {
             bridge.onMutatingActionCompleted(
@@ -265,7 +266,8 @@ class HybridActionRouter internal constructor(
                 Humanizer.gaussianLong(rawMs.toDouble(), rawMs * 0.12, (rawMs * 0.75).toLong().coerceAtLeast(80L), (rawMs * 1.35).toLong().coerceAtMost(15_000L))
             }
             delay(ms)
-            return ExecResult(true, "local", detail = "wait(${ms}ms)", latencyMs = ms)
+            return ExecResult(true, "local", detail = "wait(${ms}ms)", latencyMs = ms,
+                deliveryState = ExecResult.DELIVERY_NOT_DISPATCHED)
         }
 
         // Controlled OCR verified-send path (single focused primary WeChat window, empty a11y tree).
@@ -353,6 +355,12 @@ class HybridActionRouter internal constructor(
 
         val currentPkg = bridge.currentPackage()
 
+        if (policy.strictRefResolution && action.optJSONObject("selector")?.has("node_id") == true &&
+            !bridge.hasService() && type in PreExecutionSafetyNet.VALIDATED_ACTIONS
+        ) {
+            return ExecResult(false, "a11y", errorCode = "STALE_REF", detail = "Cannot validate reference offline")
+        }
+
         // Pre-execution Safety Net (target drift self-healing & unexpected dialog/disappearance interception)
         var effectiveAction = action
         val approved = !policy.approvalTreeHash.isNullOrBlank()
@@ -361,7 +369,13 @@ class HybridActionRouter internal constructor(
         var preValidatedLiveSnap: UiTreeSnapshot? = null
         if (!requireVerifiedStable && bridge.hasService() && PreExecutionSafetyNet.shouldValidate(action, policy)) {
             val refSnap = bridge.getCachedSnapshot(policy.snapshotId)
-            val liveSnap = bridge.captureUiTree(maxNodes = 120, updateCache = false)
+            val nodeId = action.optJSONObject("selector")?.optInt("node_id", -1) ?: -1
+            if (policy.strictRefResolution && nodeId >= 0 && !policy.snapshotId.isNullOrBlank() &&
+                (refSnap?.snapshotId != policy.snapshotId || refSnap.nodes.none { it.id == nodeId })
+            ) {
+                return ExecResult(false, "safety_net", errorCode = "STALE_REF", detail = "Unknown snapshot reference")
+            }
+            val liveSnap = bridge.captureUiTree(maxNodes = maxOf(120, refSnap?.nodes?.size ?: 0), updateCache = false)
             preValidatedLiveSnap = liveSnap
             when (val verdict = PreExecutionSafetyNet.evaluate(action, refSnap, liveSnap, humanize)) {
                 is SafetyNetVerdict.Intercepted -> {
@@ -390,8 +404,6 @@ class HybridActionRouter internal constructor(
         if (!requireVerifiedStable) {
             val safetySnap: UiTreeSnapshot? = if (bridge.hasService() && type !in setOf("wait", "list_packages")) {
                 preValidatedLiveSnap
-                    ?: (if (approved || !effectivePolicy.safetyNet || effectivePolicy.snapshotId == null) null
-                        else bridge.getCachedSnapshot(effectivePolicy.snapshotId))
                     ?: if (approved || effectivePolicy.safetyMode != SafetyGate.Mode.OFF || currentPkg in SafetyGate.PASSWORD_MANAGER_PACKAGES || currentPkg in effectivePolicy.blockedPackages) {
                         bridge.captureUiTree(maxNodes = 120, updateCache = false).also { preValidatedLiveSnap = it }
                     } else {
@@ -429,6 +441,9 @@ class HybridActionRouter internal constructor(
             (preValidatedLiveSnap == null || preValidatedLiveSnap.nodes.isEmpty())
         ) {
             val targetPt = resolvePixelCheckPoint(effectiveAction, healedCenterOverride)
+                ?: effectiveAction.optJSONObject("selector")?.let {
+                    bridge.resolveSelectorStrict(it, HumanizeMode.OFF, effectivePolicy.snapshotId, true).center
+                }
             if (targetPt != null) {
                 val refFrame = bridge.getPixelAnchor(effectivePolicy.snapshotId)
                 if (refFrame != null) {
@@ -437,7 +452,9 @@ class HybridActionRouter internal constructor(
                         (nowCheckMs - refFrame.capturedAtMs) >= effectivePolicy.pixelCheckMinAgeMs
                     ) {
                         val liveFrame = bridge.captureLiveGrayFrame()
-                        if (liveFrame != null) {
+                            ?: return ExecResult(false, "pixel_safety_net", errorCode = "STALE_REF",
+                                detail = "Fresh target image unavailable")
+                        run {
                             when (val pVerdict = PixelPatchSafetyNet.evaluate(
                                 refFrame = refFrame,
                                 liveFrame = liveFrame,
@@ -529,6 +546,9 @@ class HybridActionRouter internal constructor(
                     bridge.waitForUiSettled(minWaitMs = 260L, quietMs = 240L, maxWaitMs = effectivePolicy.settleWaitMs)
                     return attachExpectIfNeeded(res, effectivePolicy, beforeHash = null)
                 }
+                if (res.effectiveRetryDisposition() == ExecResult.RETRY_UNSAFE) {
+                    return verifyGuard()?.afterDispatch() ?: res
+                }
                 verifyGuard()?.let { return it }
             }
         }
@@ -602,12 +622,14 @@ class HybridActionRouter internal constructor(
             humanize = humanize,
             snapshotId = effectivePolicy.snapshotId,
             guardCheck = dispatchGuard,
-            allowClickFallback = !approved,
+            allowClickFallback = false,
             strictRefResolution = effectivePolicy.strictRefResolution,
         )
         if (!l2Result.ok && ActionIsolationGuard.isBlockedResult(l2Result)) return l2Result
         if (!l2Result.ok && isStrictRefFailure(l2Result)) return l2Result
-        if (!l2Result.ok && isUnsafeReplayFailure(l2Result, effectivePolicy)) return l2Result
+        if (!l2Result.ok && l2Result.effectiveRetryDisposition() == ExecResult.RETRY_UNSAFE) {
+            return verifyGuard()?.afterDispatch() ?: l2Result
+        }
         if (requireVerifiedStable && !l2Result.ok) {
             verifyGuard()?.let { return it }
             return l2Result.copy(
@@ -624,24 +646,11 @@ class HybridActionRouter internal constructor(
             // If caller specified an explicit post-condition (`expect`), verify it directly!
             if (effectivePolicy.expect != null && hasBridgeSvc) {
                 val met = a11yExecutor.verifyExpect(effectivePolicy.expect, beforeHash)
-                if (met || !effectivePolicy.idempotent ||
-                    !VerifiedSendRoutingPolicy.canRouteToEsp32Fallback(requireVerifiedStable, effectivePolicy.fallback) ||
-                    l2Result.resolvedCenterNorm == null
-                ) {
-                    return l2Result.copy(expectMet = met)
+                if (!met && l2Result.effectiveDeliveryState() != ExecResult.DELIVERY_NOT_DISPATCHED) {
+                    verifyGuard()?.let { return it.afterDispatch() }
+                    return l2Result.afterDispatch().copy(expectMet = false)
                 }
-                verifyGuard()?.let { return it }
-                AgentRuntime.log("RTR", "动作未达成 expect 断言，安全降级 ESP32 重试")
-                val espRes = esp32Executor.executeWithGuard(
-                    action = effectiveAction,
-                    overrideCenter = healedCenterOverride ?: l2Result.resolvedCenterNorm,
-                    fallbackReason = "expect_not_met",
-                    humanize = humanize,
-                    guardCheck = dispatchGuard,
-                )
-                if (!espRes.ok && ActionIsolationGuard.isBlockedResult(espRes)) return espRes
-                val metAfter = a11yExecutor.verifyExpect(effectivePolicy.expect, beforeHash)
-                return espRes.copy(expectMet = metAfter)
+                return l2Result.copy(expectMet = met)
             }
 
             if (!shouldVerify || beforeHash == null || !hasBridgeSvc) {
@@ -656,29 +665,11 @@ class HybridActionRouter internal constructor(
                 maxWaitMs = effectivePolicy.settleWaitMs,
             )
 
-            // Guard against accidental double-tap on non-idempotent buttons (send/submit/pay):
-            // 1) If idempotent == false -> NEVER blindly double-tap with ESP32.
-            // 2) If system delivered VIEW_CLICKED / VIEW_SCROLLED / VIEW_TEXT_CHANGED / WINDOW_STATE / TOAST -> action succeeded!
-            val deliveredEvents = bridge.eventsSince(beforeActionTs)
-            val afterHash = bridge.captureUiTree(maxNodes = 90, updateCache = false)?.treeHash ?: ""
-            if (!effectivePolicy.idempotent || deliveredEvents.isNotEmpty() || afterHash != beforeHash) {
-                return l2Result
-            }
-            // Genuine zero-effect click on an idempotent target -> safe fallback to ESP32 hardware touch
-            if (VerifiedSendRoutingPolicy.canRouteToEsp32Fallback(requireVerifiedStable, effectivePolicy.fallback) &&
-                l2Result.resolvedCenterNorm != null
-            ) {
-                verifyGuard()?.let { return it }
-                AgentRuntime.log("RTR", "无障碍点击后零事件且界面无变化，自动降级 ESP32 硬件点击 ${l2Result.resolvedCenterNorm}")
-                return esp32Executor.executeWithGuard(
-                    action = effectiveAction,
-                    overrideCenter = healedCenterOverride ?: l2Result.resolvedCenterNorm,
-                    fallbackReason = "a11y_no_ui_change",
-                    humanize = humanize,
-                    guardCheck = dispatchGuard,
-                )
-            }
-            return l2Result
+            // Lack of accessibility events is not evidence of non-delivery.
+            val changed = bridge.eventsSince(beforeActionTs).isNotEmpty() ||
+                bridge.captureUiTree(maxNodes = 90, updateCache = false)?.treeHash != beforeHash
+            if (changed) return l2Result
+            return (verifyGuard() ?: l2Result).afterDispatch()
         }
 
         // Step 3: L2 failed -> auto-fallback to ESP32 when permitted & coordinates exist
@@ -717,19 +708,6 @@ class HybridActionRouter internal constructor(
         res.errorCode in setOf("STALE_REF", "AMBIGUOUS_TARGET") ||
             res.fallbackReason in setOf("a11y_stale_ref", "a11y_ambiguous_target")
 
-    private fun isUnsafeReplayFailure(res: ExecResult, policy: ExecPolicy): Boolean {
-        if (res.errorCode in setOf("TEXT_EDIT_UNVERIFIED", "TEXT_DROP_STOPPED", "TOGGLE_STATE_UNCHANGED")) {
-            return true
-        }
-        if (!policy.idempotent &&
-            (res.effectiveDeliveryState() == ExecResult.DELIVERY_DISPATCHED_UNVERIFIED ||
-                res.effectiveRetryDisposition() == ExecResult.RETRY_UNSAFE)
-        ) {
-            return true
-        }
-        return false
-    }
-
     private fun resolvePixelCheckPoint(
         action: JSONObject,
         healedCenter: Pair<Int, Int>?,
@@ -748,7 +726,6 @@ class HybridActionRouter internal constructor(
         strictRefResolution: Boolean,
         healedCenterOverride: Pair<Int, Int>?,
     ): Pair<Pair<Int, Int>?, ExecResult?> {
-        if (healedCenterOverride != null) return healedCenterOverride to null
         val selObj = action.optJSONObject("selector")
         if (bridge.hasService() && selObj != null && selObj.length() > 0) {
             val res = bridge.resolveSelectorStrict(selObj, humanize, snapshotId, strict = strictRefResolution)
@@ -766,7 +743,7 @@ class HybridActionRouter internal constructor(
                         data = JSONObject().put("candidates", candArr),
                     )
                 }
-                if (res.status == NodeResolveStatus.STALE_REF && !action.optBoolean("allow_stale_coord_fallback", false)) {
+                if (res.status in setOf(NodeResolveStatus.NOT_FOUND, NodeResolveStatus.STALE_REF)) {
                     return null to ExecResult(
                         ok = false,
                         executorActual = "a11y",
@@ -780,6 +757,7 @@ class HybridActionRouter internal constructor(
             }
             if (res.center != null) return res.center to null
         }
+        if (healedCenterOverride != null) return healedCenterOverride to null
         if (action.has("x") && action.has("y")) {
             return Humanizer.jitterCoord(action.optInt("x"), action.optInt("y"), humanize, maxRadius = 6) to null
         }

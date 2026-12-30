@@ -90,7 +90,7 @@ data class NodeSelector(
                 clickableOnly = obj.optBoolean("clickable_only", false),
                 editableOnly = obj.optBoolean("editable_only", false),
                 scrollableOnly = obj.optBoolean("scrollable_only", false),
-                index = obj.optInt("index", 0).coerceAtLeast(0),
+                index = if (explicitIdx) obj.opt("index").toString().toIntOrNull() ?: -1 else 0,
                 hasExplicitIndex = explicitIdx,
             )
         }
@@ -168,7 +168,8 @@ internal object StrictSelectorResolver {
             )
         }
         val pool = if (selector.hasExplicitIndex) items else distinct
-        val pickedIdx = selector.index.coerceIn(0, pool.size - 1)
+        if (selector.index !in pool.indices) return Triple(NodeResolveStatus.STALE_REF, null, emptyList())
+        val pickedIdx = selector.index
         return Triple(NodeResolveStatus.MATCHED, pool[pickedIdx], emptyList())
     }
 
@@ -178,6 +179,7 @@ internal object StrictSelectorResolver {
         val (bx, by) = b.centerNorm()
         val dx = (ax - bx).toDouble()
         val dy = (ay - by).toDouble()
+        if (a.isInteractive() && b.isInteractive() && !a.bounds.contentEquals(b.bounds)) return false
         if (kotlin.math.hypot(dx, dy) > SAME_CONTROL_CENTER_DIST) return false
         val aContainsB = bx in (a.bounds[0] - 8)..(a.bounds[2] + 8) && by in (a.bounds[1] - 8)..(a.bounds[3] + 8)
         val bContainsA = ax in (b.bounds[0] - 8)..(b.bounds[2] + 8) && ay in (b.bounds[1] - 8)..(b.bounds[3] + 8)
@@ -251,8 +253,8 @@ internal class EventDrivenTreeCache(
         forceFresh: Boolean,
     ): UiTreeSnapshot? {
         if (forceFresh) return null
-        val curEpoch = mutationEpoch.get()
         synchronized(lock) {
+            val curEpoch = mutationEpoch.get()
             val e = entry ?: return null
             if (e.epoch != curEpoch) return null
             val age = nowMs - e.capturedAtMs
@@ -786,22 +788,20 @@ class AgentAccessibilityService : AccessibilityService() {
             val appArea = appW.toLong() * appH.toLong()
             val otherArea = otherW.toLong() * otherH.toLong()
 
-            if (rootPkg == OWN_PACKAGE) {
-                return otherArea * 20L <= appArea
-            }
+            val edgeBall = otherArea * 50L <= appArea && otherW <= 240 && otherH <= 240 &&
+                kotlin.math.abs(otherW - otherH) <= 16 &&
+                (otherLeft <= appLeft + 48 || otherRight >= appRight - 48)
+            if (rootPkg == OWN_PACKAGE) return edgeBall
 
             if (rootPkg == "com.android.systemui" || rootPkg.isEmpty()) {
-                val maxBarHeight = maxOf(160, (appH * 12) / 100)
+                val maxBarHeight = (appH * 8) / 100
                 val isWideBar = otherW * 100 >= appW * 85
                 val isTopStatusBar = otherTop <= appTop + 8 && otherH <= maxBarHeight && isWideBar
                 val isBottomNavBar = otherBottom >= appBottom - 8 && otherH <= maxBarHeight && isWideBar
                 if (isTopStatusBar || isBottomNavBar) return true
 
                 if (rootPkg.isEmpty()) {
-                    val isEdgeFloatingBall = otherArea * 50L <= appArea &&
-                        otherW <= 240 && otherH <= 240 &&
-                        (otherLeft <= appLeft + 48 || otherRight >= appRight - 48)
-                    if (isEdgeFloatingBall) return true
+                    if (edgeBall) return true
                 }
             }
             return false
@@ -3435,20 +3435,17 @@ class AgentAccessibilityService : AccessibilityService() {
         maskPasswords: Boolean = true,
         updateCache: Boolean = true,
     ): UiTreeSnapshot? {
-        if (rootNodeId <= 0) return null
+        if (rootNodeId <= 0 || snapshotId.isNullOrBlank()) return null
         val (w, h) = getScreenSize()
         val rot = getDisplayRotationDegrees()
-        val resolved = resolveMatchingNode(NodeSelector(nodeId = rootNodeId), snapshotId, strict = false)
+        val resolved = resolveMatchingNode(NodeSelector(nodeId = rootNodeId), snapshotId, strict = true)
         val rootNode = resolved.node ?: return null
         return try {
             val nodePkg = rootNode.packageName?.toString()?.trim().orEmpty().ifBlank { _currentPackage.value }
-            if (WeChatInAppAccountDetector.isWeChatPackage(nodePkg)) {
-                val guardDecision = evaluateLiveGuardForCapture()
-                if (!guardDecision.allowed) {
-                    clearObservationCaches()
-                    return null
-                }
-            }
+            // Subtree extraction does not implement the scoped WeChat redaction path.
+            if (nodePkg.isBlank() || WeChatInAppAccountDetector.isWeChatPackage(nodePkg) ||
+                getCachedSnapshot(snapshotId)?.pkg != nodePkg
+            ) return null
             val snap = UiTreeExtractor.extract(
                 root = rootNode,
                 screenW = w,
@@ -3459,9 +3456,10 @@ class AgentAccessibilityService : AccessibilityService() {
                 maskPasswords = maskPasswords,
                 rotation = rot,
             )
-            if (updateCache) {
-                updateCachedSnapshot(snap)
-            }
+            if (snap.pkg != nodePkg || _currentPackage.value != nodePkg ||
+                !evaluateLiveGuardForCapture().allowed
+            ) return null
+            if (updateCache) updateCachedSnapshot(snap)
             snap
         } finally {
             @Suppress("DEPRECATION")
@@ -3816,7 +3814,7 @@ class AgentAccessibilityService : AccessibilityService() {
 
     fun getCachedSnapshot(snapshotId: String? = null): UiTreeSnapshot? {
         return if (!snapshotId.isNullOrBlank()) {
-            synchronized(snapshotCacheLock) { snapshotCache[snapshotId] } ?: lastSnapshot
+            synchronized(snapshotCacheLock) { snapshotCache[snapshotId] } ?: lastSnapshot?.takeIf { it.snapshotId == snapshotId }
         } else {
             lastSnapshot
         }
@@ -3875,19 +3873,24 @@ class AgentAccessibilityService : AccessibilityService() {
         val (screenW, screenH) = getScreenSize()
         val collected = collectInteractiveWindows(screenW, screenH)
         if (collected.appWindows.isEmpty()) {
-            return ResolvedNodeMatch(null, null, NodeResolveStatus.NOT_FOUND, detail = "No active app windows")
+            return ResolvedNodeMatch(null, null, if (selector.nodeId != null) NodeResolveStatus.STALE_REF else NodeResolveStatus.NOT_FOUND, detail = "No active app windows")
         }
 
         val targetSummary: UiNodeSummary?
         val targetPreserveFullText: Boolean
+        var expectedPackage = ""
         if (selector.nodeId != null) {
+            val reference = getCachedSnapshot(snapshotId)
             val (resolvedSummary, preserveFull, staleReason) = resolveSnapshotNodeTarget(
                 nodeId = selector.nodeId,
                 snapshotId = snapshotId,
-                snapshotLookup = { id -> synchronized(snapshotCacheLock) { snapshotCache[id] } },
-                latestSnapshot = lastSnapshot,
+                snapshotLookup = { id -> reference?.takeIf { it.snapshotId == id } },
+                latestSnapshot = reference,
             )
-            if (resolvedSummary == null) {
+            if (resolvedSummary == null || (strict && reference != null &&
+                    (reference.pkg.isNotBlank() && collected.appWindows.none { it.root.packageName?.toString() == reference.pkg } ||
+                        reference.rotation != getDisplayRotationDegrees()))
+            ) {
                 for (win in collected.appWindows) {
                     @Suppress("DEPRECATION")
                     runCatching { win.root.recycle() }
@@ -3899,6 +3902,7 @@ class AgentAccessibilityService : AccessibilityService() {
                     detail = staleReason ?: "Node #${selector.nodeId} stale or missing",
                 )
             }
+            expectedPackage = reference?.pkg.orEmpty()
             targetSummary = resolvedSummary
             targetPreserveFullText = preserveFull
         } else {
@@ -3912,7 +3916,9 @@ class AgentAccessibilityService : AccessibilityService() {
             if (depth > 42) return
             if (node.packageName?.toString() == OWN_PACKAGE) return
 
-            val matched = if (targetSummary != null) {
+            val matched = if (strict && expectedPackage.isNotEmpty() && node.packageName?.toString() != expectedPackage) {
+                false
+            } else if (targetSummary != null) {
                 matchesSummary(node, targetSummary, screenW, screenH, rect, preserveFullText = targetPreserveFullText)
             } else {
                 matchesSelector(node, selector)
@@ -3954,7 +3960,7 @@ class AgentAccessibilityService : AccessibilityService() {
                         node = null,
                         summary = targetSummary,
                         status = NodeResolveStatus.STALE_REF,
-                        detail = "Snapshot node #${targetSummary.id} (${targetSummary.text.ifBlank { targetSummary.desc.ifBlank { targetSummary.res } }}) no longer exists on live screen",
+                        detail = "Snapshot node #${targetSummary.id} no longer exists on live screen",
                     )
                 }
             }
@@ -3970,6 +3976,9 @@ class AgentAccessibilityService : AccessibilityService() {
                         candidates = cachedMatches.take(5),
                         detail = "Selector matched ${cachedMatches.size} OCR nodes; specify selector.index or node_id",
                     )
+                }
+                if (strict && selector.index !in cachedMatches.indices) {
+                    return ResolvedNodeMatch(null, null, NodeResolveStatus.STALE_REF)
                 }
                 val idx = selector.index.coerceIn(0, cachedMatches.size - 1)
                 return ResolvedNodeMatch(null, cachedMatches[idx], NodeResolveStatus.OCR_MATCHED)
@@ -4001,8 +4010,7 @@ class AgentAccessibilityService : AccessibilityService() {
                     runCatching { m.recycle() }
                 }
             }
-            val summary = targetSummary ?: pickedPair?.second
-            return ResolvedNodeMatch(pickedNode, summary, NodeResolveStatus.MATCHED)
+            return ResolvedNodeMatch(pickedNode, pickedPair?.second, status)
         }
 
         val pickedIdx = selector.index.coerceIn(0, matches.size - 1)
@@ -4033,6 +4041,7 @@ class AgentAccessibilityService : AccessibilityService() {
         val cls = node.className?.toString().orEmpty().substringAfterLast('.')
         val rawText = UiTreeExtractor.extractNodeRawText(node.text, node.isEditable)
         val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
+        if (summary.res.isNotBlank() && node.viewIdResourceName.orEmpty().substringAfter(":id/") != summary.res.substringAfter(":id/")) return false
         return matchesSummaryValues(
             summary = summary,
             cls = cls,

@@ -67,6 +67,9 @@ class AccuracyT2HardeningTest {
 
     @Test
     fun `ActionDiagnosticsRing enforces capacity 20 and redacts OTP and quoted input text`() {
+        assertEquals("", ActionDiagnosticsRing.sanitizeDetail("Snapshot node #1 (private label)"))
+        assertEquals("", ActionDiagnosticsRing.sanitizeDetail("https://example.org/private"))
+        assertTrue(runCatching { ActionDiagnosticsRing(21) }.isFailure)
         val ring = ActionDiagnosticsRing(capacity = 20)
         for (i in 1..25) {
             ring.record(

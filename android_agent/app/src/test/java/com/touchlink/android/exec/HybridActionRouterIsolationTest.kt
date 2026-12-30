@@ -823,6 +823,7 @@ class HybridActionRouterIsolationTest {
         )
         assertFalse(r1.ok)
         assertEquals("CLONE_WINDOW_FORBIDDEN", r1.errorCode)
+        assertEquals("dispatched_unverified", r1.effectiveDeliveryState())
         assertEquals(1, h1.a11yBridge.tapCalls)
         assertEquals(0, clickNode.clickUpTreeCalls)
         assertEquals(0, h1.esp32Bridge.sentCommands.size)
@@ -835,16 +836,16 @@ class HybridActionRouterIsolationTest {
             }
         }
         h2.a11yBridge.matchedNode = nonHumanNode
-        // With gesture-first ordering (anti-automation), simulate gesture returning false so execution
-        // falls through to ACTION_CLICK where the clone switch happens mid-action.
+        // A cancelled gesture may already have landed. Never issue a second ACTION_CLICK.
         h2.a11yBridge.onDispatchTap = { false }
         val r2 = h2.router.execute(
             JSONObject().put("type", "click_node").put("selector", JSONObject().put("text", "发送")),
             ExecPolicy(executor = "auto", fallback = "esp32", humanize = HumanizeMode.OFF, verifyChange = false, jitterMinMs = 0L, jitterMaxMs = 0L),
         )
         assertFalse(r2.ok)
-        assertEquals("CLONE_WINDOW_FORBIDDEN", r2.errorCode)
-        assertEquals(1, nonHumanNode.clickUpTreeCalls)
+        assertEquals("dispatched_unverified", r2.effectiveDeliveryState())
+        assertEquals("unsafe", r2.effectiveRetryDisposition())
+        assertEquals(0, nonHumanNode.clickUpTreeCalls)
         assertEquals(1, h2.a11yBridge.tapCalls)
         assertEquals(0, h2.esp32Bridge.sentCommands.size)
 
@@ -1016,9 +1017,10 @@ class HybridActionRouterIsolationTest {
             ExecPolicy(executor = "auto", fallback = "esp32", humanize = HumanizeMode.NATURAL, verifyChange = true, verifyWaitMs = 100L, settleWaitMs = 200L, idempotent = true, jitterMinMs = 0L, jitterMaxMs = 0L),
         )
         assertTrue(fbRes.ok)
-        assertEquals("esp32", fbRes.executorActual)
-        assertEquals("a11y_no_ui_change", fbRes.fallbackReason)
-        assertEquals(1, hFallback.esp32Bridge.sentCommands.size)
+        assertEquals("a11y", fbRes.executorActual)
+        assertEquals("dispatched_unverified", fbRes.effectiveDeliveryState())
+        assertEquals("unsafe", fbRes.effectiveRetryDisposition())
+        assertEquals(0, hFallback.esp32Bridge.sentCommands.size)
 
         val waitRes = h.router.execute(
             JSONObject().put("type", "wait").put("ms", 50L),

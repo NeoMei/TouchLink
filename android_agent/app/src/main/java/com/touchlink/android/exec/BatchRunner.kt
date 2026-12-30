@@ -36,6 +36,8 @@ class BatchRunner(
             basePolicy
         }
 
+        var dispatched = false
+        var unverified = false
         val stepResults = JSONArray()
         var allOk = true
         var lastActualExecutor = "none"
@@ -77,6 +79,8 @@ class BatchRunner(
                 lastErrorDetail = res.detail
             }
 
+            dispatched = dispatched || res.effectiveDeliveryState() != ExecResult.DELIVERY_NOT_DISPATCHED
+            unverified = unverified || res.effectiveDeliveryState() == ExecResult.DELIVERY_DISPATCHED_UNVERIFIED
             stepResults.put(
                 res.toJson().apply {
                     put("index", i)
@@ -87,7 +91,7 @@ class BatchRunner(
             if (!res.ok) {
                 allOk = false
                 AgentRuntime.log("BAT", "Batch 第 ${i + 1} 步失败: ${res.errorCode ?: "ERROR"}")
-                if (res.errorCode == "SAFETY_GATE_BLOCKED" || res.errorCode == "TEXT_DROP_STOPPED" ||
+                if (res.effectiveRetryDisposition() == ExecResult.RETRY_UNSAFE || res.errorCode == "SAFETY_GATE_BLOCKED" || res.errorCode == "TEXT_DROP_STOPPED" ||
                     res.errorCode == "TEXT_EDIT_UNVERIFIED" || ActionIsolationGuard.isBlockedResult(res) || onFail == "abort"
                 ) break
             } else if (waitAfterMs > 0) {
@@ -109,6 +113,12 @@ class BatchRunner(
 
         return JSONObject().apply {
             put("ok", allOk)
+            put("delivery_state", when {
+                !dispatched -> ExecResult.DELIVERY_NOT_DISPATCHED
+                unverified || !allOk -> ExecResult.DELIVERY_DISPATCHED_UNVERIFIED
+                else -> ExecResult.DELIVERY_DISPATCHED_VERIFIED
+            })
+            put("retry_disposition", if (dispatched) ExecResult.RETRY_UNSAFE else ExecResult.RETRY_SAFE)
             put("executed_steps", stepResults.length())
             put("total_steps", stepsArr.length())
             put("executor_actual", lastActualExecutor)

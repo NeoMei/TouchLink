@@ -130,10 +130,15 @@ data class ExecResult(
         const val RETRY_UNSAFE = "unsafe"
     }
 
+    fun afterDispatch(): ExecResult = copy(
+        deliveryState = DELIVERY_DISPATCHED_UNVERIFIED, retryDisposition = RETRY_UNSAFE,
+    )
+
     fun effectiveDeliveryState(): String {
         if (deliveryState.isNotBlank()) return deliveryState
         return when {
             ok -> DELIVERY_DISPATCHED_VERIFIED
+            executorActual == "esp32" -> DELIVERY_DISPATCHED_UNVERIFIED
             errorCode in setOf(
                 "STALE_REF",
                 "AMBIGUOUS_TARGET",
@@ -655,6 +660,8 @@ internal class ActionIsolationGuard(
         executorActual = "local",
         errorCode = errorCode,
         detail = detail,
+        deliveryState = ExecResult.DELIVERY_NOT_DISPATCHED,
+        retryDisposition = ExecResult.RETRY_SAFE,
     )
 
     fun currentEngine(): WeChatGuardEngine = engineProvider()
@@ -1182,7 +1189,10 @@ class ObservationCollector internal constructor(
             (fuseOcr || (includeScreenshot && OcrTreeFuser.shouldAutoFuseOcr(snap)))
 
         var activeSnap: UiTreeSnapshot? = snap
-        if (includeTree && hasA11y && rootNodeId != null && rootNodeId > 0) {
+        if (includeTree && hasA11y && rootNodeId != null && rootNodeId > 0 &&
+            !rootSnapshotId.isNullOrBlank() && guardDecision.source == WeChatWindowSource.NON_WECHAT &&
+            !WeChatInAppAccountDetector.isWeChatPackage(snap?.pkg.orEmpty())
+        ) {
             val drilled = bridge.captureSubtree(
                 rootNodeId = rootNodeId,
                 snapshotId = rootSnapshotId,
@@ -1190,7 +1200,7 @@ class ObservationCollector internal constructor(
                 maskPasswords = maskPasswords,
                 updateCache = true,
             )
-            if (drilled != null) {
+            if (drilled != null && drilled.pkg == snap?.pkg) {
                 activeSnap = drilled
                 val drilledJson = drilled.toJson()
                 if (drilled.snapshotId.isNotEmpty()) envelope.put("snapshot_id", drilled.snapshotId)
@@ -1337,7 +1347,7 @@ class ObservationCollector internal constructor(
                     }
                     val anchorFrame = if (cap.source == "media_projection") {
                         ScreenCaptureManager.activeInstance?.latestGrayFrame()?.takeIf {
-                            kotlin.math.abs(it.capturedAtMs - frameTsMs) <= 500L
+                            it.capturedAtMs == frameTsMs
                         }
                     } else {
                         null

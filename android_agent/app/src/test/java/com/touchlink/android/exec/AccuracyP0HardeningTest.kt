@@ -86,6 +86,10 @@ class AccuracyP0HardeningTest {
         )
         assertEquals(NodeResolveStatus.MATCHED, idxStatus)
         assertEquals("b2", idxPicked!!.first)
+        for (index in listOf(-1, 3, "bad", 0.5)) {
+            val selector = NodeSelector.fromJson(JSONObject().put("index", index))
+            assertEquals(NodeResolveStatus.STALE_REF, StrictSelectorResolver.resolve(items, selector).first)
+        }
     }
 
     @Test
@@ -299,6 +303,13 @@ class AccuracyP0HardeningTest {
         assertFalse(res.ok)
         assertEquals("PIXEL_SAFETY_NET_CHANGED", res.errorCode)
         assertEquals("pixel_safety_net", res.executorActual)
+        fakeBridge.liveGrayFrame = null
+        val unavailable = router.execute(
+            JSONObject().put("type", "tap_coord").put("x", 500).put("y", 600),
+            ExecPolicy(snapshotId = "snap_empty_wechat_1", safetyNet = true, pixelCheckMinAgeMs = 0L),
+        )
+        assertEquals("STALE_REF", unavailable.errorCode)
+        assertEquals("not_dispatched", unavailable.effectiveDeliveryState())
         assertEquals(0, fakeBridge.tapCalls)
         assertEquals(0, fakeEsp.sentCommands.size)
     }
@@ -337,6 +348,8 @@ class AccuracyP0HardeningTest {
         val fresh = buf.tryGetStrictlyFresh(1170L)
         assertNotNull(fresh)
         assertEquals("frame_after", fresh!!.jpegB64)
+        assertFalse(buf.onFrame("late", null, 1010L))
+        assertEquals("frame_after", buf.tryGetStrictlyFresh(0L)?.jpegB64)
         assertFalse(fresh.unchangedAfterAction)
 
         // Hard security/isolation invalidation completely wipes even fallback frames (zero leak)
