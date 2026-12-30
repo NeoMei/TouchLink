@@ -74,10 +74,7 @@ object PreExecutionSafetyNet {
         liveSnap: UiTreeSnapshot?,
         humanize: HumanizeMode = HumanizeMode.STEALTH,
     ): SafetyNetVerdict {
-        // When live tree is unavailable or empty (e.g. app hides A11y tree), do not block execution
-        if (liveSnap == null || liveSnap.nodes.isEmpty()) {
-            return SafetyNetVerdict.Pass(action = action)
-        }
+        if (liveSnap == null) return SafetyNetVerdict.Pass(action = action)
 
         // 0. Unexpected foreground package hijack check (when reference package was known)
         if (refSnap != null &&
@@ -92,6 +89,7 @@ object PreExecutionSafetyNet {
             )
         }
 
+        if (liveSnap.nodes.isEmpty()) return SafetyNetVerdict.Pass(action = action)
         val selObj = action.optJSONObject("selector")
         val selector = NodeSelector.fromJson(selObj)
         val refNodeFromId = if (selector.nodeId != null && refSnap != null) {
@@ -287,9 +285,13 @@ object PreExecutionSafetyNet {
                         put("res_id", best.node.res)
                     }
                     if (best.node.text.isNotBlank() && optString("text").isBlank() && optString("text_contains").isBlank()) {
-                        put("text", best.node.text)
+                        // The extractor bounds labels. Preserve explicit user selectors, but
+                        // do not require a truncated summary to equal the full live label.
+                        val bounded = !liveSnap.preserveFullText && best.node.text.length == 240
+                        put(if (bounded) "text_contains" else "text", best.node.text)
                     } else if (best.node.desc.isNotBlank() && optString("desc").isBlank() && optString("desc_contains").isBlank()) {
-                        put("desc", best.node.desc)
+                        val bounded = !liveSnap.preserveFullText && best.node.desc.length == 200
+                        put(if (bounded) "desc_contains" else "desc", best.node.desc)
                     }
                 }
                 if (updatedSel.length() > 0) {

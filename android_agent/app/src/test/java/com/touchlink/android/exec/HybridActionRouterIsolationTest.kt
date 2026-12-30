@@ -115,7 +115,7 @@ class HybridActionRouterIsolationTest {
         var onDispatchTap: (() -> Boolean)? = null
         var onDispatchTrajectory: (() -> Boolean)? = null
         var onWaitForUiSettled: (suspend () -> Unit)? = null
-        var onCaptureUiTree: (() -> UiTreeSnapshot)? = null
+        var onCaptureUiTree: (() -> UiTreeSnapshot?)? = null
         var eventsToReturn: List<String> = emptyList()
 
         fun totalDispatches(): Int {
@@ -192,7 +192,8 @@ class HybridActionRouterIsolationTest {
 
         override fun captureUiTree(maxNodes: Int, updateCache: Boolean): UiTreeSnapshot? {
             uiTreeCalls++
-            return onCaptureUiTree?.invoke() ?: UiTreeSnapshot(
+            onCaptureUiTree?.let { return it() }
+            return UiTreeSnapshot(
                 tsMs = 1000L,
                 pkg = pkg,
                 activity = ".ui.LauncherUI",
@@ -231,6 +232,7 @@ class HybridActionRouterIsolationTest {
         var clipWriteCount = 0
         var clipClearCount = 0
         var a11yTapCount = 0
+        var onFocus: (() -> Unit)? = null
         var emergencyStopCount = 0
         var onConnectOrScan: (() -> Unit)? = null
         var onSendCommand: ((String) -> String?)? = null
@@ -268,6 +270,7 @@ class HybridActionRouterIsolationTest {
             slipPxY: Float,
         ): Boolean {
             a11yTapCount++
+            onFocus?.invoke()
             return true
         }
 
@@ -823,6 +826,7 @@ class HybridActionRouterIsolationTest {
         )
         assertFalse(r1.ok)
         assertEquals("CLONE_WINDOW_FORBIDDEN", r1.errorCode)
+        assertEquals("dispatched_unverified", r1.effectiveDeliveryState())
         assertEquals(1, h1.a11yBridge.tapCalls)
         assertEquals(0, clickNode.clickUpTreeCalls)
         assertEquals(0, h1.esp32Bridge.sentCommands.size)
@@ -835,16 +839,16 @@ class HybridActionRouterIsolationTest {
             }
         }
         h2.a11yBridge.matchedNode = nonHumanNode
-        // With gesture-first ordering (anti-automation), simulate gesture returning false so execution
-        // falls through to ACTION_CLICK where the clone switch happens mid-action.
+        // A cancelled gesture may already have landed. Never issue a second ACTION_CLICK.
         h2.a11yBridge.onDispatchTap = { false }
         val r2 = h2.router.execute(
             JSONObject().put("type", "click_node").put("selector", JSONObject().put("text", "发送")),
             ExecPolicy(executor = "auto", fallback = "esp32", humanize = HumanizeMode.OFF, verifyChange = false, jitterMinMs = 0L, jitterMaxMs = 0L),
         )
         assertFalse(r2.ok)
-        assertEquals("CLONE_WINDOW_FORBIDDEN", r2.errorCode)
-        assertEquals(1, nonHumanNode.clickUpTreeCalls)
+        assertEquals("dispatched_unverified", r2.effectiveDeliveryState())
+        assertEquals("unsafe", r2.effectiveRetryDisposition())
+        assertEquals(0, nonHumanNode.clickUpTreeCalls)
         assertEquals(1, h2.a11yBridge.tapCalls)
         assertEquals(0, h2.esp32Bridge.sentCommands.size)
 
@@ -935,6 +939,23 @@ class HybridActionRouterIsolationTest {
     }
 
     @Test
+    fun optionalNodeTimeoutCanContinueWithoutReportingInput() = runBlocking {
+        val h = sandbox()
+        val runner = BatchRunner(h.router, ObservationCollector(android.app.Application(), null))
+        val wait = JSONObject().put("type", "wait_node").put("timeout_ms", 300)
+            .put("selector", JSONObject().put("text", "absent"))
+        val result = runner.executeBatch(JSONObject().put("return_final_observe", false)
+            .put("policy", JSONObject().put("humanize", "off"))
+            .put("steps", JSONArray().put(JSONObject().put("action", wait).put("on_fail", "continue"))
+                .put(JSONObject(wait.toString()).put("state", "disappear"))))
+        assertFalse(result.getBoolean("ok"))
+        assertEquals(2, result.getInt("executed_steps"))
+        assertEquals("not_dispatched", result.getString("delivery_state"))
+        assertEquals("safe", result.getString("retry_disposition"))
+        assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+    }
+
+    @Test
     fun batchRunnerAbortsImmediatelyOnIsolationRejectionEvenWhenStopOnErrorFalse() = runBlocking {
         val h = createHarness(verifyPrimary = true)
         val batchRunner = BatchRunner(h.router, ObservationCollector(android.app.Application(), null))
@@ -1016,9 +1037,10 @@ class HybridActionRouterIsolationTest {
             ExecPolicy(executor = "auto", fallback = "esp32", humanize = HumanizeMode.NATURAL, verifyChange = true, verifyWaitMs = 100L, settleWaitMs = 200L, idempotent = true, jitterMinMs = 0L, jitterMaxMs = 0L),
         )
         assertTrue(fbRes.ok)
-        assertEquals("esp32", fbRes.executorActual)
-        assertEquals("a11y_no_ui_change", fbRes.fallbackReason)
-        assertEquals(1, hFallback.esp32Bridge.sentCommands.size)
+        assertEquals("a11y", fbRes.executorActual)
+        assertEquals("dispatched_unverified", fbRes.effectiveDeliveryState())
+        assertEquals("unsafe", fbRes.effectiveRetryDisposition())
+        assertEquals(0, hFallback.esp32Bridge.sentCommands.size)
 
         val waitRes = h.router.execute(
             JSONObject().put("type", "wait").put("ms", 50L),
@@ -1568,6 +1590,59 @@ class HybridActionRouterIsolationTest {
             assertEquals("TEXT_DROP_STOPPED", result.errorCode)
             assertEquals(listOf("tea"), field.dropped)
             assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+        }
+    }
+
+    @Test
+    fun missingPostTapTreeDoesNotProveChangeOrAllowReplay() = runBlocking {
+        val h = createHarness(verifyPrimary = true)
+        h.a11yBridge.matchedNode = FakeA11yNode().apply { onClickUpTree = { true } }
+        h.a11yBridge.onWaitForUiSettled = { h.a11yBridge.onCaptureUiTree = { null } }
+        val result = h.router.execute(
+            JSONObject().put("type", "click_node").put("selector", JSONObject().put("text", "fixture")),
+            ExecPolicy(verifyChange = true, humanize = HumanizeMode.NATURAL, jitterMinMs = 0L, jitterMaxMs = 0L),
+        )
+        assertEquals("dispatched_unverified", result.effectiveDeliveryState())
+        assertEquals("unsafe", result.effectiveRetryDisposition())
+        assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+    }
+
+    @Test
+    fun rawHardwareCommandsRequireBooleanAcknowledgement() = runBlocking {
+        for (type in listOf("esp_text", "esp_key", "press_key", "esp_media", "global_action")) {
+            val h = sandbox()
+            for (ack in listOf("bad", "{}", """{"ok": false}""", """{"ok":"true"}""")) {
+                h.esp32Bridge.onSendCommand = { ack }
+                val result = h.esp32Executor.execute(JSONObject().put("type", type).put("text", "fixture"))
+                assertFalse(type, result.ok)
+                assertEquals("dispatched_unverified", result.effectiveDeliveryState())
+                assertEquals("unsafe", result.effectiveRetryDisposition())
+            }
+            assertEquals(type, 4, h.esp32Bridge.sentCommands.size)
+        }
+    }
+
+    @Test
+    fun hardwareFocusLossAndMalformedAcknowledgementsStopInput() = runBlocking {
+        val h = createHarness(verifyPrimary = true)
+        h.esp32Bridge.hasA11y = true
+        h.esp32Bridge.onFocus = { switchToCloneB(h) }
+        val result = h.esp32Executor.execute(
+            JSONObject().put("type", "set_text").put("x", 450).put("y", 500).put("text", "fixture"),
+            humanize = HumanizeMode.NATURAL,
+        )
+        assertEquals(1, h.esp32Bridge.a11yTapCount)
+        assertEquals("CLONE_WINDOW_FORBIDDEN", result.errorCode)
+        assertEquals("dispatched_unverified", result.effectiveDeliveryState())
+        assertEquals("unsafe", result.effectiveRetryDisposition())
+        assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+
+        for (ack in listOf("bad", "{}", """{"ok":false}""")) {
+            val demo = sandbox()
+            demo.esp32Bridge.onSendCommand = { ack }
+            val swipe = demo.esp32Executor.execute(JSONObject().put("type", "esp_swipe"))
+            assertFalse(swipe.ok)
+            assertEquals(1, demo.esp32Bridge.sentCommands.size)
         }
     }
 

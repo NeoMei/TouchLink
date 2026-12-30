@@ -106,16 +106,17 @@ private class ServiceA11yNodeHandle(
 
     private fun findCheckableState(refresh: Boolean): Boolean? {
         return runCatching {
-            if (refresh) node.refresh()
+            if (refresh && !node.refresh()) return@runCatching null
             if (node.isCheckable) return@runCatching node.isChecked
             // Check direct checkable child (common in Android preference/switch rows)
-            val count = node.childCount.coerceAtMost(12)
+            if (node.childCount > 12) return@runCatching null
+            val count = node.childCount
             var foundState: Boolean? = null
             var matchCount = 0
             for (i in 0 until count) {
                 val c = node.getChild(i) ?: continue
                 try {
-                    if (refresh) c.refresh()
+                    if (refresh && !c.refresh()) return@runCatching null
                     if (c.isCheckable) {
                         foundState = c.isChecked
                         matchCount++
@@ -125,12 +126,12 @@ private class ServiceA11yNodeHandle(
                     runCatching { c.recycle() }
                 }
             }
-            if (matchCount == 1) return@runCatching foundState
+            if (matchCount > 0) return@runCatching foundState.takeIf { matchCount == 1 }
             // Check immediate checkable parent
             val parent = node.parent
             if (parent != null) {
                 try {
-                    if (refresh) parent.refresh()
+                    if (refresh && !parent.refresh()) return@runCatching null
                     if (parent.isCheckable) return@runCatching parent.isChecked
                 } finally {
                     @Suppress("DEPRECATION")
@@ -291,6 +292,19 @@ private object DefaultA11yBridge : A11yBridge {
         AgentAccessibilityService.instance?.submitViaInputMethod() ?: false
 }
 
+internal fun rebindAfterScroll(summary: UiNodeSummary): NodeSelector {
+    val label = summary.text.takeIf { it.isNotBlank() && it != "***" }
+    // nodeToSummary caps text at 240. A prefix must still resolve uniquely,
+    // and the returned live summary must match before a tap is allowed.
+    return NodeSelector(
+        resId = summary.res.ifBlank { null },
+        text = label?.takeIf { it.length < 240 },
+        textContains = label?.takeIf { it.length >= 240 },
+        desc = summary.desc.ifBlank { null },
+        cls = summary.cls,
+    )
+}
+
 class A11yExecutor internal constructor(
     private val guard: ActionIsolationGuard,
     private val bridge: A11yBridge,
@@ -310,7 +324,7 @@ class A11yExecutor internal constructor(
         humanize: HumanizeMode = HumanizeMode.NATURAL,
         snapshotId: String? = null,
         guardCheck: (() -> ExecResult?)? = null,
-        allowClickFallback: Boolean = true,
+        allowClickFallback: Boolean = false,
         strictRefResolution: Boolean = true,
     ): ExecResult {
         val t0 = System.currentTimeMillis()
@@ -336,7 +350,10 @@ class A11yExecutor internal constructor(
             "double_tap" -> doubleTap(action, humanize, snapshotId, t0, verifyGuard, strictRefResolution)
             "set_text" -> setText(action, humanize, snapshotId, t0, verifyGuard, strictRefResolution)
             "scroll_node" -> scrollNode(action, humanize, snapshotId, t0, verifyGuard)
-            "wait_node" -> waitNode(action, t0)
+            "wait_node" -> waitNode(action, t0).copy(
+                deliveryState = ExecResult.DELIVERY_NOT_DISPATCHED,
+                retryDisposition = ExecResult.RETRY_SAFE,
+            )
             "tap_coord" -> {
                 val rawX = action.optInt("x", 500)
                 val rawY = action.optInt("y", 500)
@@ -474,7 +491,7 @@ class A11yExecutor internal constructor(
                     data = JSONObject().put("candidates", candArr),
                 )
             }
-            NodeResolveStatus.STALE_REF -> {
+            NodeResolveStatus.NOT_FOUND, NodeResolveStatus.STALE_REF -> {
                 AgentRuntime.log("L2", "[STALE_REF] 快照节点已从实屏消失，拒绝按旧坐标盲点")
                 ExecResult(
                     ok = false,
@@ -506,7 +523,7 @@ class A11yExecutor internal constructor(
             resolution.node?.recycle()
             if (strictRefResolution &&
                 (resolution.status == NodeResolveStatus.AMBIGUOUS ||
-                    (resolution.status == NodeResolveStatus.STALE_REF && !action.optBoolean("allow_stale_coord_fallback", false)))
+                    resolution.status in setOf(NodeResolveStatus.NOT_FOUND, NodeResolveStatus.STALE_REF))
             ) {
                 buildStrictRefFailure(resolution, t0)?.let { return it }
             }
@@ -600,7 +617,7 @@ class A11yExecutor internal constructor(
         val resolution = bridge.resolveMatchingNode(selector, snapshotId, strict = strictRefResolution)
         if (strictRefResolution &&
             (resolution.status == NodeResolveStatus.AMBIGUOUS ||
-                (resolution.status == NodeResolveStatus.STALE_REF && !action.optBoolean("allow_stale_coord_fallback", false)))
+                resolution.status in setOf(NodeResolveStatus.NOT_FOUND, NodeResolveStatus.STALE_REF))
         ) {
             resolution.node?.recycle()
             buildStrictRefFailure(resolution, t0)?.let { return it }
@@ -609,18 +626,30 @@ class A11yExecutor internal constructor(
         val summary = resolution.summary
         val isEdgeClipped = summary != null && isBoundsEdgeClipped(summary.bounds)
         var effectiveSummary = summary
-        if (node != null && isEdgeClipped) {
+        var scrolled = false
+        if (node != null && isEdgeClipped && (selector.nodeId == null || !summary?.res.isNullOrBlank() || !summary?.text.isNullOrBlank())) {
             verifyGuard()?.let {
                 node.recycle()
                 return it
             }
             if (node.showOnScreen()) {
+                node.recycle()
+                scrolled = true
                 delay(150L)
-                val refreshed = bridge.resolveMatchingNode(selector, snapshotId = null, strict = false)
+                verifyGuard()?.let { return it.afterDispatch() }
+                // Node ids are local to the old snapshot. Rebind using its semantic identity.
+                val liveSelector = if (selector.nodeId == null || summary == null) selector else rebindAfterScroll(summary)
+                val refreshed = bridge.resolveMatchingNode(liveSelector, snapshotId = null, strict = true)
                 refreshed.node?.recycle()
-                if (refreshed.summary != null) {
-                    effectiveSummary = refreshed.summary
+                if (refreshed.status != NodeResolveStatus.MATCHED || refreshed.summary == null ||
+                    (summary != null && (summary.text != refreshed.summary.text || summary.res != refreshed.summary.res ||
+                        summary.desc != refreshed.summary.desc || summary.cls != refreshed.summary.cls)) ||
+                    isBoundsEdgeClipped(refreshed.summary.bounds)
+                ) {
+                    return ExecResult(false, "a11y", errorCode = "STALE_REF", detail = "Target unavailable after scroll",
+                        deliveryState = ExecResult.DELIVERY_DISPATCHED_UNVERIFIED, retryDisposition = ExecResult.RETRY_UNSAFE)
                 }
+                effectiveSummary = refreshed.summary
             }
         }
         val touchPoint = effectiveSummary?.let { Humanizer.jitterPointInBounds(it.bounds, humanize) }
@@ -644,7 +673,7 @@ class A11yExecutor internal constructor(
                 return ExecResult(
                     ok = ok,
                     executorActual = "a11y",
-                    fallbackReason = if (ok) null else "a11y_node_not_found",
+                    fallbackReason = if (ok) null else "a11y_action_rejected",
                     detail = "coord_fallback($touchPoint)",
                     latencyMs = System.currentTimeMillis() - t0,
                     resolvedCenterNorm = touchPoint,
@@ -673,19 +702,14 @@ class A11yExecutor internal constructor(
                     else -> Humanizer.tapDwellMs(humanize)
                 }
                 val (sx, sy) = if (humanize == HumanizeMode.OFF) 0f to 0f else Humanizer.tapMicroSlipPx(humanize)
-                verifyGuard()?.let { return it }
-                val ok = bridge.dispatchNormTap(touchPoint.first, touchPoint.second, dur, sx, sy)
-                // A cancelled gesture may have landed. Do not replay a one-use approval via ACTION_CLICK.
-                if (ok || !allowClickFallback) ok else {
-                    verifyGuard()?.let { return it }
-                    node.performClickUpTree(targetAction)
-                }
+                verifyGuard()?.let { return if (scrolled) it.afterDispatch() else it }
+                bridge.dispatchNormTap(touchPoint.first, touchPoint.second, dur, sx, sy)
             } else {
                 verifyGuard()?.let { return it }
                 if (allowClickFallback) node.performClickUpTree(targetAction) else node.performAction(targetAction)
             }
         } finally {
-            node.recycle()
+            if (!scrolled) node.recycle()
         }
 
         AgentRuntime.log("L2", "${if (longClick) "long_click" else "click"}_node(${humanize.wireValue}) ok=$performed pt=$touchPoint")
@@ -716,12 +740,14 @@ class A11yExecutor internal constructor(
         verifyGuard: () -> ExecResult?,
         strictRefResolution: Boolean,
     ): ExecResult {
-        val targetChecked = action.optBoolean("checked", true)
+        val targetChecked = action.opt("checked") as? Boolean
+            ?: return ExecResult(false, "a11y", errorCode = "INVALID_CHECKED", detail = "Boolean checked required",
+                deliveryState = ExecResult.DELIVERY_NOT_DISPATCHED, retryDisposition = ExecResult.RETRY_SAFE)
         val selector = NodeSelector.fromJson(action.optJSONObject("selector"))
         val resolution = bridge.resolveMatchingNode(selector, snapshotId, strict = strictRefResolution)
         if (strictRefResolution &&
             (resolution.status == NodeResolveStatus.AMBIGUOUS ||
-                (resolution.status == NodeResolveStatus.STALE_REF && !action.optBoolean("allow_stale_coord_fallback", false)))
+                resolution.status in setOf(NodeResolveStatus.NOT_FOUND, NodeResolveStatus.STALE_REF))
         ) {
             resolution.node?.recycle()
             buildStrictRefFailure(resolution, t0)?.let { return it }
@@ -741,11 +767,9 @@ class A11yExecutor internal constructor(
             )
         }
         try {
-            val initialChecked: Boolean? = node.refreshIsChecked() ?: when {
-                summary != null && "checked" in summary.flags -> true
-                summary != null && ("unchecked" in summary.flags || "checkable" in summary.flags) -> false
-                else -> null
-            }
+            val initialChecked = node.refreshIsChecked()
+                ?: return ExecResult(false, "a11y", errorCode = "NOT_CHECKABLE", detail = "No unique live toggle",
+                    deliveryState = ExecResult.DELIVERY_NOT_DISPATCHED, retryDisposition = ExecResult.RETRY_SAFE)
             if (initialChecked == targetChecked) {
                 AgentRuntime.log("L2", "set_checked($targetChecked) 幂等命中，无需点击")
                 return ExecResult(
@@ -760,22 +784,10 @@ class A11yExecutor internal constructor(
                 )
             }
 
-            if (summary != null && isBoundsEdgeClipped(summary.bounds)) {
-                verifyGuard()?.let { return it }
-                if (node.showOnScreen()) {
-                    delay(150L)
-                }
-            }
-            val pt = summary?.let { Humanizer.jitterPointInBounds(it.bounds, humanize) }
+            // Use one semantic action. Never tap a stale position or retry a cancelled toggle.
+            val pt = summary?.centerNorm()
             verifyGuard()?.let { return it }
-            val clicked = if (humanize != HumanizeMode.OFF && pt != null) {
-                val (sx, sy) = Humanizer.tapMicroSlipPx(humanize)
-                bridge.dispatchNormTap(pt.first, pt.second, Humanizer.tapDwellMs(humanize), sx, sy)
-                    || node.performClickUpTree(AccessibilityNodeInfo.ACTION_CLICK)
-            } else {
-                node.performClickUpTree(AccessibilityNodeInfo.ACTION_CLICK)
-                    || (pt != null && bridge.dispatchNormTap(pt.first, pt.second, 80L, 0f, 0f))
-            }
+            val clicked = node.performClickUpTree(AccessibilityNodeInfo.ACTION_CLICK)
             if (!clicked) {
                 return ExecResult(
                     ok = false,
@@ -790,7 +802,7 @@ class A11yExecutor internal constructor(
             }
             delay(180L)
             val afterChecked = node.refreshIsChecked()
-            val verified = afterChecked == null || afterChecked == targetChecked
+            val verified = afterChecked == targetChecked
             AgentRuntime.log("L2", "set_checked($targetChecked) after=$afterChecked verified=$verified")
             return ExecResult(
                 ok = verified,
@@ -800,7 +812,7 @@ class A11yExecutor internal constructor(
                 detail = "set_checked(target=$targetChecked, after=$afterChecked)",
                 latencyMs = System.currentTimeMillis() - t0,
                 resolvedCenterNorm = pt,
-                data = JSONObject().put("noop", false).put("checked", afterChecked ?: targetChecked),
+                data = JSONObject().put("noop", false).put("checked", afterChecked ?: JSONObject.NULL),
                 deliveryState = if (verified) ExecResult.DELIVERY_DISPATCHED_VERIFIED else ExecResult.DELIVERY_DISPATCHED_UNVERIFIED,
                 retryDisposition = ExecResult.RETRY_UNSAFE,
             )
@@ -814,13 +826,15 @@ class A11yExecutor internal constructor(
         humanize: HumanizeMode,
         snapshotId: String?,
         t0: Long,
-        verifyGuard: () -> ExecResult?,
+        checkBeforeDispatch: () -> ExecResult?,
         strictRefResolution: Boolean,
     ): ExecResult {
         val text = action.optString("text", "")
         val clearFirst = action.optBoolean("clear_first", true)
         val append = action.optBoolean("append", false)
         val submit = action.optBoolean("submit", false)
+        var attempted = false
+        fun verifyGuard(): ExecResult? = checkBeforeDispatch()?.let { if (attempted) it.afterDispatch() else it }
         val selObj = action.optJSONObject("selector")
         val hasExplicitSelector = selObj != null && selObj.length() > 0
         val selector = if (hasExplicitSelector) {
@@ -832,7 +846,7 @@ class A11yExecutor internal constructor(
         val resolution = bridge.resolveMatchingNode(selector, snapshotId, strict = useStrict)
         if (useStrict &&
             (resolution.status == NodeResolveStatus.AMBIGUOUS ||
-                (resolution.status == NodeResolveStatus.STALE_REF && !action.optBoolean("allow_stale_coord_fallback", false)))
+                resolution.status in setOf(NodeResolveStatus.NOT_FOUND, NodeResolveStatus.STALE_REF))
         ) {
             resolution.node?.recycle()
             buildStrictRefFailure(resolution, t0)?.let { return it }
@@ -855,6 +869,7 @@ class A11yExecutor internal constructor(
             if (!isWeChat && center != null && text.isNotEmpty()) {
                 val (sx, sy) = Humanizer.tapMicroSlipPx(humanize)
                 verifyGuard()?.let { return it }
+                attempted = true
                 val tapped = bridge.dispatchNormTap(center.first, center.second, Humanizer.tapDwellMs(humanize), sx, sy)
                 if (tapped) {
                     delay(Humanizer.focusToPasteDelayMs(humanize))
@@ -877,6 +892,7 @@ class A11yExecutor internal constructor(
                 executorActual = "a11y",
                 fallbackReason = "a11y_node_not_found",
                 detail = "editable node not found",
+                deliveryState = if (attempted) ExecResult.DELIVERY_DISPATCHED_UNVERIFIED else ExecResult.DELIVERY_NOT_DISPATCHED,
                 latencyMs = System.currentTimeMillis() - t0,
                 resolvedCenterNorm = center,
             )
@@ -890,10 +906,12 @@ class A11yExecutor internal constructor(
                 if (humanize != HumanizeMode.OFF && center != null) {
                     val (sx, sy) = Humanizer.tapMicroSlipPx(humanize)
                     verifyGuard()?.let { return it }
+                    attempted = true
                     bridge.dispatchNormTap(center.first, center.second, Humanizer.tapDwellMs(humanize), sx, sy)
                     delay(Humanizer.focusToPasteDelayMs(humanize))
                 } else {
                     verifyGuard()?.let { return it }
+                    attempted = true
                     node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                     node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     delay(80)
@@ -1024,7 +1042,12 @@ class A11yExecutor internal constructor(
             "right" -> listOf(190, 510, 810, 495)
             else -> listOf(515, 755, 495, 305)
         }
-        val (matchedNode, matchedSummary) = bridge.findMatchingNode(selector, snapshotId)
+        val resolved = bridge.resolveMatchingNode(selector, snapshotId, strict = hasExplicitSel)
+        if (hasExplicitSel) buildStrictRefFailure(resolved, t0)?.let {
+            resolved.node?.recycle()
+            return it
+        }
+        val (matchedNode, matchedSummary) = resolved
         if (matchedSummary != null && matchedSummary.bounds.size == 4) {
             val b = matchedSummary.bounds
             val w = (b[2] - b[0]).coerceAtLeast(100)
@@ -1077,11 +1100,12 @@ class A11yExecutor internal constructor(
                 }
                 verifyGuard()?.let { return it }
                 ok = matchedNode.performAction(actId)
+                if (!ok) verifyGuard()?.let { return it.afterDispatch() }
             } finally {
                 matchedNode.recycle()
             }
         }
-        if (!ok) {
+        if (matchedNode == null) {
             val pts = Humanizer.synthesizeSwipeTrajectory(x1, y1, x2, y2, 320L, HumanizeMode.OFF, segments = 5, preciseEndStop = precise)
             verifyGuard()?.let { return it }
             ok = bridge.dispatchNormTrajectory(pts)

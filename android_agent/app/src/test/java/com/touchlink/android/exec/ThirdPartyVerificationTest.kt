@@ -309,7 +309,10 @@ class ThirdPartyVerificationTest {
             VisibleWindowMeta(pkg = pkg, windowTitle = "Catalog", windowId = 41, zOrder = 0),
             VisibleWindowMeta(pkg = "com.baidu.input_oppo", windowTitle = "InputPanel", windowId = 42, zOrder = 1),
         )
-        assertEquals("WINDOW_CONTEXT_CHANGED", guard.verify(action, baseline)?.errorCode)
+        val blocked = guard.verify(action, baseline)!!
+        assertEquals("WINDOW_CONTEXT_CHANGED", blocked.errorCode)
+        assertEquals("not_dispatched", blocked.effectiveDeliveryState())
+        assertEquals("safe", blocked.effectiveRetryDisposition())
 
         // 2. Single window but unknown/unreadable root stops
         visibleWindows = listOf(VisibleWindowMeta(pkg = "", windowTitle = "", windowId = 41, rootReadable = false))

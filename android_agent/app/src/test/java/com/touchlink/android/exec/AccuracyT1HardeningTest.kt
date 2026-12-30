@@ -76,6 +76,8 @@ class AccuracyT1HardeningTest {
         assertEquals(ExecResult.DELIVERY_DISPATCHED_UNVERIFIED, res.effectiveDeliveryState())
         assertEquals(ExecResult.RETRY_UNSAFE, res.effectiveRetryDisposition())
         assertEquals(0, fakeEsp.sentCommands.size)
+        assertEquals(0, fakeNode.clickUpTreeCalls)
+        assertEquals(1, fakeBridge.causalCompletions.size)
     }
 
     // ==================== TL-05: Monotonic Generation Fence ====================
@@ -99,6 +101,11 @@ class AccuracyT1HardeningTest {
         assertFalse(fence.checkAndAccept(6L))
         assertFalse(fence.checkAndAccept(7L))
         assertTrue(fence.checkAndAccept(8L))
+        fence.stopTask(3L)
+        assertTrue(fence.checkAndAccept(8L))
+        fence.stopTask(8L)
+        assertFalse(fence.checkAndAccept(8L))
+        assertTrue(fence.checkAndAccept(9L))
     }
 
     // ==================== TL-06: Idempotent set_checked & ACTION_SHOW_ON_SCREEN ====================
@@ -152,6 +159,20 @@ class AccuracyT1HardeningTest {
         assertEquals(true, flipRes.data?.optBoolean("checked"))
         assertEquals(1, offNode.clickUpTreeCalls)
         assertEquals(1, bridgeOff.causalCompletions.size)
+        for (checkable in listOf(true, false)) {
+            val node = StubT1Node(isCheckable = checkable, flipOnClick = true, loseState = true)
+            val bridge = StubT1Bridge(matchedNode = node, matchedSummary =
+                UiNodeSummary(3, "Switch", "id", "Test", "", intArrayOf(20, 80, 500, 170), listOf("unchecked")))
+            val result = newRouter(bridge, StubT1EspBridge()).execute(
+                JSONObject().put("type", "set_checked").put("checked", true)
+                    .put("selector", JSONObject().put("text", "Test")),
+                ExecPolicy(executor = "a11y", humanize = HumanizeMode.OFF, safetyNet = false),
+            )
+            assertFalse(result.ok)
+            assertEquals(if (checkable) "unsafe" else "safe", result.effectiveRetryDisposition())
+            assertEquals(if (checkable) 1 else 0, node.clickUpTreeCalls)
+            assertEquals(0, bridge.tapCalls)
+        }
     }
 
     @Test
@@ -183,6 +204,36 @@ class AccuracyT1HardeningTest {
         assertTrue(bridge.lastTapY in 820..900)
     }
 
+    @Test
+    fun shiftedCoordinateKeepsBoundedLabelsAndResourceIdentity() {
+        for (field in listOf("text", "desc")) {
+            val label = "a".repeat(if (field == "text") 240 else 200)
+            val btn = UiNodeSummary(7, "Button", "demo:id/save",
+                if (field == "text") label else "", if (field == "desc") label else "",
+                intArrayOf(200, 200, 500, 280), listOf("clickable"))
+            val ref = UiTreeSnapshot(1L, "demo", "Main", 1080, 2400, "old", listOf(btn))
+            val live = ref.copy(treeHash = "new", nodes = listOf(btn.copy(bounds = intArrayOf(200, 380, 500, 460))))
+            val tap = JSONObject().put("type", "tap_coord").put("x", 350).put("y", 240)
+            val shifted = PreExecutionSafetyNet.evaluate(tap, ref, live, HumanizeMode.OFF) as SafetyNetVerdict.Pass
+            assertTrue(shifted.wasShifted)
+            val selector = shifted.action.getJSONObject("selector")
+            assertEquals(btn.res, selector.getString("res_id"))
+            assertFalse(selector.has(field))
+            assertEquals(label, selector.getString(field + "_contains"))
+            assertFalse(tap.has("selector"))
+        }
+    }
+
+    @Test
+    fun rebindUsesPrefixForBoundedText() {
+        val label = "a".repeat(240)
+        val selector = rebindAfterScroll(UiNodeSummary(1, "Button", "button", label, "",
+            intArrayOf(10, 980, 500, 999), listOf("clickable")))
+        assertEquals(null, selector.text)
+        assertEquals(label, selector.textContains)
+        assertEquals("button", selector.resId)
+    }
+
     // ==================== Helpers ====================
 
     private fun newRouter(
@@ -211,11 +262,12 @@ class AccuracyT1HardeningTest {
         override val isCheckable: Boolean = false,
         private var checkedState: Boolean = false,
         private val flipOnClick: Boolean = false,
+        private val loseState: Boolean = false,
     ) : A11yNodeHandle {
         var clickUpTreeCalls = 0
         var showOnScreenCalls = 0
         override val isChecked: Boolean get() = checkedState
-        override fun refreshIsChecked(): Boolean? = if (isCheckable) checkedState else null
+        override fun refreshIsChecked(): Boolean? = if (isCheckable && !(loseState && clickUpTreeCalls > 0)) checkedState else null
         override fun showOnScreen(): Boolean {
             showOnScreenCalls++
             return true

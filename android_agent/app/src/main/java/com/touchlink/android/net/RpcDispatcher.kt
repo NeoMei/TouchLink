@@ -58,6 +58,10 @@ internal class GenerationFence {
         true
     }
 
+    fun stopTask(generation: Long) = synchronized(lock) {
+        if (generation > 0L) stoppedGenerationFloor = maxOf(stoppedGenerationFloor, generation)
+    }
+
     fun snapshot(): Pair<Long, Long> = synchronized(lock) {
         activeGenerationId to stoppedGenerationFloor
     }
@@ -124,19 +128,19 @@ class RpcDispatcher(
         return last > 0L && (System.currentTimeMillis() - last) in 0 until cooldownMs
     }
 
+    @Synchronized
     fun cancelActiveWork(
         reason: String,
         onlyForTaskId: String? = null,
         incomingGenerationId: Long = 0L,
     ) {
-        if (onlyForTaskId.isNullOrBlank()) {
-            generationFence.onStop(incomingGenerationId)
-        }
         val currentTid = activeExecTaskId
-        if (!onlyForTaskId.isNullOrBlank() && currentTid != null && currentTid != onlyForTaskId) {
+        if (!onlyForTaskId.isNullOrBlank() && currentTid != onlyForTaskId) {
+            if (currentTid == null && activeExecJob == null) generationFence.stopTask(incomingGenerationId)
             AgentRuntime.log("RPC", "忽略过期任务取消 ($onlyForTaskId != $currentTid)")
             return
         }
+        generationFence.onStop(incomingGenerationId)
         activeExecJob?.cancel(CancellationException(reason))
         activeExecJob = null
         activeExecTaskId = null
@@ -154,6 +158,7 @@ class RpcDispatcher(
         return "$tid:$sid:$method"
     }
 
+    @Synchronized
     fun dispatchAsync(
         reqId: String?,
         method: String,
@@ -164,9 +169,6 @@ class RpcDispatcher(
             val reason = params.optString("reason", "服务端下发取消")
             val incomingGen = params.optLong("generation_id", 0L)
             val targetTid = if (method == "task.cancel") params.optString("task_id", "").ifBlank { null } else null
-            if (method == "emergency.stop") {
-                generationFence.onStop(incomingGen)
-            }
             cancelActiveWork(reason, onlyForTaskId = targetTid, incomingGenerationId = incomingGen)
             if (reqId != null) {
                 sendReply(rpcSuccess(reqId, JSONObject().put("ok", true).put("reason", reason)))
@@ -176,24 +178,6 @@ class RpcDispatcher(
 
         val incomingGenId = params.optLong("generation_id", 0L)
         val isFencedAction = method == "action.exec" || method == "action.batch" || method == "action.read_list"
-        if (isFencedAction && incomingGenId > 0L && !generationFence.checkAndAccept(incomingGenId)) {
-            val (curGen, stopFloor) = generationFence.snapshot()
-            AgentRuntime.log("RPC", "[STALE_GENERATION] 拒收过期代际 $method (gen=$incomingGenId, active=$curGen, stopFloor=$stopFloor)")
-            if (reqId != null) {
-                val rejected = com.touchlink.android.exec.ExecResult(
-                    ok = false,
-                    executorActual = "rpc_fence",
-                    fallbackReason = "stale_generation",
-                    errorCode = "STALE_GENERATION",
-                    detail = "Rejected stale generation_id=$incomingGenId (active=$curGen, stopped_floor=$stopFloor)",
-                    deliveryState = com.touchlink.android.exec.ExecResult.DELIVERY_NOT_DISPATCHED,
-                    retryDisposition = com.touchlink.android.exec.ExecResult.RETRY_SAFE,
-                )
-                sendReply(rpcSuccess(reqId, rejected.toJson()))
-            }
-            return
-        }
-
         // Fast idempotency hit: if server retried the same (task_id, step_id) after a brief reconnect, return cached result!
         val idemKey = idempotencyKey(method, params)
         if (idemKey != null) {
@@ -223,6 +207,24 @@ class RpcDispatcher(
                 } else {
                     sendReply(rpcError(reqId, -32012, "BUSY: another action is already in flight"))
                 }
+            }
+            return
+        }
+
+        if (isFencedAction && incomingGenId > 0L && !generationFence.checkAndAccept(incomingGenId)) {
+            val (curGen, stopFloor) = generationFence.snapshot()
+            AgentRuntime.log("RPC", "[STALE_GENERATION] 拒收过期代际 $method (gen=$incomingGenId, active=$curGen, stopFloor=$stopFloor)")
+            if (reqId != null) {
+                val rejected = com.touchlink.android.exec.ExecResult(
+                    ok = false,
+                    executorActual = "rpc_fence",
+                    fallbackReason = "stale_generation",
+                    errorCode = "STALE_GENERATION",
+                    detail = "Rejected stale generation_id=$incomingGenId (active=$curGen, stopped_floor=$stopFloor)",
+                    deliveryState = com.touchlink.android.exec.ExecResult.DELIVERY_NOT_DISPATCHED,
+                    retryDisposition = com.touchlink.android.exec.ExecResult.RETRY_SAFE,
+                )
+                sendReply(rpcSuccess(reqId, rejected.toJson()))
             }
             return
         }
@@ -257,7 +259,6 @@ class RpcDispatcher(
             suspend fun runHandler(): JSONObject {
                 if (taskId != null) {
                     AgentRuntime.setActiveTask(taskId)
-                    activeExecTaskId = taskId
                 }
                 return when (method) {
                     "device.capabilities" -> handleCapabilities(params)
@@ -296,7 +297,8 @@ class RpcDispatcher(
                     sendReply(rpcSuccess(reqId, result))
                 }
             } catch (te: TimeoutCancellationException) {
-                router.esp32Executor.emergencyStop()
+                if (isFencedAction) generationFence.stopTask(incomingGenId)
+                if (isSerializedExec) router.esp32Executor.emergencyStop()
                 AgentRuntime.log("RPC", "$method 超时 (${deadlineMs}ms)")
                 if (reqId != null) {
                     if (method == "wechat.preparePrivateChat") {
@@ -337,12 +339,13 @@ class RpcDispatcher(
                 }
                 if (isSerializedExec) {
                     val ownJob = coroutineContext[Job]
-                    val stillOwn = activeExecJob === ownJob
-                    if (stillOwn) {
-                        activeExecJob = null
-                        activeExecTaskId = null
-                        AgentRuntime.setActiveTask(null)
-                        onTaskUiUpdate("TouchLink · 灵指 · 在线", "等待 Server 下发任务", false)
+                    synchronized(this@RpcDispatcher) {
+                        if (activeExecJob === ownJob) {
+                            activeExecJob = null
+                            activeExecTaskId = null
+                            AgentRuntime.setActiveTask(null)
+                            onTaskUiUpdate("TouchLink · 灵指 · 在线", "等待 Server 下发任务", false)
+                        }
                     }
                 }
                 if (method == "env.reset") {
@@ -353,6 +356,7 @@ class RpcDispatcher(
         }
 
         if (isSerializedExec) {
+            activeExecTaskId = params.optString("task_id", "").ifBlank { null }
             activeExecJob = job
         }
         job.start()

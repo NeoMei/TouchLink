@@ -41,7 +41,7 @@ internal class CausalFrameBuffer {
 
     fun onFrame(jpegB64: String, grayFrame: GrayFrame?, frameCapturedAtMs: Long): Boolean {
         synchronized(lock) {
-            if (frameCapturedAtMs > minValidFrameTimeMs) {
+            if (frameCapturedAtMs > minValidFrameTimeMs && frameCapturedAtMs >= latestFrameTimeMs) {
                 latestJpegB64 = jpegB64
                 latestGrayFrame = grayFrame
                 latestFrameTimeMs = frameCapturedAtMs
@@ -99,7 +99,7 @@ internal class CausalFrameBuffer {
 
     fun tryGetStrictlyFresh(requiredMinTimeMs: Long): SelectedFrame? = synchronized(lock) {
         val b64 = latestJpegB64 ?: return null
-        if (latestFrameTimeMs > minValidFrameTimeMs && latestFrameTimeMs >= requiredMinTimeMs) {
+        if (latestFrameTimeMs > minValidFrameTimeMs && latestFrameTimeMs >= max(requiredMinTimeMs, causalMinFrameTimeMs)) {
             SelectedFrame(b64, latestFrameTimeMs, unchangedAfterAction = false)
         } else {
             null
@@ -116,7 +116,7 @@ internal class CausalFrameBuffer {
     }
 
     fun getValidGrayFrame(): GrayFrame? = synchronized(lock) {
-        if (latestFrameTimeMs > minValidFrameTimeMs) latestGrayFrame else null
+        if (latestFrameTimeMs > minValidFrameTimeMs && latestFrameTimeMs >= causalMinFrameTimeMs) latestGrayFrame else null
     }
 }
 
@@ -211,31 +211,27 @@ class ScreenCaptureManager(private val context: Context) {
                 captureH,
                 Bitmap.Config.ARGB_8888
             )
-            rawBmp.copyPixelsFromBuffer(buffer)
-            val bmp = if (rowPadding > 0) {
-                Bitmap.createBitmap(rawBmp, 0, 0, captureW, captureH).also { rawBmp.recycle() }
-            } else {
-                rawBmp
+            try {
+                rawBmp.copyPixelsFromBuffer(buffer)
+                val bmp = if (rowPadding > 0) Bitmap.createBitmap(rawBmp, 0, 0, captureW, captureH) else rawBmp
+                try {
+                    if (isNearlyBlack(bmp)) {
+                        consecutiveBlackFrames++
+                        if (consecutiveBlackFrames >= 3) frameBuffer.clearAll()
+                        return
+                    }
+                    consecutiveBlackFrames = 0
+                    val grayFrame = runCatching { GrayFrame.fromBitmap(bmp, capturedAtMs = frameCapturedAtMs) }.getOrNull()
+                    val baos = ByteArrayOutputStream()
+                    if (!bmp.compress(Bitmap.CompressFormat.JPEG, 72, baos)) return
+                    val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+                    frameBuffer.onFrame(b64, grayFrame, frameCapturedAtMs)
+                } finally {
+                    if (bmp !== rawBmp) bmp.recycle()
+                }
+            } finally {
+                rawBmp.recycle()
             }
-
-            // Skip transient pure-black transition frames
-            if (isNearlyBlack(bmp)) {
-                consecutiveBlackFrames++
-                bmp.recycle()
-                return
-            }
-            consecutiveBlackFrames = 0
-
-            val grayFrame = runCatching {
-                GrayFrame.fromBitmap(bmp, capturedAtMs = frameCapturedAtMs)
-            }.getOrNull()
-
-            val baos = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.JPEG, 72, baos)
-            bmp.recycle()
-
-            val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-            frameBuffer.onFrame(b64, grayFrame, frameCapturedAtMs)
         } catch (_: Throwable) {
             // Ignore transient surface resize frames
         } finally {
@@ -292,7 +288,7 @@ class ScreenCaptureManager(private val context: Context) {
             }
             // If screen stayed visually static (VirtualDisplay emitted no new buffer), fall back to
             // valid non-blocked frame with unchanged flag instead of stalling 1.5s and returning null.
-            frameBuffer.tryGetValidFallback(hadCausalWait = true)?.let { return it }
+            return frameBuffer.tryGetValidFallback(hadCausalWait = true)
         }
         repeat(30) {
             frameBuffer.tryGetValidFallback(hadCausalWait = effectiveMin > 0L)?.let { return it }
