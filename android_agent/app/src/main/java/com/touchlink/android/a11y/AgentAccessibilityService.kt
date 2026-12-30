@@ -716,6 +716,97 @@ class AgentAccessibilityService : AccessibilityService() {
             )
         }
 
+        /**
+         * Returns true ONLY for benign, unfocused/inactive system chrome (Android 15/16 edge-to-edge
+         * StatusBar / NavigationBar) or TouchLink's own small floating status ball that naturally
+         * overlaps full-screen TYPE_APPLICATION windows.
+         *
+         * Strictly returns false for focused/active windows, PiP, Accessibility overlays,
+         * split-screen dividers, third-party overlays, permission/security dialogs, tall SystemUI
+         * shades (>12% screen height), centered unknown windows, or large own-package overlays.
+         */
+        /**
+         * Strictly resolves a [nodeId] against an explicit [snapshotId] when provided.
+         * Never silently falls back to [latestSnapshot] when an explicit [snapshotId] has
+         * been evicted or superseded (preventing cross-screen node_id collisions).
+         */
+        internal fun resolveSnapshotNodeTarget(
+            nodeId: Int,
+            snapshotId: String?,
+            snapshotLookup: (String) -> UiTreeSnapshot?,
+            latestSnapshot: UiTreeSnapshot?,
+        ): Triple<UiNodeSummary?, Boolean, String?> {
+            val explicitId = snapshotId?.trim()?.takeIf { it.isNotEmpty() }
+            val snap = if (explicitId != null) {
+                snapshotLookup(explicitId) ?: latestSnapshot?.takeIf { it.snapshotId == explicitId }
+            } else {
+                latestSnapshot
+            }
+            if (explicitId != null && snap == null) {
+                return Triple(
+                    null,
+                    false,
+                    "Snapshot '$explicitId' expired or superseded (latest='${latestSnapshot?.snapshotId ?: "none"}')",
+                )
+            }
+            val summary = snap?.nodes?.firstOrNull { it.id == nodeId }
+            if (summary == null) {
+                return Triple(
+                    null,
+                    false,
+                    "Node #$nodeId not found in snapshot '${snap?.snapshotId ?: explicitId ?: "none"}'",
+                )
+            }
+            return Triple(summary, snap.preserveFullText, null)
+        }
+
+        internal fun isBenignNonOccludingSystemWindow(
+            windowType: Int,
+            isFocused: Boolean,
+            isActive: Boolean,
+            isPip: Boolean,
+            rootPkg: String,
+            otherLeft: Int,
+            otherTop: Int,
+            otherRight: Int,
+            otherBottom: Int,
+            appLeft: Int,
+            appTop: Int,
+            appRight: Int,
+            appBottom: Int,
+        ): Boolean {
+            if (windowType != AccessibilityWindowInfo.TYPE_SYSTEM) return false
+            if (isFocused || isActive || isPip) return false
+            val appW = appRight - appLeft
+            val appH = appBottom - appTop
+            val otherW = otherRight - otherLeft
+            val otherH = otherBottom - otherTop
+            if (appW <= 0 || appH <= 0 || otherW <= 0 || otherH <= 0) return false
+
+            val appArea = appW.toLong() * appH.toLong()
+            val otherArea = otherW.toLong() * otherH.toLong()
+
+            if (rootPkg == OWN_PACKAGE) {
+                return otherArea * 20L <= appArea
+            }
+
+            if (rootPkg == "com.android.systemui" || rootPkg.isEmpty()) {
+                val maxBarHeight = maxOf(160, (appH * 12) / 100)
+                val isWideBar = otherW * 100 >= appW * 85
+                val isTopStatusBar = otherTop <= appTop + 8 && otherH <= maxBarHeight && isWideBar
+                val isBottomNavBar = otherBottom >= appBottom - 8 && otherH <= maxBarHeight && isWideBar
+                if (isTopStatusBar || isBottomNavBar) return true
+
+                if (rootPkg.isEmpty()) {
+                    val isEdgeFloatingBall = otherArea * 50L <= appArea &&
+                        otherW <= 240 && otherH <= 240 &&
+                        (otherLeft <= appLeft + 48 || otherRight >= appRight - 48)
+                    if (isEdgeFloatingBall) return true
+                }
+            }
+            return false
+        }
+
         internal fun dispatchOwnPackageWindowStateChanged(
             cls: String,
             windowId: Int,
@@ -763,7 +854,14 @@ class AgentAccessibilityService : AccessibilityService() {
                 }
                 return
             }
-            if (!isOwnMainOrActivity || !hasScopedActive) {
+            if (!isOwnMainOrActivity) {
+                return
+            }
+            if (!hasScopedActive) {
+                val visibleMetas = visibleMetasProvider()
+                if (visibleMetas.none { it.rootReadable && it.pkg.isNotBlank() && it.pkg != OWN_PACKAGE }) {
+                    onScopedLeftForeground(cls)
+                }
                 return
             }
             val visibleMetas = visibleMetasProvider()
@@ -3780,9 +3878,33 @@ class AgentAccessibilityService : AccessibilityService() {
             return ResolvedNodeMatch(null, null, NodeResolveStatus.NOT_FOUND, detail = "No active app windows")
         }
 
-        val cachedTarget = selector.nodeId?.let { getCachedNodeSummaryWithMode(it, snapshotId) }
-        val targetSummary = cachedTarget?.first
-        val targetPreserveFullText = cachedTarget?.second ?: false
+        val targetSummary: UiNodeSummary?
+        val targetPreserveFullText: Boolean
+        if (selector.nodeId != null) {
+            val (resolvedSummary, preserveFull, staleReason) = resolveSnapshotNodeTarget(
+                nodeId = selector.nodeId,
+                snapshotId = snapshotId,
+                snapshotLookup = { id -> synchronized(snapshotCacheLock) { snapshotCache[id] } },
+                latestSnapshot = lastSnapshot,
+            )
+            if (resolvedSummary == null) {
+                for (win in collected.appWindows) {
+                    @Suppress("DEPRECATION")
+                    runCatching { win.root.recycle() }
+                }
+                return ResolvedNodeMatch(
+                    node = null,
+                    summary = null,
+                    status = NodeResolveStatus.STALE_REF,
+                    detail = staleReason ?: "Node #${selector.nodeId} stale or missing",
+                )
+            }
+            targetSummary = resolvedSummary
+            targetPreserveFullText = preserveFull
+        } else {
+            targetSummary = null
+            targetPreserveFullText = false
+        }
         val matches = ArrayList<AccessibilityNodeInfo>()
         val rect = Rect()
 
@@ -5243,7 +5365,32 @@ class AgentAccessibilityService : AccessibilityService() {
                         return false
                     }
                     w.getBoundsInScreen(otherRect)
-                    if (!appRect.isEmpty && Rect.intersects(otherRect, appRect)) return false
+                    if (!appRect.isEmpty && Rect.intersects(otherRect, appRect)) {
+                        val otherRoot = runCatching { w.root }.getOrNull()
+                        val otherRootPkg = try {
+                            otherRoot?.packageName?.toString()?.trim().orEmpty()
+                        } finally {
+                            @Suppress("DEPRECATION")
+                            runCatching { otherRoot?.recycle() }
+                        }
+                        val isPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && w.isInPictureInPictureMode
+                        val benign = isBenignNonOccludingSystemWindow(
+                            windowType = w.type,
+                            isFocused = w.isFocused,
+                            isActive = w.isActive,
+                            isPip = isPip,
+                            rootPkg = otherRootPkg,
+                            otherLeft = otherRect.left,
+                            otherTop = otherRect.top,
+                            otherRight = otherRect.right,
+                            otherBottom = otherRect.bottom,
+                            appLeft = appRect.left,
+                            appTop = appRect.top,
+                            appRight = appRect.right,
+                            appBottom = appRect.bottom,
+                        )
+                        if (!benign) return false
+                    }
                 }
             }
             return true

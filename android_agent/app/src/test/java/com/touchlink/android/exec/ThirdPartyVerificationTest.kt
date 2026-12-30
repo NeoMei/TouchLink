@@ -337,4 +337,174 @@ class ThirdPartyVerificationTest {
         assertEquals("LIST_WINDOW_CHANGED", listRes.getString("error_code"))
         assertEquals(0, listRes.getInt("item_count"))
     }
+
+    @Test
+    fun edgeToEdgeStatusBarAndOwnFloatingBallAreAllowedWhileOverlaysAndShadesAreBlocked() {
+        val typeSystem = android.view.accessibility.AccessibilityWindowInfo.TYPE_SYSTEM
+        val typeApp = android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION
+        val typeA11yOverlay = android.view.accessibility.AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY
+
+        // Allowed: edge-to-edge top StatusBar (com.android.systemui and Android 16 empty rootPkg)
+        assertTrue(
+            com.touchlink.android.a11y.AgentAccessibilityService.isBenignNonOccludingSystemWindow(
+                windowType = typeSystem, isFocused = false, isActive = false, isPip = false,
+                rootPkg = "com.android.systemui",
+                otherLeft = 0, otherTop = 0, otherRight = 1080, otherBottom = 120,
+                appLeft = 0, appTop = 0, appRight = 1080, appBottom = 2376,
+            ),
+        )
+        assertTrue(
+            com.touchlink.android.a11y.AgentAccessibilityService.isBenignNonOccludingSystemWindow(
+                windowType = typeSystem, isFocused = false, isActive = false, isPip = false,
+                rootPkg = "",
+                otherLeft = 0, otherTop = 0, otherRight = 1080, otherBottom = 120,
+                appLeft = 0, appTop = 0, appRight = 1080, appBottom = 2376,
+            ),
+        )
+        // Allowed: edge-to-edge bottom NavigationBar
+        assertTrue(
+            com.touchlink.android.a11y.AgentAccessibilityService.isBenignNonOccludingSystemWindow(
+                windowType = typeSystem, isFocused = false, isActive = false, isPip = false,
+                rootPkg = "com.android.systemui",
+                otherLeft = 0, otherTop = 2280, otherRight = 1080, otherBottom = 2376,
+                appLeft = 0, appTop = 0, appRight = 1080, appBottom = 2376,
+            ),
+        )
+        // Allowed: TouchLink's own small unfocused floating ball (144x144 on right edge)
+        assertTrue(
+            com.touchlink.android.a11y.AgentAccessibilityService.isBenignNonOccludingSystemWindow(
+                windowType = typeSystem, isFocused = false, isActive = false, isPip = false,
+                rootPkg = "com.touchlink.android",
+                otherLeft = 912, otherTop = 1710, otherRight = 1056, otherBottom = 1854,
+                appLeft = 0, appTop = 0, appRight = 1080, appBottom = 2376,
+            ),
+        )
+        assertTrue(
+            com.touchlink.android.a11y.AgentAccessibilityService.isBenignNonOccludingSystemWindow(
+                windowType = typeSystem, isFocused = false, isActive = false, isPip = false,
+                rootPkg = "",
+                otherLeft = 912, otherTop = 1710, otherRight = 1056, otherBottom = 1854,
+                appLeft = 0, appTop = 0, appRight = 1080, appBottom = 2376,
+            ),
+        )
+
+        // Rejected: focused/active system bar or notification shade
+        assertFalse(
+            com.touchlink.android.a11y.AgentAccessibilityService.isBenignNonOccludingSystemWindow(
+                windowType = typeSystem, isFocused = true, isActive = false, isPip = false,
+                rootPkg = "com.android.systemui",
+                otherLeft = 0, otherTop = 0, otherRight = 1080, otherBottom = 120,
+                appLeft = 0, appTop = 0, appRight = 1080, appBottom = 2376,
+            ),
+        )
+        assertFalse(
+            com.touchlink.android.a11y.AgentAccessibilityService.isBenignNonOccludingSystemWindow(
+                windowType = typeSystem, isFocused = false, isActive = false, isPip = false,
+                rootPkg = "com.android.systemui",
+                otherLeft = 0, otherTop = 0, otherRight = 1080, otherBottom = 1200,
+                appLeft = 0, appTop = 0, appRight = 1080, appBottom = 2376,
+            ),
+        )
+        // Rejected: third-party or OEM security dialog / permission overlay
+        assertFalse(
+            com.touchlink.android.a11y.AgentAccessibilityService.isBenignNonOccludingSystemWindow(
+                windowType = typeSystem, isFocused = false, isActive = false, isPip = false,
+                rootPkg = "com.oplus.safecenter",
+                otherLeft = 100, otherTop = 800, otherRight = 980, otherBottom = 1500,
+                appLeft = 0, appTop = 0, appRight = 1080, appBottom = 2376,
+            ),
+        )
+        // Rejected: centered unknown overlay (not docked edge bar or tiny edge ball)
+        assertFalse(
+            com.touchlink.android.a11y.AgentAccessibilityService.isBenignNonOccludingSystemWindow(
+                windowType = typeSystem, isFocused = false, isActive = false, isPip = false,
+                rootPkg = "",
+                otherLeft = 340, otherTop = 900, otherRight = 740, otherBottom = 1200,
+                appLeft = 0, appTop = 0, appRight = 1080, appBottom = 2376,
+            ),
+        )
+        // Rejected: large own-package overlay (>5% screen area)
+        assertFalse(
+            com.touchlink.android.a11y.AgentAccessibilityService.isBenignNonOccludingSystemWindow(
+                windowType = typeSystem, isFocused = false, isActive = false, isPip = false,
+                rootPkg = "com.touchlink.android",
+                otherLeft = 100, otherTop = 400, otherRight = 980, otherBottom = 1600,
+                appLeft = 0, appTop = 0, appRight = 1080, appBottom = 2376,
+            ),
+        )
+        // Rejected: non-TYPE_SYSTEM overlays (TYPE_APPLICATION / TYPE_ACCESSIBILITY_OVERLAY)
+        assertFalse(
+            com.touchlink.android.a11y.AgentAccessibilityService.isBenignNonOccludingSystemWindow(
+                windowType = typeA11yOverlay, isFocused = false, isActive = false, isPip = false,
+                rootPkg = "com.touchlink.android",
+                otherLeft = 912, otherTop = 1710, otherRight = 1056, otherBottom = 1854,
+                appLeft = 0, appTop = 0, appRight = 1080, appBottom = 2376,
+            ),
+        )
+        assertFalse(
+            com.touchlink.android.a11y.AgentAccessibilityService.isBenignNonOccludingSystemWindow(
+                windowType = typeApp, isFocused = false, isActive = false, isPip = false,
+                rootPkg = "com.android.systemui",
+                otherLeft = 0, otherTop = 0, otherRight = 1080, otherBottom = 120,
+                appLeft = 0, appTop = 0, appRight = 1080, appBottom = 2376,
+            ),
+        )
+    }
+
+    @Test
+    fun resolveSnapshotNodeTargetRejectsEvictedSnapshotInsteadOfFallingBackToLatest() {
+        val latestSnap = com.touchlink.android.a11y.UiTreeSnapshot(
+            snapshotId = "snap_34",
+            pkg = "com.android.settings",
+            activity = ".Settings",
+            windowCount = 1,
+            imeVisible = false,
+            screenW = 1080,
+            screenH = 2376,
+            nodes = listOf(
+                com.touchlink.android.a11y.UiNodeSummary(
+                    id = 2,
+                    cls = "TextView",
+                    res = "title",
+                    text = "声音与振动",
+                    desc = "",
+                    bounds = intArrayOf(88, 155, 761, 182),
+                    flags = listOf("clickable"),
+                ),
+            ),
+            treeHash = "hash34",
+            tsMs = 2000L,
+        )
+
+        // Evicted snapshot "snap_26" must NOT silently fall back to latestSnap ("snap_34") and collide on node_id=2!
+        val (staleNode, _, staleErr) = com.touchlink.android.a11y.AgentAccessibilityService.resolveSnapshotNodeTarget(
+            nodeId = 2,
+            snapshotId = "snap_26",
+            snapshotLookup = { null },
+            latestSnapshot = latestSnap,
+        )
+        assertNull(staleNode)
+        assertTrue(staleErr.orEmpty().contains("snap_26"))
+
+        // Missing node_id in matching snapshot also returns stale error
+        val (missingNode, _, missingErr) = com.touchlink.android.a11y.AgentAccessibilityService.resolveSnapshotNodeTarget(
+            nodeId = 999,
+            snapshotId = "snap_34",
+            snapshotLookup = { if (it == "snap_34") latestSnap else null },
+            latestSnapshot = latestSnap,
+        )
+        assertNull(missingNode)
+        assertTrue(missingErr.orEmpty().contains("#999"))
+
+        // Valid node_id in matching snapshot succeeds
+        val (okNode, _, okErr) = com.touchlink.android.a11y.AgentAccessibilityService.resolveSnapshotNodeTarget(
+            nodeId = 2,
+            snapshotId = "snap_34",
+            snapshotLookup = { if (it == "snap_34") latestSnap else null },
+            latestSnapshot = latestSnap,
+        )
+        assertNotNull(okNode)
+        assertEquals("声音与振动", okNode!!.text)
+        assertNull(okErr)
+    }
 }
