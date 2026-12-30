@@ -56,6 +56,7 @@ class ObservationEnvelope(BaseModel):
     frame_age_ms: int = 0
     frame_unchanged_after_action: bool = False
     crop_box: list[int] | None = None
+    subtree_root_id: int | None = None
     safety_redacted: bool = False
 
 

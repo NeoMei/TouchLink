@@ -261,6 +261,7 @@ class RpcDispatcher(
                 }
                 return when (method) {
                     "device.capabilities" -> handleCapabilities(params)
+                    "device.diagnostics" -> handleDiagnostics(params)
                     "device.list_apps" -> handleListApps(params)
                     "observe.snapshot" -> handleObserve(params)
                     "action.exec" -> handleExec(params)
@@ -357,6 +358,13 @@ class RpcDispatcher(
         job.start()
     }
 
+    private fun handleDiagnostics(params: JSONObject): JSONObject {
+        if (params.optBoolean("clear", false)) {
+            com.touchlink.android.exec.ActionDiagnosticsRing.global.clear()
+        }
+        return com.touchlink.android.exec.ActionDiagnosticsRing.global.toJsonPayload()
+    }
+
     private fun handleCapabilities(params: JSONObject): JSONObject {
         val probeArr = params.optJSONArray("probe_packages")
         val toProbe = if (probeArr != null && probeArr.length() > 0) {
@@ -414,6 +422,12 @@ class RpcDispatcher(
         val maxDim = params.optInt("screenshot_max_dim", 1440).coerceIn(480, 2400)
         val maxNodes = params.optInt("max_nodes", 140)
         val maskPwd = params.optBoolean("mask_passwords", true)
+        val rootNodeId = if (params.has("root_node_id") && !params.isNull("root_node_id")) {
+            params.optInt("root_node_id", 0).takeIf { it > 0 }
+        } else {
+            null
+        }
+        val rootSnapshotId = params.optString("root_snapshot_id", params.optString("snapshot_id", "")).ifBlank { null }
         val rawPurpose = params.optString("purpose", "").trim()
         val purpose = if (rawPurpose.isEmpty() &&
             (params.optBoolean("require_verified_stable_contact", false) ||
@@ -440,6 +454,8 @@ class RpcDispatcher(
             expectedBindingEpoch = preCaptureEpoch,
             fuseOcr = fuseOcr,
             cropBox = cropBox,
+            rootNodeId = rootNodeId,
+            rootSnapshotId = rootSnapshotId,
         )
         recordUnreadReconcileIfRequested(params, obs, includeTree, expectedBindingEpoch = preCaptureEpoch)
         return buildObserveRpcResult(obs, includeTree, purpose = purpose)

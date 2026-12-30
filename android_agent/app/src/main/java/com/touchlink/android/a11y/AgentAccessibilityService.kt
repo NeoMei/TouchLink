@@ -200,6 +200,77 @@ data class ScreenshotCaptureResult(
     val frameUnchangedAfterAction: Boolean = false,
 )
 
+/**
+ * Event-driven short-TTL A11y tree cache (TL-08).
+ * Any accessibility mutation event increments `mutationEpoch` and invalidates the cache immediately.
+ * Security-sensitive callers (SafetyGate, PreExecutionSafetyNet, post-action verification, WeChat)
+ * always pass `forceFresh = true` and bypass caching completely.
+ */
+internal class EventDrivenTreeCache(
+    private val ttlMs: Long = DEFAULT_TTL_MS,
+) {
+    companion object {
+        const val DEFAULT_TTL_MS = 1200L
+    }
+
+    private data class Entry(
+        val snapshot: UiTreeSnapshot,
+        val epoch: Long,
+        val capturedAtMs: Long,
+        val maxNodes: Int,
+        val maskPasswords: Boolean,
+    )
+
+    private val mutationEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+    private val lock = Any()
+    private var entry: Entry? = null
+
+    fun markMutated(): Long = mutationEpoch.incrementAndGet()
+
+    fun currentEpoch(): Long = mutationEpoch.get()
+
+    fun put(
+        snapshot: UiTreeSnapshot,
+        epochBeforeCapture: Long,
+        nowMs: Long = System.currentTimeMillis(),
+        maxNodes: Int,
+        maskPasswords: Boolean,
+    ) {
+        // Never cache WeChat snapshots or trees mutated mid-traversal
+        if (WeChatInAppAccountDetector.isWeChatPackage(snapshot.pkg)) return
+        if (mutationEpoch.get() != epochBeforeCapture) return
+        synchronized(lock) {
+            entry = Entry(snapshot, epochBeforeCapture, nowMs, maxNodes, maskPasswords)
+        }
+    }
+
+    fun getIfFresh(
+        nowMs: Long = System.currentTimeMillis(),
+        maxNodes: Int,
+        maskPasswords: Boolean,
+        forceFresh: Boolean,
+    ): UiTreeSnapshot? {
+        if (forceFresh) return null
+        val curEpoch = mutationEpoch.get()
+        synchronized(lock) {
+            val e = entry ?: return null
+            if (e.epoch != curEpoch) return null
+            val age = nowMs - e.capturedAtMs
+            if (age < 0L || age > ttlMs) return null
+            if (e.maxNodes < maxNodes || e.maskPasswords != maskPasswords) return null
+            if (WeChatInAppAccountDetector.isWeChatPackage(e.snapshot.pkg)) return null
+            return e.snapshot
+        }
+    }
+
+    fun clear() {
+        mutationEpoch.incrementAndGet()
+        synchronized(lock) {
+            entry = null
+        }
+    }
+}
+
 class AgentAccessibilityService : AccessibilityService() {
     companion object {
         internal const val OWN_PACKAGE = "com.touchlink.android"
@@ -1325,6 +1396,7 @@ class AgentAccessibilityService : AccessibilityService() {
 
     private val snapshotCacheLock = Any()
     private val snapshotCache = LinkedHashMap<String, UiTreeSnapshot>(6, 0.75f, false)
+    internal val eventTreeCache = EventDrivenTreeCache()
 
     private val eventBufferLock = Any()
     private val recentToasts = ArrayDeque<Pair<Long, String>>(10)
@@ -1547,6 +1619,15 @@ class AgentAccessibilityService : AccessibilityService() {
         }
         if (pkg.isBlank()) return
         lastContentEventTimeMs = now
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_SCROLLED,
+            AccessibilityEvent.TYPE_VIEW_CLICKED,
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED,
+            -> eventTreeCache.markMutated()
+        }
 
         recorderCallback?.let { cb ->
             val dm = resources.displayMetrics
@@ -3199,6 +3280,7 @@ class AgentAccessibilityService : AccessibilityService() {
 
     fun clearObservationCaches() {
         lastSnapshot = null
+        eventTreeCache.clear()
         synchronized(snapshotCacheLock) {
             snapshotCache.clear()
         }
@@ -3230,7 +3312,64 @@ class AgentAccessibilityService : AccessibilityService() {
         maxNodes: Int = 140,
         maskPasswords: Boolean = true,
         updateCache: Boolean = true,
-    ): UiTreeSnapshot = captureUiTreeWithDecision(maxNodes, maskPasswords, updateCache).first
+        forceFresh: Boolean = true,
+    ): UiTreeSnapshot {
+        eventTreeCache.getIfFresh(
+            nowMs = System.currentTimeMillis(),
+            maxNodes = maxNodes,
+            maskPasswords = maskPasswords,
+            forceFresh = forceFresh,
+        )?.let { return it }
+        val epochBefore = eventTreeCache.currentEpoch()
+        val snap = captureUiTreeWithDecision(maxNodes, maskPasswords, updateCache).first
+        eventTreeCache.put(snap, epochBefore, System.currentTimeMillis(), maxNodes, maskPasswords)
+        return snap
+    }
+
+    /**
+     * Drills into a specific container node from a prior snapshot (`rootNodeId`) and extracts its
+     * full A11y subtree with dedicated node budget (TL-07 Skeleton Drilling).
+     */
+    fun captureSubtree(
+        rootNodeId: Int,
+        snapshotId: String? = null,
+        maxNodes: Int = 180,
+        maskPasswords: Boolean = true,
+        updateCache: Boolean = true,
+    ): UiTreeSnapshot? {
+        if (rootNodeId <= 0) return null
+        val (w, h) = getScreenSize()
+        val rot = getDisplayRotationDegrees()
+        val resolved = resolveMatchingNode(NodeSelector(nodeId = rootNodeId), snapshotId, strict = false)
+        val rootNode = resolved.node ?: return null
+        return try {
+            val nodePkg = rootNode.packageName?.toString()?.trim().orEmpty().ifBlank { _currentPackage.value }
+            if (WeChatInAppAccountDetector.isWeChatPackage(nodePkg)) {
+                val guardDecision = evaluateLiveGuardForCapture()
+                if (!guardDecision.allowed) {
+                    clearObservationCaches()
+                    return null
+                }
+            }
+            val snap = UiTreeExtractor.extract(
+                root = rootNode,
+                screenW = w,
+                screenH = h,
+                fallbackPkg = nodePkg,
+                activity = _currentActivity.value,
+                maxNodes = maxNodes,
+                maskPasswords = maskPasswords,
+                rotation = rot,
+            )
+            if (updateCache) {
+                updateCachedSnapshot(snap)
+            }
+            snap
+        } finally {
+            @Suppress("DEPRECATION")
+            runCatching { rootNode.recycle() }
+        }
+    }
 
     internal fun captureUiTreeForObserve(
         maxNodes: Int = 140,
@@ -3239,10 +3378,16 @@ class AgentAccessibilityService : AccessibilityService() {
         observePurpose: String = "",
         includeScreenshot: Boolean = false,
         expectedBindingEpoch: UnreadReconcileBindingEpoch? = null,
+        forceFresh: Boolean = true,
     ): UiTreeCaptureOutcome {
         val cleanPurpose = observePurpose.trim()
         if (cleanPurpose != OBSERVE_PURPOSE_UNREAD_RECONCILE || !updateCache || includeScreenshot) {
-            val snap = captureUiTreeWithDecision(maxNodes, maskPasswords, updateCache).first
+            val snap = captureUiTree(
+                maxNodes = maxNodes,
+                maskPasswords = maskPasswords,
+                updateCache = updateCache,
+                forceFresh = forceFresh,
+            )
             return UiTreeCaptureOutcome(
                 snapshot = snap,
                 cacheRereadDiag = UnreadCacheRereadDiag.forSkipped(
