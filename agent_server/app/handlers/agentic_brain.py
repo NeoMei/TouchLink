@@ -85,6 +85,13 @@ AGENTIC_SYSTEM_PROMPT = """你是 TouchLink · 灵指（软硬双驱 SOTA Androi
 7. 任务目标全部客观达成（且收尾动作如“点击发送/确认”已在屏幕上生效）时输出 `decision="complete"`，并把最终结构化结果与自然语言摘要写入 `extracted_data`。
 """
 
+FLASH_COMPACT_SYSTEM_APPENDIX = """
+### Flash 紧凑输出模式（当前无异常且未卡死）
+- 为降低单步响应延迟：仅保留必要字段（`decision`、`action`/`batch_actions`/`crop_box`/`root_node_id`/`extracted_data`）；
+- `thought` 控制在 16 字以内；若 `plan` / `memory_patch` 无变化可省略不输出，无需赘述 `reflection` 与 `expected_outcome`；
+- 涉及支付、删除、发送、密码或验证码等高危动作时，仍严格遵守安全门禁输出 `human_intervention` 或 `idempotent: false`。
+"""
+
 
 def format_compact_ui_tree(nodes: list[UiNode], limit: int = 100) -> str:
     """Formats UI nodes into a dense, token-efficient semantic representation."""
@@ -529,11 +536,24 @@ class AgenticMobileHandler(BaseAppGroupHandler):
             has_esp32=has_esp32,
         )
 
+        use_flash_compact = (
+            profile == "flash"
+            and active_incident is None
+            and stuck_count == 0
+            and not revisit_hint
+            and bool(policy.get("flash_compact_output", True))
+        )
+        effective_system_prompt = (
+            AGENTIC_SYSTEM_PROMPT + FLASH_COMPACT_SYSTEM_APPENDIX
+            if use_flash_compact
+            else AGENTIC_SYSTEM_PROMPT
+        )
+
         # Call cloud VLM (when screenshot present) or fast text LLM (with graceful fallback if VLM endpoint rejects images)
         if obs.screenshot_b64 and not vision_disabled:
             try:
                 with llm_role_scope("planner"):
-                    raw = await self.llm.complete_vision(AGENTIC_SYSTEM_PROMPT, user_prompt, obs.screenshot_b64, expect_json=True)
+                    raw = await self.llm.complete_vision(effective_system_prompt, user_prompt, obs.screenshot_b64, expect_json=True)
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code in (400, 404, 422):
                     logger.warning(
@@ -543,12 +563,12 @@ class AgenticMobileHandler(BaseAppGroupHandler):
                     )
                     vision_disabled = True
                     with llm_role_scope("planner"):
-                        raw = await self.llm.complete_text(AGENTIC_SYSTEM_PROMPT, user_prompt, expect_json=True)
+                        raw = await self.llm.complete_text(effective_system_prompt, user_prompt, expect_json=True)
                 else:
                     raise
         else:
             with llm_role_scope("planner"):
-                raw = await self.llm.complete_text(AGENTIC_SYSTEM_PROMPT, user_prompt, expect_json=True)
+                raw = await self.llm.complete_text(effective_system_prompt, user_prompt, expect_json=True)
 
         # Parse LLM JSON with 1 automatic repair retry on malformed output
         try:
