@@ -31,6 +31,38 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 
+/**
+ * Monotonic generation fence guarding device execution against late-arriving RPCs from
+ * cancelled tasks, emergency stops, or superseded leases.
+ */
+internal class GenerationFence {
+    private val lock = Any()
+    private var activeGenerationId: Long = 0L
+    private var stoppedGenerationFloor: Long = 0L
+
+    fun onStop(incomingGenerationId: Long = 0L): Long = synchronized(lock) {
+        val bumped = maxOf(stoppedGenerationFloor, activeGenerationId, incomingGenerationId)
+        stoppedGenerationFloor = bumped
+        if (incomingGenerationId > activeGenerationId) {
+            activeGenerationId = incomingGenerationId
+        }
+        bumped
+    }
+
+    fun checkAndAccept(incomingGenerationId: Long): Boolean = synchronized(lock) {
+        if (incomingGenerationId <= 0L) return true
+        if (incomingGenerationId <= stoppedGenerationFloor || incomingGenerationId < activeGenerationId) {
+            return false
+        }
+        activeGenerationId = incomingGenerationId
+        true
+    }
+
+    fun snapshot(): Pair<Long, Long> = synchronized(lock) {
+        activeGenerationId to stoppedGenerationFloor
+    }
+}
+
 class RpcDispatcher(
     private val context: Context,
     private val scope: CoroutineScope,
@@ -52,6 +84,7 @@ class RpcDispatcher(
     }
 
     private val execMutex = Mutex()
+    internal val generationFence = GenerationFence()
     private val listReader = ListReader(router, observer)
     private val cacheLock = Any()
     private val stepResultCache = object : LinkedHashMap<String, String>(32, 0.75f, true) {
@@ -91,7 +124,14 @@ class RpcDispatcher(
         return last > 0L && (System.currentTimeMillis() - last) in 0 until cooldownMs
     }
 
-    fun cancelActiveWork(reason: String, onlyForTaskId: String? = null) {
+    fun cancelActiveWork(
+        reason: String,
+        onlyForTaskId: String? = null,
+        incomingGenerationId: Long = 0L,
+    ) {
+        if (onlyForTaskId.isNullOrBlank()) {
+            generationFence.onStop(incomingGenerationId)
+        }
         val currentTid = activeExecTaskId
         if (!onlyForTaskId.isNullOrBlank() && currentTid != null && currentTid != onlyForTaskId) {
             AgentRuntime.log("RPC", "忽略过期任务取消 ($onlyForTaskId != $currentTid)")
@@ -122,10 +162,34 @@ class RpcDispatcher(
     ) {
         if (method == "task.cancel" || method == "emergency.stop") {
             val reason = params.optString("reason", "服务端下发取消")
+            val incomingGen = params.optLong("generation_id", 0L)
             val targetTid = if (method == "task.cancel") params.optString("task_id", "").ifBlank { null } else null
-            cancelActiveWork(reason, onlyForTaskId = targetTid)
+            if (method == "emergency.stop") {
+                generationFence.onStop(incomingGen)
+            }
+            cancelActiveWork(reason, onlyForTaskId = targetTid, incomingGenerationId = incomingGen)
             if (reqId != null) {
                 sendReply(rpcSuccess(reqId, JSONObject().put("ok", true).put("reason", reason)))
+            }
+            return
+        }
+
+        val incomingGenId = params.optLong("generation_id", 0L)
+        val isFencedAction = method == "action.exec" || method == "action.batch" || method == "action.read_list"
+        if (isFencedAction && incomingGenId > 0L && !generationFence.checkAndAccept(incomingGenId)) {
+            val (curGen, stopFloor) = generationFence.snapshot()
+            AgentRuntime.log("RPC", "[STALE_GENERATION] 拒收过期代际 $method (gen=$incomingGenId, active=$curGen, stopFloor=$stopFloor)")
+            if (reqId != null) {
+                val rejected = com.touchlink.android.exec.ExecResult(
+                    ok = false,
+                    executorActual = "rpc_fence",
+                    fallbackReason = "stale_generation",
+                    errorCode = "STALE_GENERATION",
+                    detail = "Rejected stale generation_id=$incomingGenId (active=$curGen, stopped_floor=$stopFloor)",
+                    deliveryState = com.touchlink.android.exec.ExecResult.DELIVERY_NOT_DISPATCHED,
+                    retryDisposition = com.touchlink.android.exec.ExecResult.RETRY_SAFE,
+                )
+                sendReply(rpcSuccess(reqId, rejected.toJson()))
             }
             return
         }

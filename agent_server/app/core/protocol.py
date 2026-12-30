@@ -52,6 +52,9 @@ class ObservationEnvelope(BaseModel):
     screenshot_blocked: bool = False
     som_overlay: bool = False
     visual_hash: str = ""
+    captured_at_ms: int = 0
+    frame_age_ms: int = 0
+    frame_unchanged_after_action: bool = False
     crop_box: list[int] | None = None
     safety_redacted: bool = False
 
@@ -120,6 +123,8 @@ class RpcExecutionResult(BaseModel):
     executor_actual: str = ""
     fallback_reason: str = ""
     error_code: str = ""
+    delivery_state: str = ""
+    retry_disposition: str = ""
     expect_met: bool | None = None
     detail: str = ""
     latency_ms: int = 0

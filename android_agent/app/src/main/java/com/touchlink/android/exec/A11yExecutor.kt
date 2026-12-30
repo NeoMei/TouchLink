@@ -30,6 +30,12 @@ internal interface A11yNodeHandle {
     val text: String
     val isShowingHintText: Boolean
         get() = false
+    val isCheckable: Boolean
+        get() = false
+    val isChecked: Boolean
+        get() = false
+    fun refreshIsChecked(): Boolean? = if (isCheckable) isChecked else null
+    fun showOnScreen(): Boolean = false
     fun performAction(actionId: Int, arguments: Bundle? = null): Boolean
     fun performClickUpTree(actionId: Int): Boolean
     fun setNodeText(text: String): Boolean
@@ -83,6 +89,57 @@ private class ServiceA11yNodeHandle(
 
     override val isShowingHintText: Boolean
         get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isEditable && node.isShowingHintText
+
+    override val isCheckable: Boolean
+        get() = findCheckableState(refresh = false) != null
+
+    override val isChecked: Boolean
+        get() = findCheckableState(refresh = false) ?: false
+
+    override fun refreshIsChecked(): Boolean? = findCheckableState(refresh = true)
+
+    override fun showOnScreen(): Boolean {
+        return runCatching {
+            node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id)
+        }.getOrDefault(false)
+    }
+
+    private fun findCheckableState(refresh: Boolean): Boolean? {
+        return runCatching {
+            if (refresh) node.refresh()
+            if (node.isCheckable) return@runCatching node.isChecked
+            // Check direct checkable child (common in Android preference/switch rows)
+            val count = node.childCount.coerceAtMost(12)
+            var foundState: Boolean? = null
+            var matchCount = 0
+            for (i in 0 until count) {
+                val c = node.getChild(i) ?: continue
+                try {
+                    if (refresh) c.refresh()
+                    if (c.isCheckable) {
+                        foundState = c.isChecked
+                        matchCount++
+                    }
+                } finally {
+                    @Suppress("DEPRECATION")
+                    runCatching { c.recycle() }
+                }
+            }
+            if (matchCount == 1) return@runCatching foundState
+            // Check immediate checkable parent
+            val parent = node.parent
+            if (parent != null) {
+                try {
+                    if (refresh) parent.refresh()
+                    if (parent.isCheckable) return@runCatching parent.isChecked
+                } finally {
+                    @Suppress("DEPRECATION")
+                    runCatching { parent.recycle() }
+                }
+            }
+            null
+        }.getOrNull()
+    }
 
     override fun performAction(actionId: Int, arguments: Bundle?): Boolean {
         return if (arguments == null) node.performAction(actionId) else node.performAction(actionId, arguments)
@@ -275,6 +332,7 @@ class A11yExecutor internal constructor(
             "click_node", "long_click_node" -> clickNode(
                 action, type == "long_click_node", humanize, snapshotId, t0, verifyGuard, allowClickFallback, strictRefResolution,
             )
+            "set_checked" -> setChecked(action, humanize, snapshotId, t0, verifyGuard, strictRefResolution)
             "double_tap" -> doubleTap(action, humanize, snapshotId, t0, verifyGuard, strictRefResolution)
             "set_text" -> setText(action, humanize, snapshotId, t0, verifyGuard, strictRefResolution)
             "scroll_node" -> scrollNode(action, humanize, snapshotId, t0, verifyGuard)
@@ -549,7 +607,23 @@ class A11yExecutor internal constructor(
         }
         val node = resolution.node
         val summary = resolution.summary
-        val touchPoint = summary?.let { Humanizer.jitterPointInBounds(it.bounds, humanize) }
+        val isEdgeClipped = summary != null && isBoundsEdgeClipped(summary.bounds)
+        var effectiveSummary = summary
+        if (node != null && isEdgeClipped) {
+            verifyGuard()?.let {
+                node.recycle()
+                return it
+            }
+            if (node.showOnScreen()) {
+                delay(150L)
+                val refreshed = bridge.resolveMatchingNode(selector, snapshotId = null, strict = false)
+                refreshed.node?.recycle()
+                if (refreshed.summary != null) {
+                    effectiveSummary = refreshed.summary
+                }
+            }
+        }
+        val touchPoint = effectiveSummary?.let { Humanizer.jitterPointInBounds(it.bounds, humanize) }
             ?: if (action.has("x") && action.has("y")) {
                 Humanizer.jitterCoord(action.optInt("x"), action.optInt("y"), humanize, maxRadius = 6)
             } else {
@@ -619,10 +693,120 @@ class A11yExecutor internal constructor(
             ok = performed,
             executorActual = "a11y",
             fallbackReason = if (performed) null else "a11y_action_rejected",
-            detail = "node=${summary?.res?.ifBlank { null } ?: touchPoint}",
+            detail = "node=${effectiveSummary?.res?.ifBlank { null } ?: touchPoint}",
             latencyMs = System.currentTimeMillis() - t0,
             resolvedCenterNorm = touchPoint,
+            deliveryState = if (performed) ExecResult.DELIVERY_DISPATCHED_VERIFIED else ExecResult.DELIVERY_DISPATCHED_UNVERIFIED,
+            retryDisposition = ExecResult.RETRY_UNSAFE,
         )
+    }
+
+    private fun isBoundsEdgeClipped(bounds: IntArray): Boolean {
+        if (bounds.size != 4) return false
+        val height = bounds[3] - bounds[1]
+        val nearTopOrBottom = bounds[1] <= 15 || bounds[3] >= 985
+        return height < 24 || (nearTopOrBottom && height < 48)
+    }
+
+    private suspend fun setChecked(
+        action: JSONObject,
+        humanize: HumanizeMode,
+        snapshotId: String?,
+        t0: Long,
+        verifyGuard: () -> ExecResult?,
+        strictRefResolution: Boolean,
+    ): ExecResult {
+        val targetChecked = action.optBoolean("checked", true)
+        val selector = NodeSelector.fromJson(action.optJSONObject("selector"))
+        val resolution = bridge.resolveMatchingNode(selector, snapshotId, strict = strictRefResolution)
+        if (strictRefResolution &&
+            (resolution.status == NodeResolveStatus.AMBIGUOUS ||
+                (resolution.status == NodeResolveStatus.STALE_REF && !action.optBoolean("allow_stale_coord_fallback", false)))
+        ) {
+            resolution.node?.recycle()
+            buildStrictRefFailure(resolution, t0)?.let { return it }
+        }
+        val node = resolution.node
+        val summary = resolution.summary
+        if (node == null) {
+            return ExecResult(
+                ok = false,
+                executorActual = "a11y",
+                fallbackReason = "a11y_node_not_found",
+                errorCode = "NODE_NOT_FOUND",
+                detail = "checkable node not found for set_checked($targetChecked)",
+                latencyMs = System.currentTimeMillis() - t0,
+                deliveryState = ExecResult.DELIVERY_NOT_DISPATCHED,
+                retryDisposition = ExecResult.RETRY_SAFE,
+            )
+        }
+        try {
+            val initialChecked: Boolean? = node.refreshIsChecked() ?: when {
+                summary != null && "checked" in summary.flags -> true
+                summary != null && ("unchecked" in summary.flags || "checkable" in summary.flags) -> false
+                else -> null
+            }
+            if (initialChecked == targetChecked) {
+                AgentRuntime.log("L2", "set_checked($targetChecked) 幂等命中，无需点击")
+                return ExecResult(
+                    ok = true,
+                    executorActual = "a11y",
+                    detail = "set_checked(already=$targetChecked)",
+                    latencyMs = System.currentTimeMillis() - t0,
+                    resolvedCenterNorm = summary?.centerNorm(),
+                    data = JSONObject().put("noop", true).put("checked", targetChecked),
+                    deliveryState = ExecResult.DELIVERY_NOT_DISPATCHED,
+                    retryDisposition = ExecResult.RETRY_SAFE,
+                )
+            }
+
+            if (summary != null && isBoundsEdgeClipped(summary.bounds)) {
+                verifyGuard()?.let { return it }
+                if (node.showOnScreen()) {
+                    delay(150L)
+                }
+            }
+            val pt = summary?.let { Humanizer.jitterPointInBounds(it.bounds, humanize) }
+            verifyGuard()?.let { return it }
+            val clicked = if (humanize != HumanizeMode.OFF && pt != null) {
+                val (sx, sy) = Humanizer.tapMicroSlipPx(humanize)
+                bridge.dispatchNormTap(pt.first, pt.second, Humanizer.tapDwellMs(humanize), sx, sy)
+                    || node.performClickUpTree(AccessibilityNodeInfo.ACTION_CLICK)
+            } else {
+                node.performClickUpTree(AccessibilityNodeInfo.ACTION_CLICK)
+                    || (pt != null && bridge.dispatchNormTap(pt.first, pt.second, 80L, 0f, 0f))
+            }
+            if (!clicked) {
+                return ExecResult(
+                    ok = false,
+                    executorActual = "a11y",
+                    fallbackReason = "a11y_action_rejected",
+                    detail = "set_checked($targetChecked) click failed",
+                    latencyMs = System.currentTimeMillis() - t0,
+                    resolvedCenterNorm = pt,
+                    deliveryState = ExecResult.DELIVERY_DISPATCHED_UNVERIFIED,
+                    retryDisposition = ExecResult.RETRY_UNSAFE,
+                )
+            }
+            delay(180L)
+            val afterChecked = node.refreshIsChecked()
+            val verified = afterChecked == null || afterChecked == targetChecked
+            AgentRuntime.log("L2", "set_checked($targetChecked) after=$afterChecked verified=$verified")
+            return ExecResult(
+                ok = verified,
+                executorActual = "a11y",
+                errorCode = if (verified) null else "TOGGLE_STATE_UNCHANGED",
+                fallbackReason = if (verified) null else "a11y_toggle_unchanged",
+                detail = "set_checked(target=$targetChecked, after=$afterChecked)",
+                latencyMs = System.currentTimeMillis() - t0,
+                resolvedCenterNorm = pt,
+                data = JSONObject().put("noop", false).put("checked", afterChecked ?: targetChecked),
+                deliveryState = if (verified) ExecResult.DELIVERY_DISPATCHED_VERIFIED else ExecResult.DELIVERY_DISPATCHED_UNVERIFIED,
+                retryDisposition = ExecResult.RETRY_UNSAFE,
+            )
+        } finally {
+            node.recycle()
+        }
     }
 
     private suspend fun setText(

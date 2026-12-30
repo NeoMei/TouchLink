@@ -481,8 +481,12 @@ object UiTreeExtractor {
                 if (node.isLongClickable) flags.add("long_clickable")
                 if (node.isEditable) flags.add("editable")
                 if (node.isScrollable) flags.add("scrollable")
-                if (node.isCheckable) flags.add("checkable")
-                if (node.isChecked) flags.add("checked")
+                if (node.isCheckable) {
+                    flags.add("checkable")
+                    if (node.isChecked) flags.add("checked") else flags.add("unchecked")
+                } else if (node.isChecked) {
+                    flags.add("checked")
+                }
                 if (node.isSelected) flags.add("selected")
                 if (node.isFocused) flags.add("focused")
                 if (isPassword) flags.add("password")

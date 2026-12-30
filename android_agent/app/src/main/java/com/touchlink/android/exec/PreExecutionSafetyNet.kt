@@ -57,6 +57,7 @@ object PreExecutionSafetyNet {
         "long_click_node",
         "double_tap",
         "set_text",
+        "set_checked",
         "tap_coord",
     )
 
