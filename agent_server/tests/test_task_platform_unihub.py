@@ -245,3 +245,78 @@ async def test_unihub_auth_recharge_recording_bounty_and_reward_claim(tmp_path):
             ).json()
             assert handoff["handoff_url"].startswith("https://unihub.test/handoff?")
             assert "action=recharge" in handoff["handoff_url"]
+
+
+@pytest.mark.asyncio
+async def test_unihub_device_exchange_handles_preferred_device_id_owned_by_another_user(tmp_path: Path):
+    """
+    Regression test for switching UniHub accounts on the same phone:
+    When User B logs in while the phone still sends User A's cached `device_id`,
+    `/api/v1/auth/unihub/device-exchange` must NOT crash with UNIQUE constraint 500
+    and must NOT hijack User A's device; it allocates a distinct device ID for User B.
+    """
+    db_path = tmp_path / "test_unihub_collision.db"
+    app = create_app(
+        database_url=f"sqlite+aiosqlite:///{db_path}",
+        redis_url="",
+        bootstrap_demo=False,
+        start_background_loops=False,
+    )
+    app.state.unihub = FakeUniHubClient()
+
+    async with app.router.lifespan_context(app):
+        import httpx
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # User A (publisher) claims `tl-pje110-01`
+            login_a = await client.post(
+                "/api/v1/auth/unihub/device-exchange",
+                json={
+                    "unihub_access_token": "uh_dev_tok_publisher",
+                    "device_id": "tl-pje110-01",
+                    "model_name": "OnePlus PJE110",
+                },
+            )
+            assert login_a.status_code == 200
+            dev_a = login_a.json()["device"]
+            assert dev_a["device_id"] == "tl-pje110-01"
+
+            # User B (worker) signs in on the same phone sending the cached `tl-pje110-01`
+            login_b1 = await client.post(
+                "/api/v1/auth/unihub/device-exchange",
+                json={
+                    "unihub_access_token": "uh_dev_tok_worker",
+                    "device_id": "tl-pje110-01",
+                    "model_name": "OnePlus PJE110",
+                },
+            )
+            assert login_b1.status_code == 200
+            dev_b1 = login_b1.json()["device"]
+            assert dev_b1["device_id"] != "tl-pje110-01"
+            assert dev_b1["device_token"].startswith("devtok_")
+
+            # User B logs in again sending the same stale `tl-pje110-01` -> reuses User B's own device
+            login_b2 = await client.post(
+                "/api/v1/auth/unihub/device-exchange",
+                json={
+                    "unihub_access_token": "uh_dev_tok_worker",
+                    "device_id": "tl-pje110-01",
+                    "model_name": "OnePlus PJE110",
+                },
+            )
+            assert login_b2.status_code == 200
+            assert login_b2.json()["device"]["device_id"] == dev_b1["device_id"]
+
+            # User A still owns `tl-pje110-01` untouched
+            login_a2 = await client.post(
+                "/api/v1/auth/unihub/device-exchange",
+                json={
+                    "unihub_access_token": "uh_dev_tok_publisher",
+                    "device_id": "tl-pje110-01",
+                    "model_name": "OnePlus PJE110",
+                },
+            )
+            assert login_a2.status_code == 200
+            assert login_a2.json()["device"]["device_id"] == "tl-pje110-01"
+
