@@ -3013,7 +3013,7 @@ object WeChatIsolationController {
         }.getOrDefault("")
         val flat = ComponentName(context, WeChatNotificationListenerService::class.java).flattenToString()
         val shortFlat = ComponentName(context, WeChatNotificationListenerService::class.java).flattenToShortString()
-        return enabled.contains(flat) || enabled.contains(shortFlat)
+        return enabled.split(':').any { it == flat || it == shortFlat }
     }
 
     fun onNotificationListenerStateChanged(connected: Boolean) {
