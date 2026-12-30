@@ -69,4 +69,8 @@ async def test_agentic_brain_inspect_subtree_emits_root_node_drill_directive(mon
     assert decision.directive["include_screenshot"] is False
     assert decision.directive["root_node_id"] == 42
     assert decision.directive["root_snapshot_id"] == "snap_99"
-    assert decision.directive["max_nodes"] >= 180
+    assert decision.directive["max_nodes"] >= 300
+
+    obs.snapshot_id = ""
+    unbound = await handler.on_observation(task, group, obs, RpcExecutionResult(ok=True, executor_actual="a11y"))
+    assert "root_node_id" not in unbound.directive

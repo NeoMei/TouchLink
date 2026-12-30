@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,13 @@ def _device_stop_decision(
                 "_approved_safety_tree_hash": "", "_approved_safety_action": None,
             },
         )
+    if result.error_code in {"DISPATCHED_UNVERIFIED_DISCONNECT", "STALE_GENERATION"}:
+        return HandlerDecision(
+            kind="human_intervention",
+            reason="任务代际已结束或断线时动作结果未确认，请核对设备后再继续",
+            context_patch={"_approved_safety_tree_hash": "", "_approved_safety_action": None,
+                           "_pending_safety_tree_hash": "", "_pending_safety_action": None},
+        )
     return None
 
 
@@ -83,25 +91,17 @@ class TaskDispatcher:
         self._stop_event = asyncio.Event()
 
     def _bump_device_generation(self, device_id: str) -> int:
-        next_gen = self._device_generations.get(device_id, 0) + 1
+        # Devices keep their fence across WS reconnects and scheduler restarts.
+        # Epoch microseconds fit exactly in JSON's safe integer range.
+        next_gen = max(time.time_ns() // 1000, self._device_generations.get(device_id, 0) + 1)
         self._device_generations[device_id] = next_gen
         return next_gen
 
     @staticmethod
     def _is_disconnect_replay_safe(rpc_method: str, req_params: dict[str, Any]) -> bool:
-        if rpc_method in ("observe.snapshot", "device.list_apps", "device.capabilities"):
-            return True
-        if req_params.get("approval_tree_hash"):
-            return False
-        policy = req_params.get("policy")
-        if isinstance(policy, dict):
-            if policy.get("approval_tree_hash"):
-                return False
-            if policy.get("idempotent") is False:
-                return False
-        if req_params.get("idempotent") is False:
-            return False
-        return True
+        # Neither a missing policy nor an idempotent hint proves delivery.
+        # In particular a batch can contain one-use approvals and partial writes.
+        return rpc_method in {"observe.snapshot", "device.list_apps", "device.capabilities", "list_packages"}
 
     def start(self) -> None:
         if self._loop_task is None or self._loop_task.done():
@@ -648,7 +648,8 @@ class TaskDispatcher:
                     await self.ws_hub.call_rpc(
                         device_id,
                         "task.cancel",
-                        {"task_id": task_id, "reason": f"Step timeout ({timeout_sec:.0f}s)"},
+                        {"task_id": task_id, "reason": f"Step timeout ({timeout_sec:.0f}s)",
+                         "generation_id": self._bump_device_generation(device_id)},
                         timeout=3.0,
                     )
                 except Exception:
@@ -661,6 +662,13 @@ class TaskDispatcher:
                 req_params.get("approval_tree_hash")
                 or (isinstance(policy_obj, dict) and policy_obj.get("approval_tree_hash"))
             )
+            steps = req_params.get("steps")
+            if isinstance(steps, list):
+                has_approval_hash |= any(
+                    bool(step.get("approval_tree_hash")) or
+                    (isinstance(step.get("policy"), dict) and bool(step["policy"].get("approval_tree_hash")))
+                    for step in steps if isinstance(step, dict)
+                )
             if exc.code == -32010 and grace > 0 and not has_approval_hash:
                 replay_safe = self._is_disconnect_replay_safe(rpc_method, req_params)
                 logger.warning(
@@ -810,7 +818,7 @@ class TaskDispatcher:
                 req_params.setdefault("task_id", ctx.task_id)
                 req_params.setdefault("step_id", ctx.step_count)
                 if rpc_method in ("action.exec", "action.batch", "action.read_list"):
-                    req_params.setdefault("generation_id", task_generation_id)
+                    req_params["generation_id"] = task_generation_id
 
                 base_timeout = max(10.0, step_timeout_ms / 1000.0)
                 if rpc_method == "action.batch":
@@ -825,6 +833,15 @@ class TaskDispatcher:
 
                 raw_res = await self._call_rpc_with_grace(device_id, ctx.task_id, rpc_method, req_params, timeout_sec)
                 parsed_res = RpcExecutionResult.model_validate(raw_res)
+                if parsed_res.error_code == "DISPATCHED_UNVERIFIED_DISCONNECT":
+                    # Record fresh evidence even for deterministic handlers. Never let
+                    # a missing or stale observation authorize another write.
+                    evidence = await self.ws_hub.call_rpc(
+                        device_id, "observe.snapshot",
+                        {"task_id": ctx.task_id, "include_tree": True, "include_screenshot": False},
+                        timeout=base_timeout,
+                    )
+                    parsed_res.observation = RpcExecutionResult.model_validate(evidence).observation
                 obs = redact_observation(
                     parsed_res.observation or ObservationEnvelope(),
                     mask_otp=bool(eff_policy.get("mask_otp", True)),
@@ -883,6 +900,8 @@ class TaskDispatcher:
                             "som_overlay": obs.som_overlay,
                             "recent_toasts": obs.recent_toasts[:3],
                             "expect_met": parsed_res.expect_met,
+                            "delivery_state": parsed_res.delivery_state,
+                            "retry_disposition": parsed_res.retry_disposition,
                         },
                         screenshot_ref=screenshot_ref,
                         analysis_decision=next_decision.model_dump(exclude={"directive"}),

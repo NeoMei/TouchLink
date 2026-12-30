@@ -86,9 +86,12 @@ def test_monotonic_device_generation_and_dispatched_unverified_incident_guidance
         webhooks=None,  # type: ignore[arg-type]
         digest_service=None,  # type: ignore[arg-type]
     )
-    assert disp._bump_device_generation("dev-1") == 1
-    assert disp._bump_device_generation("dev-1") == 2
-    assert disp._bump_device_generation("dev-2") == 1
+    first = disp._bump_device_generation("dev-1")
+    assert first > 1100
+    assert disp._bump_device_generation("dev-1") > first
+    assert first <= disp._bump_device_generation("dev-2") < 2**53
+    disp._device_generations.clear()
+    assert disp._bump_device_generation("dev-1") > first
 
     inc = update_execution_incident(
         None,
@@ -109,3 +112,10 @@ def test_monotonic_device_generation_and_dispatched_unverified_incident_guidance
     assert inc["category"] == "dispatched_unverified"
     msg = format_execution_incident(inc)
     assert "严禁盲目重复点击" in msg
+
+
+@pytest.mark.parametrize("method", ["action.exec", "action.batch", "action.read_list", "unknown"])
+@pytest.mark.parametrize("params", [{}, {"idempotent": True}, {"policy": {"idempotent": True}},
+                                    {"steps": [{"policy": {"idempotent": False}}]}])
+def test_writes_never_replay_on_lost_ack(method, params):
+    assert not TaskDispatcher._is_disconnect_replay_safe(method, params)
