@@ -152,6 +152,15 @@ async def test_codex_audit_round1_operator_relay_patrol_clean_and_cancel_races(m
             },
         )
         assert not not_clean
+        for invalid in ({"android_user_id": False}, {"is_clone": True}, {"user_id": 999}):
+            assert not await channel.record_device_home_patrol_clean(
+                db, hub, device_id="dev_aud", payload={
+                    "verified_contacts_clean": True, "top_header_clean": True,
+                    "subscription_id": "sub_aud", "verified_wechat_id": "neomei",
+                    "binding_version": 2, "android_user_id": 0,
+                    "wechat_clone_slot": "primary", **invalid,
+                },
+            )
         cleared_true = await channel.record_device_home_patrol_clean(
             db,
             hub,

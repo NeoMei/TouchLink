@@ -726,7 +726,10 @@ async def record_device_home_patrol_clean(
     # preventing premature clearance when unread chats sit inside collapsed `16个置顶聊天` or off-screen rows (P1-03).
     if raw.get("top_header_clean") is not True or raw.get("verified_contacts_clean") is not True:
         return False
-    if str(raw.get("wechat_clone_slot") or "").strip().lower() != "primary" or raw.get("android_user_id") != 0:
+    slot, uid, source_error = _resolve_notification_source_slot(raw)
+    if source_error or slot != "primary" or uid != 0 or type(raw.get("android_user_id")) is not int:
+        return False
+    if str(raw.get("wechat_clone_slot") or "").strip().lower() != "primary":
         return False
     sub_id = str(raw.get("subscription_id") or "").strip()
     verified_wxid = str(raw.get("verified_wechat_id") or "").strip()

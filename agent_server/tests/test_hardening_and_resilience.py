@@ -303,7 +303,8 @@ async def test_ws_resilience_malformed_frame_handshake_timeout_paused_and_mcp_le
 
 
 @pytest.mark.asyncio
-async def test_disconnect_grace_reconnect_and_cancel_webhook(live_server_hardening):
+@pytest.mark.parametrize("lose_observation", [False, True])
+async def test_disconnect_grace_reconnect_and_cancel_webhook(live_server_hardening, lose_observation):
     base = live_server_hardening["base_url"]
     ws_url = live_server_hardening["ws_url"]
     app = live_server_hardening["app"]
@@ -337,6 +338,7 @@ async def test_disconnect_grace_reconnect_and_cancel_webhook(live_server_hardeni
 
         # First connection drops right when action.batch arrives; second connection reconnects within grace and finishes!
         seen_step_ids: list[int] = []
+        observations = []
 
         async def run_flaky_device():
             # Connection 1: drop mid-RPC
@@ -362,7 +364,7 @@ async def test_disconnect_grace_reconnect_and_cancel_webhook(live_server_hardeni
 
             await asyncio.sleep(0.35)
 
-            # Connection 2: reconnect within grace window -> server retries same step_id idempotently!
+            # Connection 2: re-observe without replaying the interrupted batch.
             async with websockets.connect(
                 f"{ws_url}?device_id=phone-grace",
                 additional_headers={"Authorization": f"Bearer {dev['device_token']}"},
@@ -385,7 +387,15 @@ async def test_disconnect_grace_reconnect_and_cancel_webhook(live_server_hardeni
                         break
                     req = json.loads(raw)
                     method = req.get("method")
-                    if method == "action.batch":
+                    if method == "observe.snapshot":
+                        observations.append(method)
+                        if lose_observation:
+                            await ws2.send(json.dumps({"jsonrpc": "2.0", "id": req["id"],
+                                                       "error": {"code": -32008, "message": "timeout"}}))
+                            continue
+                        await ws2.send(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {
+                            "ok": True, "observation": {"pkg": "com.demo", "nodes": []}}}))
+                    elif method == "action.batch":
                         seen_step_ids.append(int(req["params"]["step_id"]))
                         await ws2.send(
                             json.dumps(
@@ -401,26 +411,25 @@ async def test_disconnect_grace_reconnect_and_cancel_webhook(live_server_hardeni
                             )
                         )
                     elif method == "env.reset":
-                        await ws2.send(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}}))
-                        break
+                        pytest.fail("Do not reset an uncertain device")
 
         dev_task = asyncio.create_task(run_flaky_device())
         await asyncio.sleep(0.3)
 
         created = (await client.post("/api/v1/tasks", headers=hdr, json={"app_group_code": "grace_rule"})).json()
-        # Wait for task to succeed across the reconnect!
+        # Wait for task to pause after the reconnect!
         final_status = ""
         for _ in range(60):
             detail = (await client.get(f"/api/v1/tasks/{created['id']}", headers=hdr)).json()
-            if detail["status"] in ("succeeded", "failed", "cancelled"):
+            if detail["status"] in ("human_intervention", "succeeded", "failed", "cancelled"):
                 final_status = detail["status"]
                 break
             await asyncio.sleep(0.1)
         await dev_task
 
-        assert final_status == "succeeded"
-        # Same step_id was retried idempotently after reconnect
-        assert len(seen_step_ids) == 2 and seen_step_ids[0] == seen_step_ids[1]
+        assert final_status == "human_intervention"
+        assert len(seen_step_ids) == 1
+        assert observations == ["observe.snapshot"]
 
         # Test cancel emits task.cancelled webhook
         app.state.webhooks.delivered_log.clear()
