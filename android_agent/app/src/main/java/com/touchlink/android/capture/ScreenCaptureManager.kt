@@ -15,12 +15,117 @@ import android.util.Base64
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import com.touchlink.android.agent.AgentRuntime
+import com.touchlink.android.exec.GrayFrame
 import kotlinx.coroutines.delay
 import java.io.ByteArrayOutputStream
 import kotlin.math.max
 import kotlin.math.roundToInt
 
+/**
+ * Pure JVM-testable frame cache separating hard security/isolation invalidation (`minValidFrameTimeMs`)
+ * from post-action causal freshness waits (`causalMinFrameTimeMs`).
+ */
+internal class CausalFrameBuffer {
+    data class SelectedFrame(
+        val jpegB64: String,
+        val capturedAtMs: Long,
+        val unchangedAfterAction: Boolean,
+    )
+
+    private val lock = Any()
+    private var latestJpegB64: String? = null
+    private var latestGrayFrame: GrayFrame? = null
+    private var latestFrameTimeMs: Long = 0L
+    private var minValidFrameTimeMs: Long = 0L
+    private var causalMinFrameTimeMs: Long = 0L
+
+    fun onFrame(jpegB64: String, grayFrame: GrayFrame?, frameCapturedAtMs: Long): Boolean {
+        synchronized(lock) {
+            if (frameCapturedAtMs > minValidFrameTimeMs) {
+                latestJpegB64 = jpegB64
+                latestGrayFrame = grayFrame
+                latestFrameTimeMs = frameCapturedAtMs
+                return true
+            }
+            return false
+        }
+    }
+
+    fun clearAll(nowMs: Long = System.currentTimeMillis()) {
+        synchronized(lock) {
+            latestJpegB64 = null
+            latestGrayFrame = null
+            latestFrameTimeMs = 0L
+            minValidFrameTimeMs = max(minValidFrameTimeMs, nowMs)
+        }
+    }
+
+    fun invalidateHardAtOrBefore(cutoffMs: Long) {
+        if (cutoffMs <= 0L) return
+        synchronized(lock) {
+            if (cutoffMs > minValidFrameTimeMs) {
+                minValidFrameTimeMs = cutoffMs
+            }
+            if (latestFrameTimeMs <= minValidFrameTimeMs) {
+                latestJpegB64 = null
+                latestGrayFrame = null
+                latestFrameTimeMs = 0L
+            }
+        }
+    }
+
+    fun advanceCausalCutoff(cutoffMs: Long) {
+        if (cutoffMs <= 0L) return
+        synchronized(lock) {
+            if (cutoffMs > causalMinFrameTimeMs) {
+                causalMinFrameTimeMs = cutoffMs
+            }
+        }
+    }
+
+    fun reset() {
+        synchronized(lock) {
+            latestJpegB64 = null
+            latestGrayFrame = null
+            latestFrameTimeMs = 0L
+            minValidFrameTimeMs = 0L
+            causalMinFrameTimeMs = 0L
+        }
+    }
+
+    fun effectiveFreshMinTime(explicitMinFrameTimeMs: Long): Long = synchronized(lock) {
+        max(explicitMinFrameTimeMs, causalMinFrameTimeMs)
+    }
+
+    fun tryGetStrictlyFresh(requiredMinTimeMs: Long): SelectedFrame? = synchronized(lock) {
+        val b64 = latestJpegB64 ?: return null
+        if (latestFrameTimeMs > minValidFrameTimeMs && latestFrameTimeMs >= requiredMinTimeMs) {
+            SelectedFrame(b64, latestFrameTimeMs, unchangedAfterAction = false)
+        } else {
+            null
+        }
+    }
+
+    fun tryGetValidFallback(hadCausalWait: Boolean): SelectedFrame? = synchronized(lock) {
+        val b64 = latestJpegB64 ?: return null
+        if (latestFrameTimeMs > minValidFrameTimeMs) {
+            SelectedFrame(b64, latestFrameTimeMs, unchangedAfterAction = hadCausalWait)
+        } else {
+            null
+        }
+    }
+
+    fun getValidGrayFrame(): GrayFrame? = synchronized(lock) {
+        if (latestFrameTimeMs > minValidFrameTimeMs) latestGrayFrame else null
+    }
+}
+
 class ScreenCaptureManager(private val context: Context) {
+    companion object {
+        @Volatile
+        internal var activeInstance: ScreenCaptureManager? = null
+    }
+
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
@@ -30,15 +135,12 @@ class ScreenCaptureManager(private val context: Context) {
     private var captureW = 720
     private var captureH = 1280
 
-    private val frameLock = Any()
-    @Volatile
-    private var latestJpegB64: String? = null
-    @Volatile
-    private var latestFrameTimeMs: Long = 0L
-    @Volatile
-    private var minValidFrameTimeMs: Long = 0L
+    private val frameBuffer = CausalFrameBuffer()
     @Volatile
     private var consecutiveBlackFrames: Int = 0
+    private val causalListener: (Long) -> Unit = { cutoffMs ->
+        frameBuffer.advanceCausalCutoff(cutoffMs)
+    }
 
     fun isActive(): Boolean = projection != null && virtualDisplay != null
 
@@ -89,6 +191,8 @@ class ScreenCaptureManager(private val context: Context) {
             null,
             h
         )
+        activeInstance = this
+        CausalFrameGate.registerListener(causalListener)
         AgentRuntime.log("CAP", "后台截屏已就绪 (${captureW}x${captureH}, 自动过滤黑屏帧)")
     }
 
@@ -122,17 +226,16 @@ class ScreenCaptureManager(private val context: Context) {
             }
             consecutiveBlackFrames = 0
 
+            val grayFrame = runCatching {
+                GrayFrame.fromBitmap(bmp, capturedAtMs = frameCapturedAtMs)
+            }.getOrNull()
+
             val baos = ByteArrayOutputStream()
             bmp.compress(Bitmap.CompressFormat.JPEG, 72, baos)
             bmp.recycle()
 
             val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-            synchronized(frameLock) {
-                if (frameCapturedAtMs > minValidFrameTimeMs) {
-                    latestJpegB64 = b64
-                    latestFrameTimeMs = frameCapturedAtMs
-                }
-            }
+            frameBuffer.onFrame(b64, grayFrame, frameCapturedAtMs)
         } catch (_: Throwable) {
             // Ignore transient surface resize frames
         } finally {
@@ -163,45 +266,36 @@ class ScreenCaptureManager(private val context: Context) {
     }
 
     fun clearCachedFrame() {
-        synchronized(frameLock) {
-            latestJpegB64 = null
-            latestFrameTimeMs = 0L
-            minValidFrameTimeMs = max(minValidFrameTimeMs, System.currentTimeMillis())
-        }
+        frameBuffer.clearAll(System.currentTimeMillis())
     }
 
     fun invalidateFramesAtOrBefore(cutoffMs: Long) {
-        if (cutoffMs <= 0L) return
-        synchronized(frameLock) {
-            if (cutoffMs > minValidFrameTimeMs) {
-                minValidFrameTimeMs = cutoffMs
-            }
-            if (latestFrameTimeMs <= minValidFrameTimeMs) {
-                latestJpegB64 = null
-                latestFrameTimeMs = 0L
-            }
-        }
+        frameBuffer.invalidateHardAtOrBefore(cutoffMs)
     }
 
+    fun advanceCausalActionCutoff(cutoffMs: Long) {
+        frameBuffer.advanceCausalCutoff(cutoffMs)
+    }
+
+    fun latestGrayFrame(): GrayFrame? = if (isActive()) frameBuffer.getValidGrayFrame() else null
+
     suspend fun captureJpegBase64(minFrameTimeMs: Long = 0L): String? {
-        if (minFrameTimeMs > 0L) {
+        return captureFrameInternal(minFrameTimeMs)?.jpegB64
+    }
+
+    private suspend fun captureFrameInternal(minFrameTimeMs: Long): CausalFrameBuffer.SelectedFrame? {
+        val effectiveMin = frameBuffer.effectiveFreshMinTime(minFrameTimeMs)
+        if (effectiveMin > 0L) {
             repeat(8) {
-                val fresh = synchronized(frameLock) {
-                    if (latestFrameTimeMs >= minFrameTimeMs && latestFrameTimeMs > minValidFrameTimeMs) latestJpegB64 else null
-                }
-                if (fresh != null) {
-                    return fresh
-                }
+                frameBuffer.tryGetStrictlyFresh(effectiveMin)?.let { return it }
                 delay(45)
             }
+            // If screen stayed visually static (VirtualDisplay emitted no new buffer), fall back to
+            // valid non-blocked frame with unchanged flag instead of stalling 1.5s and returning null.
+            frameBuffer.tryGetValidFallback(hadCausalWait = true)?.let { return it }
         }
         repeat(30) {
-            val cached = synchronized(frameLock) {
-                if (latestFrameTimeMs > minValidFrameTimeMs) latestJpegB64 else null
-            }
-            if (cached != null) {
-                return cached
-            }
+            frameBuffer.tryGetValidFallback(hadCausalWait = effectiveMin > 0L)?.let { return it }
             delay(50)
         }
         return null
@@ -211,22 +305,24 @@ class ScreenCaptureManager(private val context: Context) {
         if (!isActive()) {
             return com.touchlink.android.a11y.ScreenshotCaptureResult(null, "media_projection_inactive", false)
         }
-        val b64 = captureJpegBase64(minFrameTimeMs = minFrameTimeMs)
-        val blocked = b64 == null && consecutiveBlackFrames >= 3
+        val selected = captureFrameInternal(minFrameTimeMs = minFrameTimeMs)
+        val blocked = selected == null && consecutiveBlackFrames >= 3
         return com.touchlink.android.a11y.ScreenshotCaptureResult(
-            jpegBase64 = b64,
+            jpegBase64 = selected?.jpegB64,
             source = "media_projection",
             blocked = blocked,
+            capturedAtMs = selected?.capturedAtMs ?: 0L,
+            frameUnchangedAfterAction = selected?.unchangedAfterAction ?: false,
         )
     }
 
     fun stop() {
-        synchronized(frameLock) {
-            latestJpegB64 = null
-            latestFrameTimeMs = 0L
-            minValidFrameTimeMs = 0L
-            consecutiveBlackFrames = 0
+        CausalFrameGate.unregisterListener(causalListener)
+        if (activeInstance === this) {
+            activeInstance = null
         }
+        frameBuffer.reset()
+        consecutiveBlackFrames = 0
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { imageReader?.setOnImageAvailableListener(null, null) }
