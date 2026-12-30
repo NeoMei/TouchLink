@@ -667,7 +667,9 @@ class HybridActionRouter internal constructor(
 
             // Lack of accessibility events is not evidence of non-delivery.
             val changed = bridge.eventsSince(beforeActionTs).isNotEmpty() ||
-                bridge.captureUiTree(maxNodes = 90, updateCache = false)?.treeHash != beforeHash
+                bridge.captureUiTree(maxNodes = 90, updateCache = false)?.let { after ->
+                    after.nodes.isNotEmpty() && after.treeHash.isNotBlank() && after.treeHash != beforeHash
+                } == true
             if (changed) return l2Result
             return (verifyGuard() ?: l2Result).afterDispatch()
         }

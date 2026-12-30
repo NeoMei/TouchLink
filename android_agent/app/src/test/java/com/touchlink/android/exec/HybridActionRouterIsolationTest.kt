@@ -115,7 +115,7 @@ class HybridActionRouterIsolationTest {
         var onDispatchTap: (() -> Boolean)? = null
         var onDispatchTrajectory: (() -> Boolean)? = null
         var onWaitForUiSettled: (suspend () -> Unit)? = null
-        var onCaptureUiTree: (() -> UiTreeSnapshot)? = null
+        var onCaptureUiTree: (() -> UiTreeSnapshot?)? = null
         var eventsToReturn: List<String> = emptyList()
 
         fun totalDispatches(): Int {
@@ -192,7 +192,8 @@ class HybridActionRouterIsolationTest {
 
         override fun captureUiTree(maxNodes: Int, updateCache: Boolean): UiTreeSnapshot? {
             uiTreeCalls++
-            return onCaptureUiTree?.invoke() ?: UiTreeSnapshot(
+            onCaptureUiTree?.let { return it() }
+            return UiTreeSnapshot(
                 tsMs = 1000L,
                 pkg = pkg,
                 activity = ".ui.LauncherUI",
@@ -1572,6 +1573,35 @@ class HybridActionRouterIsolationTest {
             assertEquals("TEXT_DROP_STOPPED", result.errorCode)
             assertEquals(listOf("tea"), field.dropped)
             assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+        }
+    }
+
+    @Test
+    fun missingPostTapTreeDoesNotProveChangeOrAllowReplay() = runBlocking {
+        val h = createHarness(verifyPrimary = true)
+        h.a11yBridge.matchedNode = FakeA11yNode().apply { onClickUpTree = { true } }
+        h.a11yBridge.onWaitForUiSettled = { h.a11yBridge.onCaptureUiTree = { null } }
+        val result = h.router.execute(
+            JSONObject().put("type", "click_node").put("selector", JSONObject().put("text", "fixture")),
+            ExecPolicy(verifyChange = true, humanize = HumanizeMode.NATURAL, jitterMinMs = 0L, jitterMaxMs = 0L),
+        )
+        assertEquals("dispatched_unverified", result.effectiveDeliveryState())
+        assertEquals("unsafe", result.effectiveRetryDisposition())
+        assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+    }
+
+    @Test
+    fun rawHardwareCommandsRequireBooleanAcknowledgement() = runBlocking {
+        for (type in listOf("esp_text", "esp_key", "press_key", "esp_media", "global_action")) {
+            val h = sandbox()
+            for (ack in listOf("bad", "{}", """{"ok": false}""", """{"ok":"true"}""")) {
+                h.esp32Bridge.onSendCommand = { ack }
+                val result = h.esp32Executor.execute(JSONObject().put("type", type).put("text", "fixture"))
+                assertFalse(type, result.ok)
+                assertEquals("dispatched_unverified", result.effectiveDeliveryState())
+                assertEquals("unsafe", result.effectiveRetryDisposition())
+            }
+            assertEquals(type, 4, h.esp32Bridge.sentCommands.size)
         }
     }
 

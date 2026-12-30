@@ -407,7 +407,7 @@ class Esp32Executor internal constructor(
                     )
                 }
                 val ack = sendOnce(cmd, timeoutMs = 6000L)
-                val ok = ack != null && !ack.contains("\"ok\":false")
+                val ok = parseAckOk(ack)
                 ExecResult(ok, "esp32", fallbackReason, "esp_text(len=${s.length})", System.currentTimeMillis() - t0)
             }
             "esp_key" -> {
@@ -429,7 +429,7 @@ class Esp32Executor internal constructor(
                     }
                 }
                 val ack = sendOnce(cmd)
-                val ok = ack != null && !ack.contains("\"ok\":false")
+                val ok = parseAckOk(ack)
                 ExecResult(ok, "esp32", fallbackReason, "esp_key($mod,$code)", System.currentTimeMillis() - t0)
             }
             "press_key" -> {
@@ -444,7 +444,7 @@ class Esp32Executor internal constructor(
                 }
                 verifyGuard()?.let { return it }
                 val ack = sendOnce(cmd)
-                val ok = ack != null && !ack.contains("\"ok\":false")
+                val ok = parseAckOk(ack)
                 ExecResult(ok, "esp32", fallbackReason, "esp_press_key($key)", System.currentTimeMillis() - t0)
             }
             "esp_media", "global_action" -> {
@@ -452,7 +452,7 @@ class Esp32Executor internal constructor(
                 val cmd = JSONObject().put("cmd", "media").put("act", act).toString()
                 verifyGuard()?.let { return it }
                 val ack = sendOnce(cmd)
-                val ok = ack != null && !ack.contains("\"ok\":false")
+                val ok = parseAckOk(ack)
                 ExecResult(ok, "esp32", fallbackReason, "esp_media($act)", System.currentTimeMillis() - t0)
             }
             "esp_shortcut" -> {
