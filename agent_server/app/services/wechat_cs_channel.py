@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import func, inspect, select, text, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import attributes as orm_attributes
 
@@ -2014,16 +2015,17 @@ async def execute_idempotent_outbound_send(
         }
 
     # 1. Idempotency check + pre-send DB validation
+    sub_id = sub.id
     async with db.session_factory() as session:
-        existing = (
-            await session.execute(
+        async def _existing_reply() -> dict[str, Any] | None:
+            existing = await session.scalar(
                 select(WeChatCsOutboundMessage).where(
-                    WeChatCsOutboundMessage.subscription_id == sub.id,
+                    WeChatCsOutboundMessage.subscription_id == sub_id,
                     WeChatCsOutboundMessage.client_request_id == req_id,
-                ).limit(1)
+                )
             )
-        ).scalar_one_or_none()
-        if existing is not None:
+            if existing is None:
+                return None
             return {
                 "ok": existing.status in ("accepted", "ui_displayed"),
                 "idempotent_replay": True,
@@ -2031,6 +2033,22 @@ async def execute_idempotent_outbound_send(
                 "error_detail": existing.error_detail or "",
                 "outbound": serialize_outbound_message(existing),
             }
+
+        async def _commit_or_replay() -> dict[str, Any] | None:
+            try:
+                await session.commit()
+            except IntegrityError:
+                # Rollback expires ORM state. Only replay a persisted winner for this exact key.
+                await session.rollback()
+                winner = await _existing_reply()
+                if winner is None:
+                    raise
+                return winner
+            return None
+
+        replay = await _existing_reply()
+        if replay is not None:
+            return replay
 
         db_sub = await session.get(ServiceSubscription, sub.id)
         if db_sub is None:
@@ -2116,7 +2134,7 @@ async def execute_idempotent_outbound_send(
         cur_takeover_ver = int(cust.takeover_version or 0) if cust is not None else 0
         cur_inbound_seq = int(cust.last_inbound_seq or 0) if cust is not None else 0
 
-        def _make_rejected_row(status: str, err_code: str, err_detail: str) -> WeChatCsOutboundMessage:
+        async def _reject(status: str, err_code: str, err_detail: str) -> dict[str, Any]:
             now = utcnow()
             disp_name = cname or clean_ref or clean_stable_arg or clean_cid_arg
             row = WeChatCsOutboundMessage(
@@ -2159,22 +2177,23 @@ async def execute_idempotent_outbound_send(
                 status="skipped_takeover" if status == "cancelled_takeover" else ("cancelled_stale" if status == "cancelled_stale" else "failed"),
                 client_request_id=req_id,
             )
-            return row
+            replay = await _commit_or_replay()
+            if replay is not None:
+                return replay
+            return {
+                "ok": False,
+                "idempotent_replay": False,
+                "error_code": err_code,
+                "error_detail": err_detail,
+                "outbound": serialize_outbound_message(row),
+            }
 
         # Pre-send Guard 1: Account & Device validation
         valid_dev, dev_err_code, dev_err_msg = await validate_bound_device_for_sub(
             session, ws_hub, db_sub, require_identity=True
         )
         if not valid_dev:
-            row = _make_rejected_row("failed", dev_err_code, dev_err_msg)
-            await session.commit()
-            return {
-                "ok": False,
-                "idempotent_replay": False,
-                "error_code": dev_err_code,
-                "error_detail": dev_err_msg,
-                "outbound": serialize_outbound_message(row),
-            }
+            return await _reject("failed", dev_err_code, dev_err_msg)
 
         if settings.is_prod and (
             is_simulated_device(dev_row, ws_hub, dev_id_str)
@@ -2184,39 +2203,15 @@ async def execute_idempotent_outbound_send(
             )
         ):
             msg = "生产环境严禁使用模拟设备或模拟身份发送消息"
-            row = _make_rejected_row("failed", "SIMULATED_IDENTITY_FORBIDDEN", msg)
-            await session.commit()
-            return {
-                "ok": False,
-                "idempotent_replay": False,
-                "error_code": "SIMULATED_IDENTITY_FORBIDDEN",
-                "error_detail": msg,
-                "outbound": serialize_outbound_message(row),
-            }
+            return await _reject("failed", "SIMULATED_IDENTITY_FORBIDDEN", msg)
 
         if cust is None or resolve_err_code:
-            row = _make_rejected_row("failed", resolve_err_code or "STABLE_CONTACT_UNVERIFIED", resolve_err_detail or "目标客户未核实")
-            await session.commit()
-            return {
-                "ok": False,
-                "idempotent_replay": False,
-                "error_code": row.error_code,
-                "error_detail": row.error_detail,
-                "outbound": serialize_outbound_message(row),
-            }
+            return await _reject("failed", resolve_err_code or "STABLE_CONTACT_UNVERIFIED", resolve_err_detail or "目标客户未核实")
 
         # Pre-send Guard 2: Binding version check
         if expected_binding_version is not None and int(expected_binding_version) != cur_binding_ver:
             msg = f"绑定版本已变化（请求 v{expected_binding_version} != 当前 v{cur_binding_ver}），发送任务已失效"
-            row = _make_rejected_row("cancelled_stale", "BINDING_VERSION_MISMATCH", msg)
-            await session.commit()
-            return {
-                "ok": False,
-                "idempotent_replay": False,
-                "error_code": "BINDING_VERSION_MISMATCH",
-                "error_detail": msg,
-                "outbound": serialize_outbound_message(row),
-            }
+            return await _reject("cancelled_stale", "BINDING_VERSION_MISMATCH", msg)
 
         # Pre-send Guard 3: Human takeover & version check
         # Ordinary AI / external agents are ALWAYS blocked during human takeover!
@@ -2225,15 +2220,7 @@ async def execute_idempotent_outbound_send(
         if relay_authorization is not None:
             if actor != "human_operator_relay":
                 msg = "仅受授权的人工微信中继路径可携带接管中继凭据发送"
-                row = _make_rejected_row("cancelled_takeover", "RELAY_ACTOR_FORBIDDEN", msg)
-                await session.commit()
-                return {
-                    "ok": False,
-                    "idempotent_replay": False,
-                    "error_code": "RELAY_ACTOR_FORBIDDEN",
-                    "error_detail": msg,
-                    "outbound": serialize_outbound_message(row),
-                }
+                return await _reject("cancelled_takeover", "RELAY_ACTOR_FORBIDDEN", msg)
             from app.services.wechat_operator_relay import verify_operator_relay_send_guard
 
             r_ok, r_code, r_msg, _ = await verify_operator_relay_send_guard(
@@ -2241,50 +2228,18 @@ async def execute_idempotent_outbound_send(
             )
             if not r_ok:
                 rej_status = "cancelled_stale" if r_code in ("STALE_HANDLE", "BINDING_VERSION_MISMATCH", "RELAY_BINDING_MISMATCH", "TAKEOVER_VERSION_MISMATCH", "NOT_IN_TAKEOVER") else "cancelled_takeover"
-                row = _make_rejected_row(rej_status, r_code, r_msg)
-                await session.commit()
-                return {
-                    "ok": False,
-                    "idempotent_replay": False,
-                    "error_code": r_code,
-                    "error_detail": r_msg,
-                    "outbound": serialize_outbound_message(row),
-                }
+                return await _reject(rej_status, r_code, r_msg)
         elif cust.human_takeover:
             msg = f"客户「{cname}」处于人工接管静默期（{cust.takeover_reason or '人工跟进中'}），已取消发送"
-            row = _make_rejected_row("cancelled_takeover", "HUMAN_TAKEOVER", msg)
-            await session.commit()
-            return {
-                "ok": False,
-                "idempotent_replay": False,
-                "error_code": "HUMAN_TAKEOVER",
-                "error_detail": msg,
-                "outbound": serialize_outbound_message(row),
-            }
+            return await _reject("cancelled_takeover", "HUMAN_TAKEOVER", msg)
         if expected_takeover_version is not None and int(expected_takeover_version) != cur_takeover_ver:
             msg = f"会话接管版本已变更（请求 v{expected_takeover_version} != 当前 v{cur_takeover_ver}），请刷新后重试"
-            row = _make_rejected_row("cancelled_takeover", "TAKEOVER_VERSION_MISMATCH", msg)
-            await session.commit()
-            return {
-                "ok": False,
-                "idempotent_replay": False,
-                "error_code": "TAKEOVER_VERSION_MISMATCH",
-                "error_detail": msg,
-                "outbound": serialize_outbound_message(row),
-            }
+            return await _reject("cancelled_takeover", "TAKEOVER_VERSION_MISMATCH", msg)
 
         # Pre-send Guard 4: Stale draft check against newer inbound message
         if expected_last_inbound_seq is not None and cur_inbound_seq > int(expected_last_inbound_seq):
             msg = f"客户发来了更新的消息（最新 seq={cur_inbound_seq} > 预期 {expected_last_inbound_seq}），原回复草稿已失效"
-            row = _make_rejected_row("cancelled_stale", "STALE_DRAFT_NEW_INBOUND", msg)
-            await session.commit()
-            return {
-                "ok": False,
-                "idempotent_replay": False,
-                "error_code": "STALE_DRAFT_NEW_INBOUND",
-                "error_detail": msg,
-                "outbound": serialize_outbound_message(row),
-            }
+            return await _reject("cancelled_stale", "STALE_DRAFT_NEW_INBOUND", msg)
 
         cust_has_verified = bool(cust.stable_contact_verified and (cust.stable_contact_id or "").strip())
         user_requested_stable = bool(eff_target_stable or clean_ref)
@@ -2297,28 +2252,12 @@ async def execute_idempotent_outbound_send(
                 or int(cust.stable_contact_binding_version or 0) != cur_binding_ver
             ):
                 msg = f"客户「{cname}」尚未完成当前绑定的主微信联系人微信号核验，未知状态阻止发出"
-                row = _make_rejected_row("failed", "STABLE_CONTACT_UNVERIFIED", msg)
-                await session.commit()
-                return {
-                    "ok": False,
-                    "idempotent_replay": False,
-                    "error_code": "STABLE_CONTACT_UNVERIFIED",
-                    "error_detail": msg,
-                    "outbound": serialize_outbound_message(row),
-                }
+                return await _reject("failed", "STABLE_CONTACT_UNVERIFIED", msg)
 
         reply_utf16_len = _utf16_unit_len(reply)
         if reply_utf16_len >= _UI_TREE_MAX_UTF16_UNITS:
             msg = "回复过长，手机无法核对全文。请缩短到 239 个汉字以内，部分表情占两个字。未输入或发送。"
-            row = _make_rejected_row("failed", "REPLY_TOO_LONG_UNVERIFIABLE", msg)
-            await session.commit()
-            return {
-                "ok": False,
-                "idempotent_replay": False,
-                "error_code": "REPLY_TOO_LONG_UNVERIFIABLE",
-                "error_detail": msg,
-                "outbound": serialize_outbound_message(row),
-            }
+            return await _reject("failed", "REPLY_TOO_LONG_UNVERIFIABLE", msg)
 
         cust_id = cust.id
         dev_id = db_sub.bound_device_id
@@ -2327,7 +2266,7 @@ async def execute_idempotent_outbound_send(
         eff_expected_inbound_seq = (
             expected_last_inbound_seq
             if expected_last_inbound_seq is not None
-            else int(cust.last_inbound_seq or 0)
+            else cur_inbound_seq
         )
         outbound = WeChatCsOutboundMessage(
             subscription_id=db_sub.id,
@@ -2359,31 +2298,9 @@ async def execute_idempotent_outbound_send(
             },
         )
         session.add(outbound)
-        try:
-            await session.commit()
-        except Exception as exc:
-            from sqlalchemy.exc import IntegrityError
-
-            if not isinstance(exc, IntegrityError):
-                raise
-            await session.rollback()
-            existing_race = (
-                await session.execute(
-                    select(WeChatCsOutboundMessage).where(
-                        WeChatCsOutboundMessage.subscription_id == db_sub.id,
-                        WeChatCsOutboundMessage.client_request_id == req_id,
-                    ).limit(1)
-                )
-            ).scalar_one_or_none()
-            if existing_race is not None:
-                return {
-                    "ok": existing_race.status in ("accepted", "ui_displayed"),
-                    "idempotent_replay": True,
-                    "error_code": existing_race.error_code or "",
-                    "error_detail": existing_race.error_detail or "",
-                    "outbound": serialize_outbound_message(existing_race),
-                }
-            raise
+        replay = await _commit_or_replay()
+        if replay is not None:
+            return replay
         outbound_id = outbound.id
 
     # 2. Prevent colliding with an active official patrol task on the same physical phone
@@ -2598,7 +2515,7 @@ async def execute_idempotent_outbound_send(
                     return False, st, r_code, r_msg
             elif fresh_cust.human_takeover or int(fresh_cust.takeover_version or 0) != cur_takeover_ver:
                 return False, "cancelled_takeover", "HUMAN_TAKEOVER", "执行发送前检测到人工已接管，已中止发送"
-            if expected_last_inbound_seq is not None and int(fresh_cust.last_inbound_seq or 0) > int(expected_last_inbound_seq):
+            if int(fresh_cust.last_inbound_seq or 0) > int(eff_expected_inbound_seq):
                 return False, "cancelled_stale", "STALE_DRAFT_NEW_INBOUND", "执行发送前检测到客户发来新消息，已中止发送"
             return True, "", "", ""
 
