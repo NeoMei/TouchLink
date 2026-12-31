@@ -303,10 +303,11 @@ class Esp32Executor internal constructor(
                             return ExecResult(false, "esp32", detail = "Focus gesture unconfirmed").afterDispatch()
                         }
                     } else {
+                        val (mx, my) = mapForRotation(fx, fy)
                         val tapCmd = JSONObject()
                             .put("cmd", "tap_abs")
-                            .put("x", fx)
-                            .put("y", fy)
+                            .put("x", mx)
+                            .put("y", my)
                             .toString()
                         if (!parseAckOk(sendOnce(tapCmd))) {
                             return ExecResult(false, "esp32", detail = "Focus ACK missing").afterDispatch()

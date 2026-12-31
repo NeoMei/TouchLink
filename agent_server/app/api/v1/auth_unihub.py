@@ -64,23 +64,40 @@ async def _upsert_unihub_user(
     if user is None:
         short = unihub_user_id.replace("-", "")[:10]
         base_username = (email.split("@")[0] if email else f"uh_{short}")[:48]
-        # Guarantee unique username
-        existing_u = (await session.execute(select(User).where(User.username == base_username))).scalar_one_or_none()
-        username = base_username if existing_u is None else f"{base_username}_{short[:4]}"
         tenant_id = await _default_tenant_id(session)
-        user = User(
-            unihub_user_id=unihub_user_id,
-            unihub_account_id=account_id,
-            unihub_access_tier=access_tier or "paid",
-            username=username,
-            display_name=name or username,
-            email=email,
-            phone=phone,
-            role=default_role,
-            tenant_id=tenant_id,
-        )
-        session.add(user)
-        await session.flush()
+        for attempt in range(4):
+            existing_u = (await session.execute(select(User).where(User.username == base_username))).scalar_one_or_none()
+            if attempt == 0 and existing_u is None:
+                username = base_username
+            elif attempt == 0:
+                username = f"{base_username}_{short[:4]}"
+            else:
+                username = f"{base_username[:40]}_{secrets.token_hex(4)}"
+            try:
+                async with session.begin_nested():
+                    user = User(
+                        unihub_user_id=unihub_user_id,
+                        unihub_account_id=account_id,
+                        unihub_access_tier=access_tier or "paid",
+                        username=username,
+                        display_name=name or username,
+                        email=email,
+                        phone=phone,
+                        role=default_role,
+                        tenant_id=tenant_id,
+                    )
+                    session.add(user)
+                    await session.flush()
+                break
+            except IntegrityError:
+                existing_by_uh = (
+                    await session.execute(select(User).where(User.unihub_user_id == unihub_user_id))
+                ).scalar_one_or_none()
+                if existing_by_uh is not None:
+                    user = existing_by_uh
+                    break
+                if attempt == 3:
+                    raise
         await ensure_wallet(session, user.id)
     else:
         if account_id:
@@ -119,7 +136,7 @@ async def _ensure_user_device(
                 dev = candidate
             else:
                 preferred_taken_by_other = True
-    if dev is None:
+    if dev is None and (not preferred_id or preferred_taken_by_other):
         res = await session.execute(
             select(Device).where(Device.owner_user_id == user.id).order_by(Device.created_at.asc()).limit(1)
         )
@@ -278,7 +295,7 @@ async def unihub_web_callback(
         session,
         unihub_user_id=uh_uid,
         email=reg_email,
-        default_role="tenant_ops",
+        default_role="user",
     )
     await session.commit()
     token = _issue_user_jwt(user)
@@ -383,7 +400,7 @@ async def unihub_native_password_login(
         name=uh_sess.name,
         email=uh_sess.email,
         phone=uh_sess.phone,
-        default_role="admin",
+        default_role="user",
     )
     wallet = await ensure_wallet(session, user.id)
     await session.commit()
@@ -476,7 +493,7 @@ async def unihub_native_code_verify(
         name=uh_sess.name,
         email=uh_sess.email,
         phone=uh_sess.phone,
-        default_role="admin",
+        default_role="user",
     )
     wallet = await ensure_wallet(session, user.id)
     await session.commit()

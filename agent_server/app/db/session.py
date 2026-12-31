@@ -16,10 +16,13 @@ from app.db.models import Base
 class DatabaseManager:
     def __init__(self, database_url: str | None = None) -> None:
         self.database_url = database_url or settings.database_url
+        is_sqlite = self.database_url.startswith("sqlite")
+        engine_kwargs: dict[str, object] = {"echo": False, "future": True}
+        if not is_sqlite:
+            engine_kwargs["pool_pre_ping"] = True
         self.engine: AsyncEngine = create_async_engine(
             self.database_url,
-            echo=False,
-            future=True,
+            **engine_kwargs,
         )
         self.session_factory = async_sessionmaker(
             bind=self.engine,
@@ -31,6 +34,8 @@ class DatabaseManager:
         from sqlalchemy import inspect, text
 
         async with self.engine.begin() as conn:
+            if self.database_url.startswith("sqlite") and ":memory:" not in self.database_url:
+                await conn.execute(text("PRAGMA busy_timeout=5000"))
             await conn.run_sync(Base.metadata.create_all)
             # Lightweight idempotent column upgrades for existing local SQLite / Postgres DBs
             additive_columns: dict[str, list[tuple[str, str]]] = {
@@ -155,6 +160,7 @@ class DatabaseManager:
                 from app.db.models import ServiceSubscription, WeChatCsCustomer
 
                 insp = inspect(sync_conn)
+                dialect = sync_conn.dialect.name
                 existing_tables = set(insp.get_table_names())
                 for tbl, cols in additive_columns.items():
                     if tbl not in existing_tables:
@@ -162,12 +168,16 @@ class DatabaseManager:
                     existing_cols = {c["name"] for c in insp.get_columns(tbl)}
                     for col_name, col_ddl in cols:
                         if col_name not in existing_cols:
-                            sync_conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {col_ddl}"))
+                            eff_ddl = (
+                                "TIMESTAMP WITH TIME ZONE"
+                                if dialect == "postgresql" and col_ddl.strip().upper() == "TIMESTAMP"
+                                else col_ddl
+                            )
+                            sync_conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {eff_ddl}"))
 
                 # Migrate legacy single-subscription constraint uq_service_sub_user_code
                 # so one user/enterprise can hold multiple independent WeChat CS instances
                 # without losing existing rows, deadlines, tokens, rules, customers, or logs.
-                dialect = sync_conn.dialect.name
                 if "service_subscriptions" in existing_tables:
                     if dialect == "sqlite":
                         ddl_row = sync_conn.execute(

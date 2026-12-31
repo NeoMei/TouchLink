@@ -955,7 +955,8 @@ class ServerWsClient(
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             val httpInfo = response?.let { " HTTP ${it.code}" }.orEmpty()
-            val stopRetry = (response?.code == 401 || response?.code == 403)
+            // Only permanently stop reconnecting on explicit 401 auth rejection; transient proxy/WAF 403 must back off and retry.
+            val stopRetry = (response?.code == 401)
             handleDisconnected("${t.message ?: "network error"}$httpInfo", authRejected = stopRetry, deadSocket = webSocket)
         }
     }
@@ -1084,7 +1085,8 @@ class ServerWsClient(
         synchronized(connectLock) {
             if (webSocket !== ws) return
             heartbeatJob?.cancel()
-            lastInboundAtMs = SystemClock.elapsedRealtime()
+            val openedAtMs = SystemClock.elapsedRealtime()
+            lastInboundAtMs = openedAtMs
             heartbeatJob = scope.launch {
                 while (isActive) {
                     val stillAlive = synchronized(connectLock) { ws === webSocket }
@@ -1092,7 +1094,14 @@ class ServerWsClient(
                     delay(15_000L)
                     val aliveAfterWait = synchronized(connectLock) { ws === webSocket }
                     if (!aliveAfterWait) break
-                    val sinceInbound = SystemClock.elapsedRealtime() - lastInboundAtMs
+                    val nowEl = SystemClock.elapsedRealtime()
+                    // Guard against zombie CONNECTED (never REGISTERED) sessions if device.register response was dropped.
+                    if (AgentRuntime.wsState.value != WsConnState.REGISTERED && nowEl - openedAtMs >= 25_000L) {
+                        AgentRuntime.log("WS", "设备注册超时未完成，主动重建连接")
+                        handleDisconnected("device.register acknowledgment timeout", deadSocket = webSocket)
+                        break
+                    }
+                    val sinceInbound = nowEl - lastInboundAtMs
                     if (sinceInbound > 95_000L) {
                         AgentRuntime.log("WS", "超过 ${sinceInbound}ms 未收到服务端任何消息，主动重建连接")
                         handleDisconnected("application heartbeat watchdog timeout (${sinceInbound}ms)", deadSocket = webSocket)
@@ -1104,7 +1113,11 @@ class ServerWsClient(
                         handleDisconnected("device settings changed", deadSocket = webSocket)
                         break
                     }
-                    if (!sendHeartbeatFrame(webSocket, connectionId, includeAppUsage = true)) break
+                    if (!sendHeartbeatFrame(webSocket, connectionId, includeAppUsage = true)) {
+                        AgentRuntime.log("WS", "心跳帧发送失败，主动重建连接")
+                        handleDisconnected("heartbeat send returned false", deadSocket = webSocket)
+                        break
+                    }
                 }
             }
         }

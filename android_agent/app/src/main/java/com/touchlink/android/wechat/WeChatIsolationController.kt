@@ -100,7 +100,9 @@ object WeChatIsolationController {
         scopedContinuityInvalidationListener?.invoke(notice.code, notice.reasonZh)
     }
 
-    fun isPrepareFlowActive(): Boolean = prepareFlowActive
+    private var prepareFlowDepth: Int = 0
+
+    fun isPrepareFlowActive(): Boolean = synchronized(managedLock) { prepareFlowActive }
 
     fun currentSessionEpoch(): Long = synchronized(managedLock) { liveSessionEpoch }
 
@@ -109,16 +111,23 @@ object WeChatIsolationController {
     fun isManuallyStoppedSince(seq: Long): Boolean = synchronized(managedLock) { manualStopSeq != seq }
 
     fun setPrepareFlowActive(active: Boolean) = synchronized(managedLock) {
-        prepareFlowActive = active
-        if (!active) {
-            prepareResumeOnly = false
-            engine.revokePrepareWindowTransition()
-            programmaticSearchTracker.clear()
+        if (active) {
+            prepareFlowDepth++
+            prepareFlowActive = true
+        } else {
+            if (prepareFlowDepth > 0) prepareFlowDepth--
+            if (prepareFlowDepth == 0) {
+                prepareFlowActive = false
+                prepareResumeOnly = false
+                engine.revokePrepareWindowTransition()
+                programmaticSearchTracker.clear()
+            }
         }
     }
 
     fun finishControlledPrepareSwitch(succeeded: Boolean) {
         synchronized(managedLock) {
+            prepareFlowDepth = 0
             prepareFlowActive = false
             prepareResumeOnly = false
             engine.revokePrepareWindowTransition()

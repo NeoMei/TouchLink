@@ -203,6 +203,26 @@ class UniHubClient:
             params["ref"] = ref.strip()
         return f"{self.origin}/handoff?{urlencode(params)}"
 
+    async def _send_json(
+        self,
+        client: httpx.AsyncClient,
+        method: str,
+        url: str,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        try:
+            if method == "GET":
+                resp = await client.get(url, **kwargs)
+            elif method == "POST":
+                resp = await client.post(url, **kwargs)
+            else:
+                resp = await client.request(method, url, **kwargs)
+        except httpx.TimeoutException as exc:
+            raise UniHubError(504, "unihub_timeout", "灵指账号服务响应超时，请稍后重试") from exc
+        except httpx.HTTPError as exc:
+            raise UniHubError(502, "unihub_unreachable", "灵指账号服务暂时不可达，请稍后重试") from exc
+        return self._parse_json_response(resp)
+
     async def exchange_web_code(self, code: str, redirect_uri: str | None = None) -> dict[str, Any]:
         if not self.is_web_sso_configured:
             raise UniHubError(503, "unihub_not_configured", "灵指网页授权登录暂未就绪")
@@ -216,18 +236,22 @@ class UniHubClient:
             "redirectUri": (redirect_uri or settings.unihub_web_callback_url).strip(),
         }
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
-            resp = await client.post(f"{self.origin}/api/apps/login/exchange", headers=headers, json=payload)
-        return self._parse_json_response(resp)
+            return await self._send_json(
+                client, "POST", f"{self.origin}/api/apps/login/exchange", headers=headers, json=payload
+            )
 
     async def get_device_session(self, device_bearer: str) -> UniHubDeviceSession:
         if not self.is_configured:
             raise UniHubError(503, "unihub_not_configured", "灵指账号服务暂未就绪，请联系管理员")
         headers = {"Authorization": f"Bearer {device_bearer.strip()}"}
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
-            resp = await client.get(
-                f"{self.origin}/api/device/session", headers=headers, params={"appId": self.app_id},
+            data = await self._send_json(
+                client,
+                "GET",
+                f"{self.origin}/api/device/session",
+                headers=headers,
+                params={"appId": self.app_id},
             )
-        data = self._parse_json_response(resp)
         if data.get("appId") != self.app_id:
             raise UniHubError(403, "invalid_app", "请使用 TouchLink 重新登录")
         user = data.get("user") if isinstance(data.get("user"), dict) else {}
@@ -255,8 +279,7 @@ class UniHubClient:
             raise UniHubError(503, "unihub_not_configured", "灵指账号服务暂未就绪，请联系管理员")
         headers = {"Authorization": f"Bearer {device_bearer.strip()}"}
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
-            resp = await client.get(f"{self.origin}/api/device/store", headers=headers)
-        return self._parse_json_response(resp)
+            return await self._send_json(client, "GET", f"{self.origin}/api/device/store", headers=headers)
 
     async def create_device_topup(
         self,
@@ -278,16 +301,18 @@ class UniHubClient:
             "idempotencyKey": idempotency_key,
         }
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
-            resp = await client.post(f"{self.origin}/api/device/topups", headers=headers, json=payload)
-        return self._parse_json_response(resp)
+            return await self._send_json(
+                client, "POST", f"{self.origin}/api/device/topups", headers=headers, json=payload
+            )
 
     async def get_device_topup(self, *, device_bearer: str, topup_id: str) -> dict[str, Any]:
         if not self.is_configured:
             raise UniHubError(503, "unihub_not_configured", "灵指账号服务暂未就绪，请联系管理员")
         headers = {"Authorization": f"Bearer {device_bearer.strip()}"}
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
-            resp = await client.get(f"{self.origin}/api/device/topups/{topup_id}", headers=headers)
-        return self._parse_json_response(resp)
+            return await self._send_json(
+                client, "GET", f"{self.origin}/api/device/topups/{topup_id}", headers=headers
+            )
 
     async def native_password_login(
         self,
@@ -305,8 +330,7 @@ class UniHubClient:
             "password": password,
         }
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
-            resp = await client.post(f"{self.origin}/api/device/native/login", json=payload)
-            data = self._parse_json_response(resp)
+            data = await self._send_json(client, "POST", f"{self.origin}/api/device/native/login", json=payload)
             if data.get("status") == "account_required":
                 accounts = data.get("accounts") or []
                 picked = ""
@@ -316,7 +340,9 @@ class UniHubClient:
                         break
                 if not picked and accounts and isinstance(accounts[0], dict):
                     picked = str(accounts[0].get("id") or "")
-                auth_resp = await client.post(
+                return await self._send_json(
+                    client,
+                    "POST",
                     f"{self.origin}/api/device/native/authorize",
                     json={
                         "appId": self.app_id,
@@ -325,18 +351,18 @@ class UniHubClient:
                         "shareProfile": True,
                     },
                 )
-                return self._parse_json_response(auth_resp)
             return data
 
     async def native_get_methods(self) -> dict[str, Any]:
         if not self.is_configured:
             raise UniHubError(503, "unihub_not_configured", "灵指账号服务暂未就绪，请联系管理员")
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
-            resp = await client.get(
+            return await self._send_json(
+                client,
+                "GET",
                 f"{self.origin}/api/device/native/methods",
                 params={"appId": self.app_id},
             )
-        return self._parse_json_response(resp)
 
     async def native_send_code(
         self,
@@ -348,7 +374,9 @@ class UniHubClient:
         if not self.is_configured:
             raise UniHubError(503, "unihub_not_configured", "灵指账号服务暂未就绪，请联系管理员")
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
-            resp = await client.post(
+            return await self._send_json(
+                client,
+                "POST",
                 f"{self.origin}/api/device/native/code/send",
                 json={
                     "appId": self.app_id,
@@ -357,7 +385,6 @@ class UniHubClient:
                     "identifier": identifier.strip(),
                 },
             )
-        return self._parse_json_response(resp)
 
     async def native_resend_code(
         self,
@@ -367,14 +394,15 @@ class UniHubClient:
         if not self.is_configured:
             raise UniHubError(503, "unihub_not_configured", "灵指账号服务暂未就绪，请联系管理员")
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
-            resp = await client.post(
+            return await self._send_json(
+                client,
+                "POST",
                 f"{self.origin}/api/device/native/code/resend",
                 json={
                     "appId": self.app_id,
                     "verificationId": verification_id.strip(),
                 },
             )
-        return self._parse_json_response(resp)
 
     async def native_verify_code(
         self,
@@ -393,8 +421,7 @@ class UniHubClient:
         if password:
             body["password"] = password
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
-            resp = await client.post(f"{self.origin}/api/device/native/code/verify", json=body)
-            data = self._parse_json_response(resp)
+            data = await self._send_json(client, "POST", f"{self.origin}/api/device/native/code/verify", json=body)
             if data.get("status") == "account_required":
                 accounts = data.get("accounts") or []
                 picked = ""
@@ -404,7 +431,9 @@ class UniHubClient:
                         break
                 if not picked and accounts and isinstance(accounts[0], dict):
                     picked = str(accounts[0].get("id") or "")
-                auth_resp = await client.post(
+                return await self._send_json(
+                    client,
+                    "POST",
                     f"{self.origin}/api/device/native/authorize",
                     json={
                         "appId": self.app_id,
@@ -413,7 +442,6 @@ class UniHubClient:
                         "shareProfile": True,
                     },
                 )
-                return self._parse_json_response(auth_resp)
             return data
 
     @staticmethod

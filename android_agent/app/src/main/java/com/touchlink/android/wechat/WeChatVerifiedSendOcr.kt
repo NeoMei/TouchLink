@@ -58,6 +58,16 @@ internal object WeChatVerifiedSendOcr {
         "可按住转文字", "按住转文字", "发送消息", "输入消息", "说点什么", "发消息",
     )
 
+    private val VOICE_MODE_PHRASES = listOf(
+        "按住说话", "HoldtoTalk",
+    )
+
+    internal fun isVoiceModeInputText(raw: String): Boolean {
+        val compact = raw.filterNot { it.isWhitespace() }
+        if (compact.isEmpty()) return false
+        return VOICE_MODE_PHRASES.any { compact.equals(it, ignoreCase = true) }
+    }
+
     private val BLOCKED_SCREEN_KEYWORDS = listOf(
         "选择分身", "应用分身", "微信分身", "多开", "双开", "切换帐号", "切换账号",
         "登录密码", "验证码登录", "紧急联系人", "账号找回", "登录设备",
@@ -673,7 +683,7 @@ internal object WeChatVerifiedSendOcr {
         val yPad = ((inputBox[3] - inputBox[1]) * 0.35f).toInt()
         val sy1 = (inputBox[1] - yPad).coerceAtLeast(0)
         val sy2 = (inputBox[3] + yPad).coerceAtMost(h - 1)
-        if (rightStartX < sy2 && sy2 > sy1 && w - rightStartX > 20) {
+        if (rightStartX < w && sy2 > sy1 && w - rightStartX > 20) {
             val greenRect = findGreenButtonRect(bmp, rightStartX, sy1, w, sy2)
             if (greenRect != null) {
                 val sendLabelHit = bottomLines.any { b ->
@@ -911,7 +921,9 @@ internal object WeChatVerifiedSendOcr {
                         for (j in 0 until flags.length()) if (flags.optString(j) == "showing_hint") isHint = true
                     }
                     if (!isHint && n.optString("text", "").isNotEmpty()) {
-                        return fail("CUSTOMER_INPUT_DRAFT_PRESENT", "当前聊天输入框已有未发送草稿，已中止发送以避免覆盖或误发原草稿")
+                        if (!isVoiceModeInputText(n.optString("text", ""))) {
+                            return fail("CUSTOMER_INPUT_DRAFT_PRESENT", "当前聊天输入框已有未发送草稿，已中止发送以避免覆盖或误发原草稿")
+                        }
                     }
                 }
             }
@@ -1015,7 +1027,7 @@ internal object WeChatVerifiedSendOcr {
                 null
             }
         }
-        val preScan = if (cachedPreInput != null) {
+        var preScan = if (cachedPreInput != null) {
             logDiag("set_text fast-path: reusing fresh pre-input snapshot cache")
             cachedPreInput
         } else {
@@ -1030,6 +1042,36 @@ internal object WeChatVerifiedSendOcr {
                 detail = "pre set_text scan failed: " + (preScan?.reason ?: "null"),
             )
         }
+        if (preScan.inputText.isNotEmpty() && isVoiceModeInputText(preScan.inputText)) {
+            val vBox = preScan.inputGeometry.boxNorm
+            val toggleX = (vBox[0] - 65).coerceIn(32, 110)
+            val toggleY = (vBox[1] + vBox[3]) / 2
+            logDiag("WeChat input bar in voice mode ('按住说话'); tapping left keyboard toggle at ($toggleX,$toggleY)")
+            svc.dispatchNormTap(toggleX, toggleY, durationMs = 70L)
+            delay(500L)
+            if (svc.inspectImeVisibleForReconcile()) {
+                svc.performGlobalNamedAction("back")
+                delay(350L)
+            }
+            val rescanned = captureSingleWindow(svc, overlayGate, winId, allowIme = false) { bmp ->
+                scanBitmap(bmp, preContact.displayTitle, includeBubbles = false, includeMessageBubbles = false)
+            }
+            if (rescanned == null || !rescanned.ok || rescanned.inputGeometry == null) {
+                return ExecResult(
+                    false, "ocr_verified",
+                    errorCode = "VOICE_INPUT_MODE_ACTIVE",
+                    detail = "WeChat chat is in voice mode and failed to switch back to text input",
+                )
+            }
+            preScan = rescanned
+            if (preScan.inputText.isNotEmpty() && isVoiceModeInputText(preScan.inputText)) {
+                return ExecResult(
+                    false, "ocr_verified",
+                    errorCode = "VOICE_INPUT_MODE_ACTIVE",
+                    detail = "WeChat chat remained in voice mode ('按住说话') after keyboard toggle",
+                )
+            }
+        }
         if (preScan.inputText.isNotEmpty()) {
             return ExecResult(
                 false, "ocr_verified",
@@ -1038,7 +1080,7 @@ internal object WeChatVerifiedSendOcr {
             )
         }
 
-        val box = preScan.inputGeometry.boxNorm
+        val box = preScan.inputGeometry!!.boxNorm
         val tapX = (box[0] + box[2]) / 2
         val tapY = (box[1] + box[3]) / 2
         WeChatIsolationController.setPrepareFlowActive(true)
@@ -1129,6 +1171,7 @@ internal object WeChatVerifiedSendOcr {
                     expectedServerVerificationId = preContact.serverVerificationId,
                     expectedText = text,
                     nowMs = nowMsProvider(),
+                    refocusBoxNorm = box,
                 )
                 return ExecResult(
                     false, "ocr_verified",
@@ -1471,8 +1514,11 @@ internal object WeChatVerifiedSendOcr {
         AgentAccessibilityService.FocusedInputCheck.EXACT_MATCH -> ocrInputText.isNotEmpty()
         AgentAccessibilityService.FocusedInputCheck.UNAVAILABLE ->
             // Hiding IME via BACK on Android/ColorOS ends currentInputStarted (UNAVAILABLE); rely on fresh OCR
-            // only after this commit was proven by surrounding text.
-            surroundProvenAtCommit && VerifiedSendOcrPolicy.inputTextSufficientlyMatches(ocrInputText, expectedText)
+            // only after this commit was proven by surrounding text. Allow scrolled suffix match for long/multi-line replies.
+            surroundProvenAtCommit && (
+                VerifiedSendOcrPolicy.inputTextSufficientlyMatches(ocrInputText, expectedText) ||
+                    VerifiedSendOcrPolicy.scrolledMultiLineSuffixMatches(ocrInputText, expectedText)
+            )
     }
 
     /**
@@ -1498,16 +1544,34 @@ internal object WeChatVerifiedSendOcr {
         expectedServerVerificationId: String,
         expectedText: String,
         nowMs: Long,
+        refocusBoxNorm: IntArray? = null,
     ): Boolean {
         if (expectedWinId <= 0 || expectedText.isBlank() || expectedServerVerificationId.isBlank()) return false
         val original = WeChatIsolationController.engine.getActiveVerifiedContact(nowMs) ?: return false
         if (original.windowId != expectedWinId || original.stableContactId != expectedStableContactId ||
             original.serverVerificationId != expectedServerVerificationId
         ) return false
-        return svc.clearFocusedInputAndVerify(expectedText) {
+        val stillOwned: () -> Boolean = {
             !AgentRuntime.devicePaused.value && currentSinglePrimaryWinId(svc) == expectedWinId &&
                 VerifiedSendOcrPolicy.sameSession(original, WeChatIsolationController.engine.getActiveVerifiedContact())
         }
+        if (svc.clearFocusedInputAndVerify(expectedText, stillOwned)) return true
+        // After dismissing IME via BACK, currentInputStarted becomes false; re-tap input box once to reconnect IME
+        // and cleanly delete only our own proven draft so it never blocks subsequent sends.
+        if (refocusBoxNorm != null && refocusBoxNorm.size == 4 && stillOwned()) {
+            val rx = refocusBoxNorm[0] + 70
+            val ry = (refocusBoxNorm[1] + refocusBoxNorm[3]) / 2
+            if (svc.dispatchNormTap(rx, ry, durationMs = 70L)) {
+                delay(650L)
+                val cleared = stillOwned() && svc.clearFocusedInputAndVerify(expectedText, stillOwned)
+                if (stillOwned() && svc.inspectImeVisibleForReconcile()) {
+                    svc.performGlobalNamedAction("back")
+                    delay(400L)
+                }
+                return cleared
+            }
+        }
+        return false
     }
 
     private fun isNearWhite(c: Int): Boolean {
@@ -1627,7 +1691,7 @@ internal object WeChatVerifiedSendOcr {
         val isDarkBox = cornerGray < 90
         var darkPixels = 0
         var darkCols = 0
-        for (x in x1 until x2 step 2) {
+        for (x in x1 until x2) {
             var colDark = 0
             for (y in y1 until y2) {
                 val c = bmp.getPixel(x, y)
@@ -1641,7 +1705,7 @@ internal object WeChatVerifiedSendOcr {
             // Text strokes span at least 3 rows of dark pixels in a column
             if (colDark >= 3) darkCols++
         }
-        if (darkCols < 6 || darkPixels < 30) return ""
+        if (darkCols < 2 || darkPixels < 12) return ""
 
         // OCR crop of text ROI upscaled 2x for best punctuation accuracy
         val ocrLines = recognizeRegion(bmp, x1, y1, x2, y2, scale = 3)

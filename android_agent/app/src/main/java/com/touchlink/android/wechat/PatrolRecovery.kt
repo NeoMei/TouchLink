@@ -126,8 +126,10 @@ internal object PatrolRecovery {
         // Long multi-line older RIGHT_SELF anchor bubbles can have 3+ low-conf OCR typos or a split tail line.
         val normObs = VerifiedSendOcrPolicy.canonicalForCompare(text)
         val normPrev = VerifiedSendOcrPolicy.canonicalForCompare(prev)
+        val prevAtServerCap = prev.codePointCount(0, prev.length) >= 160
+        val tokenRefObs = if (prevAtServerCap && text.length > prev.length) text.take(prev.length) else text
         if (normObs.length >= 24 && normPrev.length >= 24 &&
-            VerifiedSendOcrPolicy.criticalTokens(text) == VerifiedSendOcrPolicy.criticalTokens(prev)
+            VerifiedSendOcrPolicy.criticalTokens(tokenRefObs) == VerifiedSendOcrPolicy.criticalTokens(prev)
         ) {
             val minLen = minOf(normObs.length, normPrev.length)
             val maxDiff = maxOf(2, minLen / 10)
@@ -178,7 +180,7 @@ internal object PatrolRecovery {
         if (nonSystem.size < 2) return "TOO_FEW_ITEMS"
         val last = nonSystem.last()
         if (last.side != right) return "LAST_NOT_RIGHT"
-        if (last.bounds.size != 4 || last.bounds[3] !in 800..895) return "LAST_Y2_OOB"
+        if (last.bounds.size != 4 || last.bounds[3] !in 140..895) return "LAST_Y2_OOB"
         if (!last.hasBubbleContainerProof) return "LAST_NO_CONTAINER"
         if (!last.hasCorroboratedConfidence) return "LAST_NOT_CORROB"
         if (last.msgType != "text") return "LAST_NOT_TEXT"
@@ -232,13 +234,13 @@ internal object PatrolRecovery {
                 ) {
                     return ""
                 }
-                for (span in 1..4) {
+                for (span in 1..6) {
                     val prevIdx = endIdx - span
                     if (prevIdx < 0) break
                     val prevItem = nonSystem[prevIdx]
                     if ((prevItem.side != right && prevItem.side != ambiguous) ||
                         prevItem.bounds.size != 4 || prevTop < 0 ||
-                        prevTop - prevItem.bounds[3] !in 0..40
+                        prevTop - prevItem.bounds[3] !in -8..40
                     ) break
                     if (prevItem.side == right && prevItem.hasBubbleContainerProof) {
                         hasRightBox = true
@@ -359,6 +361,18 @@ internal class ManagedContactReconcileTracker {
 
     @Synchronized
     fun hasUnresolvedVisit(): Boolean = unresolvedVisits.isNotEmpty()
+
+    @Synchronized
+    fun hasUnresolvedVisitFor(stableContactId: String): Boolean =
+        active && stableContactId.trim() in unresolvedVisits
+
+    @Synchronized
+    fun resetAttemptsForContact(stableContactId: String) {
+        val sid = stableContactId.trim()
+        if (!active || sid.isEmpty()) return
+        attemptsById.remove(sid)
+        lastAttemptAtMsById.remove(sid)
+    }
 
     @Synchronized
     fun markReconciled(stableContactId: String) {

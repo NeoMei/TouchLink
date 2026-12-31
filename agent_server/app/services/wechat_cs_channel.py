@@ -2324,6 +2324,11 @@ async def execute_idempotent_outbound_send(
         dev_id = db_sub.bound_device_id
         clone_slot = db_sub.wechat_clone_slot or "primary"
         eff_customer_ref = f"stable:{expected_cust_stable_id}" if (require_verified_contact and expected_cust_stable_id) else ""
+        eff_expected_inbound_seq = (
+            expected_last_inbound_seq
+            if expected_last_inbound_seq is not None
+            else int(cust.last_inbound_seq or 0)
+        )
         outbound = WeChatCsOutboundMessage(
             subscription_id=db_sub.id,
             user_id=db_sub.user_id,
@@ -2335,7 +2340,7 @@ async def execute_idempotent_outbound_send(
             wechat_clone_slot=clone_slot,
             expected_binding_version=cur_binding_ver,
             expected_takeover_version=cur_takeover_ver,
-            expected_last_inbound_seq=expected_last_inbound_seq,
+            expected_last_inbound_seq=eff_expected_inbound_seq,
             reply_text=reply,
             matched_rule_name=matched_rule_name,
             actor=actor,
@@ -2354,7 +2359,31 @@ async def execute_idempotent_outbound_send(
             },
         )
         session.add(outbound)
-        await session.commit()
+        try:
+            await session.commit()
+        except Exception as exc:
+            from sqlalchemy.exc import IntegrityError
+
+            if not isinstance(exc, IntegrityError):
+                raise
+            await session.rollback()
+            existing_race = (
+                await session.execute(
+                    select(WeChatCsOutboundMessage).where(
+                        WeChatCsOutboundMessage.subscription_id == db_sub.id,
+                        WeChatCsOutboundMessage.client_request_id == req_id,
+                    ).limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing_race is not None:
+                return {
+                    "ok": existing_race.status in ("accepted", "ui_displayed"),
+                    "idempotent_replay": True,
+                    "error_code": existing_race.error_code or "",
+                    "error_detail": existing_race.error_detail or "",
+                    "outbound": serialize_outbound_message(existing_race),
+                }
+            raise
         outbound_id = outbound.id
 
     # 2. Prevent colliding with an active official patrol task on the same physical phone

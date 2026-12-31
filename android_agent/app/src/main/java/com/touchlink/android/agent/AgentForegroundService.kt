@@ -938,7 +938,7 @@ class AgentForegroundService : Service() {
                     unreadEvidenceCoordinator.onBindingOrRoundInvalidated()
                 }
                 stopLiveWatchLoop()
-            } else if (intent?.action == Intent.ACTION_USER_PRESENT) {
+            } else if (intent?.action == Intent.ACTION_USER_PRESENT || intent?.action == Intent.ACTION_SCREEN_ON) {
                 val svc = AgentAccessibilityService.instance
                 if (svc != null && svc.isDeviceInteractiveAndUnlocked()) {
                     val pre = svc.evaluateOcrWindowPrecondition()
@@ -954,6 +954,7 @@ class AgentForegroundService : Service() {
                             )
                         }
                     }
+                    autoDutyWakeChannel.trySend(Unit)
                 }
             }
         }
@@ -1409,6 +1410,7 @@ class AgentForegroundService : Service() {
             screenLockReceiver,
             IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
                 addAction(Intent.ACTION_USER_PRESENT)
             }
         )
@@ -1428,7 +1430,18 @@ class AgentForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            val store = SettingsStore(this)
+            val saved = store.load()
+            if (store.isRemoteHostingEnabled() && saved.deviceToken.isNotBlank()) {
+                AgentRuntime.log("AGT", "检测到系统回收后重启服务，自动恢复远程托管")
+                startRemoteHosting()
+                return START_STICKY
+            }
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
             ACTION_START_REMOTE -> startRemoteHosting()
             ACTION_TEST_A11Y_IME_INPUT -> {
                 val txt = intent.getStringExtra("text").orEmpty()
@@ -1574,7 +1587,9 @@ class AgentForegroundService : Service() {
     }
 
     private fun startRemoteHosting() {
-        val settings = SettingsStore(this).load()
+        val store = SettingsStore(this)
+        store.setRemoteHostingEnabled(true)
+        val settings = store.load()
         WeChatIsolationController.syncSettings(settings)
         WeChatIsolationController.refreshSystemProbe(this)
         AgentRuntime.setDevicePaused(false)
@@ -4895,6 +4910,7 @@ class AgentForegroundService : Service() {
                 homeUnreadJumpHopsRemaining = 0
                 if (sameRound() && hit.contact.stableContactId in expectedReconcileIds) {
                     managedReconcileTracker.beginVisit(hit.contact.stableContactId)
+                    managedReconcileTracker.resetAttemptsForContact(hit.contact.stableContactId)
                 }
                 val knownTail = serverTails[hit.contact.stableContactId].orEmpty().trim()
                 if (knownTail.isNotEmpty() && lastCustomerTailAnchor[hit.contact.stableContactId].isNullOrBlank()) {
@@ -5025,9 +5041,12 @@ class AgentForegroundService : Service() {
             } else if (cur - idleAt >= 15_000L && !rpcDispatcher.isBusyOrRecentlyActive(5_500L)) {
                 nonHomeIdleSinceAtMs = 0L
                 WeChatIsolationController.engine.authorizePrepareWindowTransition(frame.windowId)
-                svc.dispatchNormTap(125, 952, durationMs = 70L)
-                delay(650L)
-                WeChatIsolationController.engine.revokePrepareWindowTransition()
+                try {
+                    svc.dispatchNormTap(125, 952, durationMs = 70L)
+                    delay(650L)
+                } finally {
+                    WeChatIsolationController.engine.revokePrepareWindowTransition()
+                }
             }
             return
         }
@@ -5130,7 +5149,8 @@ class AgentForegroundService : Service() {
             if (notification != null && (consumed || !PatrolRecovery.freshWake(now, notification.second))) {
                 recentNotifTextByContact.remove(managerId, notification)
             }
-            if (managerVerifiedClean && sameRound() && directVisitId == activeContact.stableContactId &&
+            if (managerVerifiedClean && sameRound() &&
+                (directVisitId == activeContact.stableContactId || managedReconcileTracker.hasUnresolvedVisitFor(activeContact.stableContactId)) &&
                 WeChatIsolationController.engine.getActiveVerifiedContact()?.verificationId == activeContact.verificationId &&
                 WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId == frame.windowId &&
                 managedReconcileTracker.isActive() &&
@@ -5147,9 +5167,9 @@ class AgentForegroundService : Service() {
                     pushScopedReconcileCleanIfComplete(true, false)
                 }
             }
-            if ((autoEnteredFromPatrol || autoEnteredForReconcile) && !rpcDispatcher.isBusy() && !operatorActionInFlight.get()) {
+            if ((autoEnteredFromPatrol || autoEnteredForReconcile) && !rpcDispatcher.isBusyOrRecentlyActive(5_500L) && !operatorActionInFlight.get() && !svc.inspectImeVisibleForReconcile()) {
                 delay(400L)
-                if (!rpcDispatcher.isBusy() && !operatorActionInFlight.get()) {
+                if (!rpcDispatcher.isBusyOrRecentlyActive(5_500L) && !operatorActionInFlight.get() && !svc.inspectImeVisibleForReconcile()) {
                     WeChatIsolationController.engine.authorizePrepareWindowTransition(frame.windowId)
                     try {
                         svc.performGlobalNamedAction("back")
@@ -5229,12 +5249,12 @@ class AgentForegroundService : Service() {
                     sameWindow = WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId == frame.windowId,
                     online = AgentRuntime.wsState.value == WsConnState.REGISTERED,
                     interrupted = AgentRuntime.devicePaused.value || !svc.isDeviceInteractiveAndUnlocked() ||
-                        rpcDispatcher.isBusy() || WeChatIsolationController.isPrepareFlowActive() || operatorActionInFlight.get(),
+                        rpcDispatcher.isBusyOrRecentlyActive(5_500L) || WeChatIsolationController.isPrepareFlowActive() || operatorActionInFlight.get(),
                 )
             }
 
             suspend fun markCustomerReconciledIfApplicable(wrappedReceipt: Boolean = false) {
-                if (directVisitId == sid && sameRound() &&
+                if ((directVisitId == sid || managedReconcileTracker.hasUnresolvedVisitFor(sid)) && sameRound() &&
                     WeChatIsolationController.getActiveManagedProfile().knownContactTailDigests[sid] == profile.knownContactTailDigests[sid] &&
                     (wrappedReceipt || PatrolRecovery.reliableTail(parsedBubbles, frame.blocks)) &&
                     stillCurrent() && managedReconcileTracker.isActive()
@@ -5340,12 +5360,15 @@ class AgentForegroundService : Service() {
                 val cur = System.currentTimeMillis()
                 if (idleAt <= 0L) {
                     nonHomeIdleSinceAtMs = cur
-                } else if (cur - idleAt >= 18_000L && !rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
+                } else if (cur - idleAt >= 18_000L && !rpcDispatcher.isBusyOrRecentlyActive(5_500L) && !WeChatIsolationController.isPrepareFlowActive() && !svc.inspectImeVisibleForReconcile()) {
                     nonHomeIdleSinceAtMs = 0L
                     WeChatIsolationController.engine.authorizePrepareWindowTransition(frame.windowId)
-                    svc.performGlobalNamedAction("back")
-                    delay(650L)
-                    WeChatIsolationController.engine.revokePrepareWindowTransition()
+                    try {
+                        svc.performGlobalNamedAction("back")
+                        delay(650L)
+                    } finally {
+                        WeChatIsolationController.engine.revokePrepareWindowTransition()
+                    }
                     lastPrivateChatAutoOcrAtMs = 0L
                     lastObservedPrivateChatScreen = false
                 }
@@ -5550,12 +5573,15 @@ class AgentForegroundService : Service() {
                 val cur = System.currentTimeMillis()
                 if (idleAt <= 0L) {
                     nonHomeIdleSinceAtMs = cur
-                } else if (cur - idleAt >= 18_000L && !rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
+                } else if (cur - idleAt >= 18_000L && !rpcDispatcher.isBusyOrRecentlyActive(5_500L) && !WeChatIsolationController.isPrepareFlowActive() && !svc.inspectImeVisibleForReconcile()) {
                     nonHomeIdleSinceAtMs = 0L
                     WeChatIsolationController.engine.authorizePrepareWindowTransition(frame.windowId)
-                    svc.performGlobalNamedAction("back")
-                    delay(650L)
-                    WeChatIsolationController.engine.revokePrepareWindowTransition()
+                    try {
+                        svc.performGlobalNamedAction("back")
+                        delay(650L)
+                    } finally {
+                        WeChatIsolationController.engine.revokePrepareWindowTransition()
+                    }
                     lastPrivateChatAutoOcrAtMs = 0L
                     lastObservedPrivateChatScreen = false
                 }
@@ -5792,6 +5818,7 @@ class AgentForegroundService : Service() {
     }
 
     private fun stopRemoteHosting(reason: String) {
+        SettingsStore(this).setRemoteHostingEnabled(false)
         stopAutoDutyWatcher()
         if (::unreadEvidenceCoordinator.isInitialized) {
             unreadEvidenceCoordinator.onBindingOrRoundInvalidated()
@@ -6181,6 +6208,7 @@ class AgentForegroundService : Service() {
     }
 
     private fun closeFullSession(reason: String) {
+        SettingsStore(this).setRemoteHostingEnabled(false)
         liveBottomConfirmSlot.clear()
         loopJob?.cancel()
         loopJob = null
