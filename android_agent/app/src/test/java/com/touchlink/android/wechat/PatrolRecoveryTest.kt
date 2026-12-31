@@ -223,4 +223,127 @@ class PatrolRecoveryTest {
         assertFalse(accepted(longFrame.copy(items = listOf(longStart, gap, end.copy(text = "共四件。"))),
             digest = digest, text = full.take(160)))
     }
+
+    @Test fun manualSelfReplyAfterServerAnchorCompletesReconcileWithoutLooping() {
+        val aiReplyText = "理解您的担心，刚才回复不及时确实影响体验，抱歉。我这边现在可以正常沟通，您有问题直接发我，我会尽快回复并帮您处理；涉及退款、改价或订单变更的，我会及时为您转人工。"
+        val aiProof = VerifiedOperatorCommand.digest(aiReplyText)
+        val prevCustomer = WeChatChatBackfillVerifier.ParsedChatItem(
+            "我想知道你到底靠不靠谱啊", WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND, "text", "",
+            intArrayOf(180, 490, 780, 580), hasBubbleContainerProof = true,
+        )
+        val aiReply = WeChatChatBackfillVerifier.ParsedChatItem(
+            aiReplyText, WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF, "text", "",
+            intArrayOf(185, 623, 810, 765), hasBubbleContainerProof = true, hasCorroboratedConfidence = false,
+        )
+        val timeNotice = WeChatChatBackfillVerifier.ParsedChatItem(
+            "14:32", WeChatChatBackfillVerifier.ChatBubbleSide.CENTER_SYSTEM, "time", "",
+            intArrayOf(460, 815, 540, 824), isSystemNotice = false,
+        )
+        val manualReply = WeChatChatBackfillVerifier.ParsedChatItem(
+            "啊，这是人回的", WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF, "text", "",
+            intArrayOf(490, 845, 810, 888), hasBubbleContainerProof = true, hasCorroboratedConfidence = true,
+        )
+        val frame = WeChatChatBackfillVerifier.ParsedPrivateChatScreen(
+            ok = true,
+            items = listOf(prevCustomer, aiReply, timeNotice, manualReply),
+            hasUncertainNoticeOrBubble = true,
+            uncertainDetail = WeChatChatBackfillVerifier.PrivateChatUncertainDetail.RIGHT_SELF_LOW_CONF,
+        )
+        val blocks = listOf(
+            OcrLineBlock(prevCustomer.text, prevCustomer.bounds),
+            OcrLineBlock(aiReply.text, aiReply.bounds),
+            OcrLineBlock(timeNotice.text, timeNotice.bounds),
+            OcrLineBlock(manualReply.text, manualReply.bounds),
+        )
+        // Human manually typed a RIGHT_SELF reply after server-known AI reply -> MUST pass,
+        // even when an older LEFT_INBOUND bubble strictly ABOVE the server anchor had low confidence!
+        assertTrue(PatrolRecovery.confirmedAnchoredManualSelfTail(frame, blocks, aiReplyText, aiProof))
+        assertTrue(
+            PatrolRecovery.confirmedAnchoredManualSelfTail(
+                frame.copy(hasLowConfidenceInbound = true),
+                blocks,
+                aiReplyText,
+                aiProof,
+            )
+        )
+        // Also passes when the older multi-line RIGHT_SELF anchor had a clipped 64-char OCR read
+        // or was split across RIGHT_SELF + AMBIGUOUS tail line
+        val aiTop = aiReply.copy(
+            text = aiReplyText.take(64),
+            bounds = intArrayOf(185, 623, 810, 717),
+            hasBubbleContainerProof = true,
+            hasCorroboratedConfidence = false,
+        )
+        val aiTailAmbig = aiReply.copy(
+            text = aiReplyText.drop(64),
+            side = WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS,
+            bounds = intArrayOf(185, 725, 620, 765),
+            hasBubbleContainerProof = false,
+            hasCorroboratedConfidence = false,
+            confidence = 0.65f,
+        )
+        assertTrue(
+            PatrolRecovery.confirmedAnchoredManualSelfTail(
+                frame.copy(
+                    items = listOf(prevCustomer, aiTop, aiTailAmbig, timeNotice, manualReply),
+                    hasLowConfidenceInbound = true,
+                ),
+                blocks,
+                aiReplyText,
+                aiProof,
+            )
+        )
+
+        // If an un-ingested customer LEFT_INBOUND message sits between server anchor and manual reply -> MUST fail closed!
+        val missedInbound = WeChatChatBackfillVerifier.ParsedChatItem(
+            "那帮我查一下订单", WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND, "text", "",
+            intArrayOf(180, 780, 580, 825), hasBubbleContainerProof = true, hasCorroboratedConfidence = true,
+        )
+        assertFalse(
+            PatrolRecovery.confirmedAnchoredManualSelfTail(
+                frame.copy(items = listOf(prevCustomer, aiReply, missedInbound, manualReply)),
+                blocks,
+                aiReplyText,
+                aiProof,
+            )
+        )
+
+        // If server anchor was a customer LEFT_INBOUND message and human manually replied directly -> MUST pass!
+        val inboundAnchorText = "请问现在有人在吗？"
+        val inboundAnchor = prevCustomer.copy(text = inboundAnchorText, bounds = intArrayOf(180, 740, 580, 785))
+        assertTrue(
+            PatrolRecovery.confirmedAnchoredManualSelfTail(
+                frame.copy(items = listOf(inboundAnchor, manualReply), hasUncertainNoticeOrBubble = false),
+                listOf(OcrLineBlock(inboundAnchor.text, inboundAnchor.bounds), OcrLineBlock(manualReply.text, manualReply.bounds)),
+                inboundAnchorText,
+                VerifiedOperatorCommand.digest(inboundAnchorText),
+            )
+        )
+
+        // If server anchor is NOT visible on screen -> MUST fail closed!
+        assertFalse(
+            PatrolRecovery.confirmedAnchoredManualSelfTail(
+                frame.copy(items = listOf(prevCustomer, manualReply), hasUncertainNoticeOrBubble = false),
+                blocks,
+                aiReplyText,
+                aiProof,
+            )
+        )
+
+        // Tracker enforces exponential backoff and hard cap (never infinite-loops every 2m forever!)
+        val tracker = ManagedContactReconcileTracker()
+        tracker.syncEpoch("s", 2, "epoch_cap", true)
+        val ids = listOf("quukk2026")
+        repeat(3) { tracker.recordAttempt("quukk2026", 10_000L + it * 15_000L) }
+        assertNull(tracker.nextPendingContactId(ids, 159_999L))
+        assertEquals("quukk2026", tracker.nextPendingContactId(ids, 160_000L))
+        tracker.recordAttempt("quukk2026", 160_000L) // 4th attempt -> 5m cooldown
+        assertNull(tracker.nextPendingContactId(ids, 459_999L))
+        assertEquals("quukk2026", tracker.nextPendingContactId(ids, 460_000L))
+        tracker.recordAttempt("quukk2026", 460_000L) // 5th attempt -> 15m cooldown
+        assertNull(tracker.nextPendingContactId(ids, 1_359_999L))
+        assertEquals("quukk2026", tracker.nextPendingContactId(ids, 1_360_000L))
+        tracker.recordAttempt("quukk2026", 1_360_000L) // 6th attempt -> hard cap reached for this epoch
+        assertNull(tracker.nextPendingContactId(ids, 9_999_999L))
+    }
 }

@@ -5321,8 +5321,19 @@ class AgentForegroundService : Service() {
                 val knownSelf = PatrolRecovery.matchesServerTail(visibleBubbles.last().text, serverTail, tailDigest)
                 val wrapped = autoEnteredForReconcile && !hasExplicitTrigger &&
                     PatrolRecovery.confirmedWrappedReply(parsedBubbles, frame.blocks, serverTail, profile.reconcileTailProofs[sid])
-                if ((confirmedTail || knownSelf || wrapped) && !hasExplicitTrigger && visibleBubbles.last().hasCorroboratedConfidence) {
-                    markCustomerReconciledIfApplicable(wrappedReceipt = wrapped)
+                val manualReason = if (autoEnteredForReconcile && !hasExplicitTrigger) {
+                    PatrolRecovery.diagnoseAnchoredManualSelfTail(parsedBubbles, frame.blocks, serverTail, profile.reconcileTailProofs[sid])
+                } else {
+                    "SKIPPED"
+                }
+                val manualSelf = manualReason.isEmpty()
+                if ((confirmedTail || knownSelf || wrapped || manualSelf) && !hasExplicitTrigger && visibleBubbles.last().hasCorroboratedConfidence) {
+                    markCustomerReconciledIfApplicable(wrappedReceipt = wrapped || manualSelf)
+                } else if (autoEnteredForReconcile) {
+                    AgentRuntime.log(
+                        "AUTO_DUTY",
+                        "patrol_reconcile_customer_skip manualReason=$manualReason lowIn=${parsedBubbles.hasLowConfidenceInbound} unc=${parsedBubbles.uncertainDetail} n=${visibleBubbles.size} lastY2=${visibleBubbles.lastOrNull()?.bounds?.getOrNull(3)} srvLen=${serverTail.length}",
+                    )
                 }
                 if (exitReconcileChatIfNeeded()) return
                 val idleAt = nonHomeIdleSinceAtMs

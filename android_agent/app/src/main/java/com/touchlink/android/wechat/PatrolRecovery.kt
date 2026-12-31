@@ -104,6 +104,168 @@ internal object PatrolRecovery {
             VerifiedSendOcrPolicy.canonicalForCompare(joined) == VerifiedSendOcrPolicy.canonicalForCompare(preview)
     }
 
+    private fun matchesAnchorText(
+        observed: String,
+        preview: String,
+        proof: String?,
+        allowFuzzyRightSelf: Boolean,
+    ): Boolean {
+        val text = observed.trim()
+        val prev = preview.trim()
+        if (text.isEmpty() || prev.isEmpty()) return false
+        if (matchesServerTail(text, prev, proof)) return true
+        if (!proof.isNullOrBlank() &&
+            VerifiedOperatorCommand.digest(prev) == proof &&
+            VerifiedSendOcrPolicy.criticalTokens(text) == VerifiedSendOcrPolicy.criticalTokens(prev) &&
+            VerifiedSendOcrPolicy.canonicalForCompare(text) == VerifiedSendOcrPolicy.canonicalForCompare(prev)
+        ) {
+            return true
+        }
+        if (!allowFuzzyRightSelf || prev.length < 16) return false
+        if (WeChatOcrChatNavigator.bubblesMatchFuzzy(text, prev)) return true
+        // Long multi-line older RIGHT_SELF anchor bubbles can have 3+ low-conf OCR typos or a split tail line.
+        val normObs = VerifiedSendOcrPolicy.canonicalForCompare(text)
+        val normPrev = VerifiedSendOcrPolicy.canonicalForCompare(prev)
+        if (normObs.length >= 24 && normPrev.length >= 24 &&
+            VerifiedSendOcrPolicy.criticalTokens(text) == VerifiedSendOcrPolicy.criticalTokens(prev)
+        ) {
+            val minLen = minOf(normObs.length, normPrev.length)
+            val maxDiff = maxOf(2, minLen / 10)
+            if (kotlin.math.abs(normObs.length - normPrev.length) <= maxDiff &&
+                WeChatOcrChatNavigator.boundedEditDistanceForOcr(normObs, normPrev, maxDiff) <= maxDiff
+            ) {
+                return true
+            }
+            if (normPrev.startsWith(normObs) || normObs.startsWith(normPrev)) {
+                return true
+            }
+            // Prefix match on first 24+ canonical chars when a long multi-line anchor was split mid-bubble
+            val prefixLen = minOf(24, minLen)
+            if (WeChatOcrChatNavigator.boundedEditDistanceForOcr(
+                    normObs.take(prefixLen),
+                    normPrev.take(prefixLen),
+                    2,
+                ) <= 2
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Evaluates whether a direct-visit frame proves a verified manual RIGHT_SELF tail after the
+     * server's last known message. Returns "" when confirmed, or a non-PII diagnostic code otherwise.
+     */
+    fun diagnoseAnchoredManualSelfTail(
+        parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
+        blocks: List<OcrLineBlock>,
+        preview: String,
+        proof: String?,
+    ): String {
+        val cleanPreview = preview.trim()
+        if (cleanPreview.isEmpty()) return "NO_PREVIEW"
+        if (!parsed.ok) return "PARSE_NOT_OK"
+        if (parsed.isGroupDetected) return "GROUP"
+        if (parsed.hasUncertainInboundBoundary) return "UNCERTAIN_INBOUND_BOUNDARY"
+        if (WeChatChatBackfillVerifier.hasNotAtBottomOcrEvidence(blocks)) return "NOT_AT_BOTTOM"
+        val right = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
+        val left = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
+        val ambiguous = WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS
+        val nonSystem = parsed.items.filter {
+            !it.isSystemNotice && it.side != WeChatChatBackfillVerifier.ChatBubbleSide.CENTER_SYSTEM
+        }
+        if (nonSystem.size < 2) return "TOO_FEW_ITEMS"
+        val last = nonSystem.last()
+        if (last.side != right) return "LAST_NOT_RIGHT"
+        if (last.bounds.size != 4 || last.bounds[3] !in 800..895) return "LAST_Y2_OOB"
+        if (!last.hasBubbleContainerProof) return "LAST_NO_CONTAINER"
+        if (!last.hasCorroboratedConfidence) return "LAST_NOT_CORROB"
+        if (last.msgType != "text") return "LAST_NOT_TEXT"
+        if (blocks.isEmpty()) return "NO_BLOCKS"
+        if (blocks.any { b ->
+                val media = b.historyMediaBoundaryObservation
+                media != null && (media.status != HistoryMediaBoundaryStatus.NONE || media.hasUnexplainedContentBelowMedia)
+            }
+        ) return "MEDIA_BOUNDARY"
+        if (blocks.any { b -> b.boundsNorm.size != 4 || b.boundsNorm[1] in (last.bounds[3] + 1)..895 }) {
+            return "BLOCK_BELOW_LAST"
+        }
+
+        fun noUnaccountedInboundBelow(anchorBottomY: Int): Boolean {
+            if (anchorBottomY < 0) return false
+            return blocks.none { b ->
+                b.boundsNorm.size == 4 &&
+                    b.boundsNorm[1] > anchorBottomY + 4 &&
+                    b.boundsNorm[3] < last.bounds[1] - 4 &&
+                    b.provenBubbleSide == 1
+            }
+        }
+
+        for (endIdx in (nonSystem.lastIndex - 1) downTo 0) {
+            if (endIdx < nonSystem.lastIndex - 1) {
+                val suffixItem = nonSystem[endIdx + 1]
+                if (suffixItem.side != right || !suffixItem.hasBubbleContainerProof || !suffixItem.hasCorroboratedConfidence) {
+                    return "UNVERIFIED_SUFFIX"
+                }
+            }
+            val cur = nonSystem[endIdx]
+            val curBottom = cur.bounds.getOrNull(3) ?: -1
+            if (cur.side == left) {
+                return if (cur.hasBubbleContainerProof &&
+                    cur.hasCorroboratedConfidence &&
+                    cur.msgType == "text" &&
+                    noUnaccountedInboundBelow(curBottom) &&
+                    matchesAnchorText(cur.text, cleanPreview, proof, allowFuzzyRightSelf = false)
+                ) {
+                    ""
+                } else {
+                    "LEFT_MISMATCH"
+                }
+            }
+            if (cur.side == right || cur.side == ambiguous) {
+                var joined = cur.text
+                var hasRightBox = cur.side == right && cur.hasBubbleContainerProof
+                var prevTop = cur.bounds.getOrNull(1) ?: -1
+                if (hasRightBox && cur.msgType == "text" && noUnaccountedInboundBelow(curBottom) &&
+                    matchesAnchorText(joined, cleanPreview, proof, allowFuzzyRightSelf = true)
+                ) {
+                    return ""
+                }
+                for (span in 1..4) {
+                    val prevIdx = endIdx - span
+                    if (prevIdx < 0) break
+                    val prevItem = nonSystem[prevIdx]
+                    if ((prevItem.side != right && prevItem.side != ambiguous) ||
+                        prevItem.bounds.size != 4 || prevTop < 0 ||
+                        prevTop - prevItem.bounds[3] !in 0..40
+                    ) break
+                    if (prevItem.side == right && prevItem.hasBubbleContainerProof) {
+                        hasRightBox = true
+                    }
+                    joined = prevItem.text + joined
+                    prevTop = prevItem.bounds[1]
+                    if (hasRightBox && noUnaccountedInboundBelow(curBottom) &&
+                        matchesAnchorText(joined, cleanPreview, proof, allowFuzzyRightSelf = true)
+                    ) {
+                        return ""
+                    }
+                }
+            }
+            if (cur.side != right || !cur.hasBubbleContainerProof || !cur.hasCorroboratedConfidence) {
+                return "UNVERIFIED_ABOVE:${cur.side}:box=${cur.hasBubbleContainerProof}:corrob=${cur.hasCorroboratedConfidence}:len=${cur.text.length}:y=${cur.bounds.getOrNull(1)}..${cur.bounds.getOrNull(3)}"
+            }
+        }
+        return "NO_ANCHOR_MATCH"
+    }
+
+    fun confirmedAnchoredManualSelfTail(
+        parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
+        blocks: List<OcrLineBlock>,
+        preview: String,
+        proof: String?,
+    ): Boolean = diagnoseAnchoredManualSelfTail(parsed, blocks, preview, proof).isEmpty()
+
     fun reliableTail(
         parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
         blocks: List<OcrLineBlock>,
@@ -232,15 +394,20 @@ internal class ManagedContactReconcileTracker {
         maxAttemptsPerEpoch: Int = 3,
     ): String? {
         if (!active || expectedIds.isEmpty()) return null
+        val hardCap = maxAttemptsPerEpoch + 3
         for (raw in expectedIds) {
             val sid = raw.trim()
             if (sid.isEmpty() || sid in reconciledIds) continue
             val attempts = attemptsById[sid] ?: 0
+            if (attempts >= hardCap) continue
             val lastAt = lastAttemptAtMsById[sid] ?: 0L
-            val exhausted = attempts >= maxAttemptsPerEpoch
-            val cooldown = if (exhausted) maxOf(120_000L, retryCooldownMs) else retryCooldownMs
+            val cooldown = when {
+                attempts < maxAttemptsPerEpoch -> retryCooldownMs
+                attempts == maxAttemptsPerEpoch -> maxOf(120_000L, retryCooldownMs)
+                attempts == maxAttemptsPerEpoch + 1 -> maxOf(300_000L, retryCooldownMs)
+                else -> maxOf(900_000L, retryCooldownMs)
+            }
             if (lastAt > 0L && nowMs >= lastAt && nowMs - lastAt < cooldown) continue
-            if (exhausted) attemptsById.remove(sid)
             return sid
         }
         return null
