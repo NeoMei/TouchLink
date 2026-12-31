@@ -2531,13 +2531,21 @@ async def ack_wechat_cs_channel_events(
         fresh = await session.get(ServiceSubscription, sub.id)
         if fresh is None:
             raise HTTPException(status_code=404, detail="Subscription not found")
-        cur = int(fresh.consumer_cursor_seq or 0)
         latest = int(fresh.event_seq or 0)
         target = min(int(req.cursor_seq), latest) if latest > 0 else 0
-        if target > cur:
-            fresh.consumer_cursor_seq = target
-            fresh.updated_at = utcnow()
+        if target > 0:
+            from sqlalchemy import func as sa_func, update as sa_update
+
+            await session.execute(
+                sa_update(ServiceSubscription)
+                .where(
+                    ServiceSubscription.id == sub.id,
+                    sa_func.coalesce(ServiceSubscription.consumer_cursor_seq, 0) < target,
+                )
+                .values(consumer_cursor_seq=target, updated_at=utcnow())
+            )
             await session.commit()
+            await session.refresh(fresh)
         return {
             "ok": True,
             "subscription_id": fresh.id,
@@ -3527,10 +3535,14 @@ async def confirm_wechat_cs_operator_relay_pairing(
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
         await session.commit()
-        request.app.state.ws_hub.clear_wechat_verifications(
-            subscription_id=fresh.id,
-            live_role="operator",
-        )
+        # Preserve matching permanent verification for the confirmed operator on the same binding_version;
+        # only clear mismatched/stale operator verifications from ws_hub.
+        op_wxid = str(cfg.get("operator_wechat_id") or "").strip()
+        if not op_wxid:
+            request.app.state.ws_hub.clear_wechat_verifications(
+                subscription_id=fresh.id,
+                live_role="operator",
+            )
         return {
             "ok": True,
             "subscription_id": fresh.id,
@@ -3782,8 +3794,13 @@ async def control_wechat_cs_esp32_pinyin_draft(
     if planned_segments is not None:
         rpc_params["segments"] = planned_segments
 
+    from app.services.wechat_ui_locator import device_exec_lock
+
     try:
-        res = await ws_hub.call_rpc(dev_id, rpc_method, rpc_params, timeout=75.0)
+        async with device_exec_lock.serial_hold(dev_id, timeout_sec=15.0):
+            res = await ws_hub.call_rpc(dev_id, rpc_method, rpc_params, timeout=75.0)
+    except TimeoutError:
+        raise HTTPException(status_code=409, detail="DEVICE_BUSY: 绑定客服手机当前正在执行其他操作，请稍后重试")
     except RpcCallError as exc:
         raise HTTPException(status_code=502, detail=f"ESP32_PINYIN_RPC_FAILED: {exc}")
 

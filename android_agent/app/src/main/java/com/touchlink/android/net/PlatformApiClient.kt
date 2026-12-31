@@ -151,7 +151,7 @@ class PlatformApiClient(private val settingsProvider: () -> AgentSettings) {
                 }
             }.getOrDefault(JSONObject())
             if (!resp.isSuccessful) {
-                if (resp.code == 401) {
+                if (resp.code == 401 && !bearer.isNullOrBlank()) {
                     throw PlatformAuthExpiredException(resp.code)
                 }
                 val rawDetail = obj.opt("detail")

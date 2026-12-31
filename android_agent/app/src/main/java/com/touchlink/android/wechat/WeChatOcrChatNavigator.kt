@@ -237,17 +237,18 @@ internal object WeChatOcrChatNavigator {
             cy in 125..880 && b.boundsNorm[0] in 110..500 && txt.isNotEmpty() && !GROUP_SUFFIX_RE.matches(txt)
         }.sortedBy { it.boundsNorm[1] }
 
-        val xStart = (w * 0.128f).toInt().coerceIn(0, w - 1)
-        val xEnd = (w * 0.186f).toInt().coerceIn(xStart + 1, w)
+        val xStart = (w * 0.145f).toInt().coerceIn(0, w - 1)
+        val xEnd = (w * 0.196f).toInt().coerceIn(xStart + 1, w)
         for (row in rowTitleCandidates) {
             val title = row.text.trim()
             val yStartNorm = (row.boundsNorm[1] - 32).coerceIn(80, 920)
-            val yEndNorm = (row.boundsNorm[3] + 12).coerceIn(yStartNorm + 1, 930)
+            val yEndNorm = (row.boundsNorm[1] + 16).coerceIn(yStartNorm + 1, 930)
             val yStart = (yStartNorm / 1000f * h).toInt().coerceIn(0, h - 1)
             val yEnd = (yEndNorm / 1000f * h).toInt().coerceIn(yStart + 1, h)
             var redPixels = 0
+            var nonRedPixels = 0
             var y = yStart
-            while (y < yEnd && redPixels < 24) {
+            while (y < yEnd) {
                 var x = xStart
                 while (x < xEnd) {
                     val c = bmp.getPixel(x, y)
@@ -256,13 +257,15 @@ internal object WeChatOcrChatNavigator {
                     val bVal = Color.blue(c)
                     if (r >= 215 && g <= 98 && bVal <= 98 && (r - g) >= 125 && (r - bVal) >= 125) {
                         redPixels++
-                        if (redPixels >= 24) break
+                    } else {
+                        nonRedPixels++
                     }
                     x += 2
                 }
                 y += 2
             }
-            if (redPixels >= 24) {
+            // Require a localized red badge (not a solid full-bleed red avatar block filling the strip).
+            if (redPixels >= 20 && nonRedPixels >= 16) {
                 redTitles.add(title)
             }
             val subParts = blocks.filter { sub ->
@@ -813,17 +816,22 @@ internal object WeChatOcrChatNavigator {
     }
 
     internal fun homePreviewMatchesTail(homePreview: String, knownTail: String): Boolean {
-        val cleanPreview = normalizePreviewKey(homePreview)
-        val cleanTail = normalizePreviewKey(knownTail)
+        val rawPreview = homePreview.trim()
+        val rawTail = knownTail.trim()
+        val cleanPreview = normalizePreviewKey(rawPreview)
+        val cleanTail = normalizePreviewKey(rawTail)
         if (cleanPreview.isEmpty() || cleanTail.isEmpty()) return false
-        val prefixLen = minOf(cleanPreview.length, cleanTail.length, 10)
-        if (prefixLen <= 0) return false
-        return cleanTail.startsWith(cleanPreview.take(prefixLen)) ||
-            cleanPreview.startsWith(cleanTail.take(prefixLen))
+        if (cleanPreview == cleanTail) return true
+        val previewEllipsized = rawPreview.endsWith("...") || rawPreview.endsWith("…")
+        val tailEllipsized = rawTail.endsWith("...") || rawTail.endsWith("…")
+        val minLen = minOf(cleanPreview.length, cleanTail.length)
+        // Never allow a short reply ("好", "好的", "1") to falsely match a longer prior tail ("好的，马上帮您查").
+        if (minLen < 10 && !previewEllipsized && !tailEllipsized) return false
+        return cleanTail.startsWith(cleanPreview) || cleanPreview.startsWith(cleanTail)
     }
 
     private val MANAGER_CMD_HOME_PREVIEW_RE =
-        Regex("""^(?:\[\d+条\]\s*)?(?:接管|回|回复|交还|记录)\s*[Hh]\d+""")
+        Regex("""^(?:\[\d+条\]\s*)?(?:接管|回|回复|交还|记录|纪录)\s*(?:[Hh]\s*)?\d{1,6}""")
     private val TOP_WECHAT_UNREAD_RE = Regex("""^(?:微信|WeChat)\s*[（(]\s*(\d+)\s*[）)]$""", RegexOption.IGNORE_CASE)
     private val TOP_WECHAT_CLEAN_RE = Regex("""^(?:微信|WeChat)$""", RegexOption.IGNORE_CASE)
 
@@ -1087,7 +1095,12 @@ internal object WeChatOcrChatNavigator {
         if (name.isBlank() || sid.isBlank() || !isSearchLayout(blocks, activity)) return null
         val rows = blocks.filter { it.boundsNorm.size == 4 }
         val fts = isFts(activity)
-        val query = rows.singleOrNull { it.centerY() in 30..120 && it.boundsNorm[0] in 90..290 } ?: return null
+        val queryMinX = if (fts) 20 else 90
+        val query = rows.singleOrNull {
+            it.centerY() in 45..120 && it.boundsNorm[0] in queryMinX..290 &&
+                it.boundsNorm[2] in 210..900 &&
+                !Regex("""^\d{1,2}:\d{2}$""").matches(it.text.trim())
+        } ?: return null
         if (!query.reliableLabel() || !matchesQuery(query.text, sid, fts)) return null
         val cutoff = rows.filter { b ->
             b.centerY() >= 125 && candidateTextsForRow(b).any { label ->

@@ -156,7 +156,11 @@ async def _resolve_device(request: Request, tenant: Tenant, device_id: str | Non
     async with db.session_factory() as session:
         if device_id:
             dev = await session.get(Device, device_id)
-            if dev is None or (dev.tenant_id is not None and dev.tenant_id != tenant.id):
+            if (
+                dev is None
+                or (dev.tenant_id is not None and dev.tenant_id != tenant.id)
+                or (dev.tenant_id is None and dev.owner_user_id is not None)
+            ):
                 return None, f"Device '{device_id}' not found or not accessible by tenant"
             if not ws_hub.is_connected(device_id):
                 return None, f"Device '{device_id}' is currently offline"
@@ -174,7 +178,10 @@ async def _resolve_device(request: Request, tenant: Tenant, device_id: str | Non
             select(Device).where(
                 Device.id.in_(online_ids),
                 Device.status == "idle",
-                or_(Device.tenant_id.is_(None), Device.tenant_id == tenant.id),
+                or_(
+                    (Device.tenant_id.is_(None) & Device.owner_user_id.is_(None)),
+                    Device.tenant_id == tenant.id,
+                ),
             )
         )
         candidates = []

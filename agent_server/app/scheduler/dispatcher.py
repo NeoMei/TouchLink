@@ -133,6 +133,20 @@ class TaskDispatcher:
                 .where(Device.status.in_(["idle", "busy", "paused"]))
                 .values(status="offline")
             )
+            # Pre-restart in-flight accepted outbound sends cannot be confirmed blindly: mark fail-closed unknown
+            from app.db.models import WeChatCsOutboundMessage
+
+            await session.execute(
+                update(WeChatCsOutboundMessage)
+                .where(WeChatCsOutboundMessage.status == "accepted")
+                .values(
+                    status="unknown",
+                    delivery_confidence="unknown",
+                    error_code="SERVER_RESTARTED_SEND_UNKNOWN",
+                    error_detail="服务重启中断了外发状态确认，请人工核对界面，禁止自动重发",
+                    updated_at=utcnow(),
+                )
+            )
             await session.commit()
 
             for t in stuck_tasks:
@@ -452,12 +466,26 @@ class TaskDispatcher:
         stale_ids = await self.ws_hub.close_stale_devices(settings.heartbeat_timeout_sec)
         if not stale_ids:
             return
+        actually_offline: list[str] = []
         async with self.db.session_factory() as session:
             for did in stale_ids:
+                if self.ws_hub.is_connected(did):
+                    continue
                 dev = await session.get(Device, did)
-                if dev is not None and dev.status != "offline":
+                if dev is not None and dev.status not in ("offline", "busy"):
                     dev.status = "offline"
+                actually_offline.append(did)
             await session.commit()
+        if actually_offline:
+            from app.services.wechat_cs_channel import record_device_connection_change
+
+            for did in actually_offline:
+                if self.ws_hub.is_connected(did):
+                    continue
+                try:
+                    await record_device_connection_change(self.db, device_id=did, connected=False)
+                except Exception:
+                    logger.warning("Failed to record stale-heartbeat disconnect for device %s", did)
 
     async def dispatch_once(self) -> int:
         """
@@ -602,8 +630,11 @@ class TaskDispatcher:
                 continue
             if group.handler_type == "wechat_cs_agent" and device_exec_lock.is_locked(dev.id):
                 continue
-            # Multi-tenant isolation: dedicated devices belong strictly to their tenant
+            # Multi-tenant isolation: dedicated devices belong strictly to their tenant,
+            # and personal user-owned devices (owner_user_id != None, tenant_id == None) are never shared pool
             if dev.tenant_id is not None and dev.tenant_id != tenant.id:
+                continue
+            if dev.tenant_id is None and dev.owner_user_id is not None and strict_device_id != dev.id:
                 continue
             if await self.lease.owner(dev.id) is not None:
                 continue

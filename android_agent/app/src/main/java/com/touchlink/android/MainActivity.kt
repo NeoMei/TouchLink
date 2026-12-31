@@ -669,15 +669,9 @@ private fun MainScreen(
                         )
                         AgentRuntime.log("API", "个人平台登录已过期，已清除原个人账号（受管设备通道配置保持独立）")
                     } else {
-                        val cleared = WeChatIsolationController.syncPrimaryBindingFromPlatform(
-                            previous = settingsStore.load(),
-                            synced = null,
-                        )
-                        savePairedDevice(cleared)
-                        csWechatName = ""
-                        csWechatId = ""
-                        csCloneSlot = "primary"
-                        AgentRuntime.log("API", "同步本设备主微信客服实例失败，已清空本地缓存与核验身份")
+                        // Do NOT wipe local WeChat binding or verification on transient network/5xx errors;
+                        // only authoritative empty/unbound responses (onSuccess) or 401 expiry should clear it.
+                        AgentRuntime.log("API", "同步本设备主微信客服实例暂时失败（保留本地缓存）: ${err.message.orEmpty().take(80)}")
                     }
                 }
             }.onFailure { err ->

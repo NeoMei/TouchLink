@@ -61,7 +61,9 @@ async def list_devices(
     session: AsyncSession = Depends(get_db_session),
 ):
     res = await session.execute(
-        select(Device).where((Device.tenant_id == tenant.id) | (Device.tenant_id.is_(None)))
+        select(Device).where(
+            (Device.tenant_id == tenant.id) | ((Device.tenant_id.is_(None)) & (Device.owner_user_id.is_(None)))
+        )
     )
     ws_hub = request.app.state.ws_hub
     results = []
@@ -121,7 +123,11 @@ async def pause_device(
     session: AsyncSession = Depends(get_db_session),
 ):
     dev = await session.get(Device, device_id)
-    if dev is None or (dev.tenant_id is not None and dev.tenant_id != tenant.id):
+    if (
+        dev is None
+        or (dev.tenant_id is not None and dev.tenant_id != tenant.id)
+        or (dev.tenant_id is None and dev.owner_user_id is not None)
+    ):
         raise HTTPException(status_code=404, detail="Device not found")
     await request.app.state.dispatcher.handle_device_event(device_id, "DEVICE_PAUSED", {})
     return {"ok": True, "device_id": device_id, "paused": True}
@@ -135,7 +141,11 @@ async def resume_device(
     session: AsyncSession = Depends(get_db_session),
 ):
     dev = await session.get(Device, device_id)
-    if dev is None or (dev.tenant_id is not None and dev.tenant_id != tenant.id):
+    if (
+        dev is None
+        or (dev.tenant_id is not None and dev.tenant_id != tenant.id)
+        or (dev.tenant_id is None and dev.owner_user_id is not None)
+    ):
         raise HTTPException(status_code=404, detail="Device not found")
     await request.app.state.dispatcher.handle_device_event(device_id, "DEVICE_RESUMED", {})
     return {"ok": True, "device_id": device_id, "paused": False}
@@ -149,7 +159,11 @@ async def emergency_stop_device(
     session: AsyncSession = Depends(get_db_session),
 ):
     dev = await session.get(Device, device_id)
-    if dev is None or (dev.tenant_id is not None and dev.tenant_id != tenant.id):
+    if (
+        dev is None
+        or (dev.tenant_id is not None and dev.tenant_id != tenant.id)
+        or (dev.tenant_id is None and dev.owner_user_id is not None)
+    ):
         raise HTTPException(status_code=404, detail="Device not found")
     ws_hub = request.app.state.ws_hub
     if not ws_hub.is_connected(device_id):

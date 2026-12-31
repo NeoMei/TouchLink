@@ -95,7 +95,7 @@ internal object VerifiedOperatorCommand {
     // Never guess digits, punctuation, or the reply body.
     fun parse(text: String): ParsedCommand? {
         val rawTrimmed = text.trim()
-        if (rawTrimmed.isEmpty() || rawTrimmed.any { it.isISOControl() }) return null
+        if (rawTrimmed.isEmpty() || rawTrimmed.any { it.isISOControl() && it != '\n' && it != '\r' }) return null
         val norm = normalizeOperatorCommandInput(rawTrimmed)
         Regex("""(接管|交还)[\s\u3000]*(\d{1,6})[\s\u3000。.！!]*""").matchEntire(norm)?.let { m ->
             val verb = m.groupValues[1]
@@ -119,8 +119,8 @@ internal object VerifiedOperatorCommand {
                 page = pageNum,
             )
         }
-        // Extract replyBody from original rawTrimmed so Traditional/full-width chars inside customer reply body stay intact!
-        Regex("""回[\s\u3000]*([0-9０-９]{1,6})(?:[ \u3000]*[,，:：、][ \u3000]*| +|(?=[一-鿿]))(.{1,160})""").matchEntire(rawTrimmed)?.let { m ->
+        // Extract replyBody from original rawTrimmed so Traditional/full-width chars and newlines inside customer reply body stay intact!
+        Regex("""回[\s\u3000]*([0-9０-９]{1,6})(?:[ \u3000]*[,，:：、][ \u3000]*| +|(?=[一-鿿]))(.{1,160})""", RegexOption.DOT_MATCHES_ALL).matchEntire(rawTrimmed)?.let { m ->
             val code = normalizeOperatorCommandInput(m.groupValues[1])
             val body = m.groupValues[2]
             return ParsedCommand(

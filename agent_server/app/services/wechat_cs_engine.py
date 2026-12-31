@@ -484,7 +484,18 @@ async def generate_official_agent_reply(
 # ==================== Customer CRM State, History & Anti-Duplicate ====================
 
 
-_WECHAT_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{3,63}$")
+_WECHAT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{3,63}$")
+_WECHAT_ID_PLACEHOLDERS = {
+    "none",
+    "null",
+    "na",
+    "n/a",
+    "unknown",
+    "undefined",
+    "unset",
+    "empty",
+    "default",
+}
 
 
 class AmbiguousCustomerError(ValueError):
@@ -497,9 +508,16 @@ class CustomerIdentityConflictError(ValueError):
 
 def is_valid_wechat_id(raw: str) -> bool:
     clean = (raw or "").strip()
-    if not clean or "*" in clean or "..." in clean or "…" in clean:
+    if (
+        not clean
+        or "*" in clean
+        or "..." in clean
+        or "…" in clean
+        or clean.endswith(("_", "-"))
+        or clean.lower() in _WECHAT_ID_PLACEHOLDERS
+    ):
         return False
-    return bool(_WECHAT_ID_RE.match(clean))
+    return bool(_WECHAT_ID_RE.fullmatch(clean))
 
 
 def parse_customer_ref(customer_ref: str) -> str:

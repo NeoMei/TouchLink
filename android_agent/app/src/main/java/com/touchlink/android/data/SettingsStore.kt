@@ -125,6 +125,12 @@ class SettingsStore(context: Context) {
         prefs.edit().putString("last_goal", goal).apply()
     }
 
+    fun isRemoteHostingEnabled(): Boolean = prefs.getBoolean("remote_hosting_enabled", false)
+
+    fun setRemoteHostingEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("remote_hosting_enabled", enabled).apply()
+    }
+
     fun loadPermanentVerificationVault(): PermanentVerificationVaultSnapshot? {
         val raw = prefs.getString("permanent_wechat_verifications_json", "").orEmpty()
         return PermanentVerificationVaultSnapshot.fromJsonString(raw)

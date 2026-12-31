@@ -2323,7 +2323,7 @@ object LocalScreenOcrCapture {
         val candidates = blocks.withIndex().filter { (_, b) ->
             if (b.boundsNorm.size != 4 || b.mlkitCropCorroborated) return@filter false
             val t = b.text.trim()
-            if (t.length < 2 || !b.confidence.isFinite() || b.confidence < 0.40f) return@filter false
+            if (t.isEmpty() || !b.confidence.isFinite() || b.confidence < 0.40f) return@filter false
             val isWxId = t.startsWith("微信号") || t.startsWith("WeChat ID")
             if (isWxId && b.confidence < 0.88f) return@filter true
             b.confidence < WeChatChatBackfillVerifier.MIN_OCR_CONFIDENCE &&
@@ -2337,9 +2337,9 @@ object LocalScreenOcrCapture {
                 t.startsWith("微信号") -> 0
                 VerifiedOperatorCommand.parse(t) != null -> 0
                 t.startsWith("绑定") -> 1
-                // Always corroborate newest bottom chat lines before older lines above so a
-                // crowded screen can never starve the latest incoming message/sticky reply past .take(10).
-                it.value.boundsNorm[1] >= 550 && it.value.boundsNorm[0] in 100..300 -> 1
+                // Always corroborate newest bottom chat lines (both left inbound and right manual self)
+                // before older lines above so a crowded screen can never starve the latest message past .take(12).
+                it.value.boundsNorm[1] >= 550 && (it.value.boundsNorm[0] in 100..300 || it.value.boundsNorm[2] >= 700) -> 1
                 it.value.boundsNorm[1] in 95..200 && it.value.text.length <= 10 -> 2
                 it.value.boundsNorm[1] < 460 && it.value.text.length <= 12 -> 3
                 else -> 4

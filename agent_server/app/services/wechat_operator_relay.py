@@ -2433,10 +2433,15 @@ async def confirm_operator_pairing(
     channel_cfg["operator_relay"] = updated
     prev_perm = channel_cfg.get("permanent_verifications")
     if isinstance(prev_perm, dict):
+        same_binding = prev_perm.get("binding_version") == int(sub.binding_version or 1)
         contacts_map = {
             k: v
             for k, v in dict(prev_perm.get("contacts") or {}).items()
-            if not (isinstance(v, dict) and v.get("live_role") == "operator")
+            if not (
+                isinstance(v, dict)
+                and v.get("live_role") == "operator"
+                and not (same_binding and str(v.get("stable_contact_id") or "").strip() == row.observed_sender_wechat_id)
+            )
         }
         updated_perm = dict(prev_perm)
         updated_perm["contacts"] = contacts_map

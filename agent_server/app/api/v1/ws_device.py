@@ -452,18 +452,20 @@ async def device_ws_endpoint(
     finally:
         was_current = await ws_hub.detach(device_id, session_obj)
         # Only mark offline if no newer replacement session has already taken over this device_id
-        if was_current:
+        if was_current and ws_hub.get_session(device_id) is None:
             async with db.session_factory() as db_sess:
-                dev_row = await db_sess.get(Device, device_id)
-                if dev_row is not None and dev_row.status != "busy":
-                    dev_row.status = "offline"
-                    await db_sess.commit()
-            try:
-                from app.services.wechat_cs_channel import record_device_connection_change
+                if ws_hub.get_session(device_id) is None:
+                    dev_row = await db_sess.get(Device, device_id)
+                    if dev_row is not None and dev_row.status != "busy":
+                        dev_row.status = "offline"
+                        await db_sess.commit()
+            if ws_hub.get_session(device_id) is None:
+                try:
+                    from app.services.wechat_cs_channel import record_device_connection_change
 
-                await record_device_connection_change(db, device_id=device_id, connected=False)
-            except Exception:
-                logger.warning("Failed to record disconnect event for device %s", device_id)
+                    await record_device_connection_change(db, device_id=device_id, connected=False)
+                except Exception:
+                    logger.warning("Failed to record disconnect event for device %s", device_id)
 
 
 def _enqueue_queued_event(

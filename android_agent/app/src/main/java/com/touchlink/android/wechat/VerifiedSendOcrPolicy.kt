@@ -132,6 +132,32 @@ internal object VerifiedSendOcrPolicy {
         return ratio >= 0.90
     }
 
+    /**
+     * When WeChat's EditText scrolls older lines above the viewport for a long/multi-line reply
+     * (after A11Y_IME commit was ALREADY proven by exact surrounding text), verify that the visible
+     * bottom lines cleanly match the trailing suffix of [expected] with identical critical tokens/negations.
+     */
+    fun scrolledMultiLineSuffixMatches(actual: String, expected: String): Boolean {
+        if (actual.isBlank() || expected.isBlank()) return false
+        if (expected.length < 48 && !expected.contains('\n')) return false
+        val a = alnumCjkOnly(actual)
+        val b = alnumCjkOnly(expected)
+        if (a.length < 14 || a.length >= b.length) return false
+        val suffix = b.takeLast(a.length)
+        if (criticalHan(a) != criticalHan(suffix)) return false
+        val maxAllowedDiff = maxOf(2, (a.length * 0.12f).toInt())
+        val dist = levenshtein(a, suffix)
+        if (dist > maxAllowedDiff) return false
+        val rawSuffixStart = (expected.length - (actual.length + 12)).coerceAtLeast(0)
+        val rawSuffix = expected.substring(rawSuffixStart)
+        val actualTokens = criticalTokens(actual)
+        if (actualTokens.isNotEmpty()) {
+            val expectedSuffixTokens = criticalTokens(rawSuffix)
+            if (!actualTokens.all { it in expectedSuffixTokens }) return false
+        }
+        return true
+    }
+
     fun rightBubbleMatchesText(ocrGroupText: String, expectedReply: String): Boolean {
         return inputTextSufficientlyMatches(ocrGroupText, expectedReply)
     }
