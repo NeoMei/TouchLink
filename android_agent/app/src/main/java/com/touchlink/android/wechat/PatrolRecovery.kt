@@ -22,6 +22,14 @@ internal object PatrolRecovery {
     fun explicitUnread(enteredFromPatrol: Boolean, directVisit: Boolean, count: Int, freshNotification: Boolean) =
         (enteredFromPatrol && !directVisit) || count > 0 || freshNotification
 
+    // A timed-out capture may already have consumed the badge. Authorize a retry
+    // only from recent evidence for this contact, never from navigation alone.
+    fun managerReadOnly(
+        needsReconcile: Boolean, directVisit: Boolean, now: Long, homeAt: Long?, notificationAt: Long?,
+    ): Boolean = (needsReconcile || directVisit) &&
+        !(homeAt != null && freshWake(now, homeAt)) &&
+        !(notificationAt != null && freshWake(now, notificationAt))
+
     // Only a terminal, server-proven pair may supersede a weak *older* self message.
     // Never skip uncertain inbound content, media, a group, or a newer row below the proof.
     private fun terminalFrame(
@@ -67,7 +75,7 @@ internal object PatrolRecovery {
         parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen, blocks: List<OcrLineBlock>,
         preview: String, proof: String?,
     ): Boolean {
-        if (proof.isNullOrBlank() || preview.length < 16 || VerifiedOperatorCommand.digest(preview) != proof ||
+        if (proof.isNullOrBlank() || preview.length < 16 ||
             !terminalFrame(parsed, blocks) || parsed.items.size < 3
         ) return false
         // One OCR line can lose its green container between two verified right-side fragments.
@@ -88,7 +96,11 @@ internal object PatrolRecovery {
             row.secondaryConfidence !in 0.96f..1f || row.secondaryText.trim() != gap.text
         ) return false
         val joined = start.text + gap.text + end.text
-        return VerifiedSendOcrPolicy.criticalTokens(joined) == VerifiedSendOcrPolicy.criticalTokens(preview) &&
+        // The preview is bounded to 160 code points. Only the full joined text
+        // can prove a longer reply. Punctuation folding needs a complete server copy.
+        if (matchesServerTail(joined, preview, proof)) return true
+        return VerifiedOperatorCommand.digest(preview) == proof &&
+            VerifiedSendOcrPolicy.criticalTokens(joined) == VerifiedSendOcrPolicy.criticalTokens(preview) &&
             VerifiedSendOcrPolicy.canonicalForCompare(joined) == VerifiedSendOcrPolicy.canonicalForCompare(preview)
     }
 

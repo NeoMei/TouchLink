@@ -144,6 +144,16 @@ class PatrolRecoveryTest {
         assertTrue(PatrolRecovery.reliableTail(confirmed, emptyList()))
     }
 
+    @Test fun managerRetryRequiresRecentEvidenceWhileReconciling() {
+        val now = 100_000L
+        assertTrue(PatrolRecovery.managerReadOnly(true, true, now, null, null))
+        assertTrue(PatrolRecovery.managerReadOnly(true, false, now, null, null))
+        assertFalse(PatrolRecovery.managerReadOnly(true, false, now, null, now - 60_000L))
+        assertFalse(PatrolRecovery.managerReadOnly(true, true, now, now - 10_000L, null))
+        assertTrue(PatrolRecovery.managerReadOnly(true, false, now, now - 60_001L, now + 1))
+        assertFalse(PatrolRecovery.managerReadOnly(false, false, now, null, null))
+    }
+
     @Test fun releaseNeedsExactServerReceiptAndSameTwoLatestBubbles() {
         val anchor = WeChatChatBackfillVerifier.ParsedChatItem(
             "示例", WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND, "text", "",
@@ -203,5 +213,14 @@ class PatrolRecoveryTest {
         assertFalse(accepted(frame.copy(items = listOf(start, gap, end.copy(text = "共五件。")))))
         assertFalse(accepted(frame.copy(items = listOf(start, gap, end.copy(hasBubbleContainerProof = false)))))
         assertFalse(accepted(frame.copy(items = listOf(start, gap, end, gap))))
+        val longStart = start.copy(text = "长".repeat(160))
+        val longFrame = frame.copy(items = listOf(longStart, gap, end))
+        val full = longStart.text + gap.text + end.text
+        val digest = VerifiedOperatorCommand.digest(full)
+        assertTrue(accepted(longFrame, digest = digest, text = full.take(160)))
+        assertFalse(accepted(longFrame, digest = digest, text = "短".repeat(160)))
+        assertFalse(accepted(longFrame, digest = VerifiedOperatorCommand.digest(full + "新"), text = full.take(160)))
+        assertFalse(accepted(longFrame.copy(items = listOf(longStart, gap, end.copy(text = "共四件。"))),
+            digest = digest, text = full.take(160)))
     }
 }

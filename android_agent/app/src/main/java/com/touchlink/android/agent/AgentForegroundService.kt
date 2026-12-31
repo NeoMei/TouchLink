@@ -5103,8 +5103,13 @@ class AgentForegroundService : Service() {
         if (!guardDec.allowed) return
 
         if (activeContact.role == ContactVerificationRole.MANAGER) {
-            unreadHomeTriggerCountByContact.remove(activeContact.stableContactId)
-            unreadHomePreviewByContact.remove(activeContact.stableContactId)
+            val managerId = activeContact.stableContactId
+            val homeAt = unreadHomeTriggerAtMs[managerId]
+            val notification = recentNotifTextByContact[managerId]
+            val now = System.currentTimeMillis()
+            val readOnly = PatrolRecovery.managerReadOnly(
+                needsReconcile, autoEnteredForReconcile, now, homeAt, notification?.second,
+            )
             val managerVerifiedClean = stageOperatorCommandFromOcr(
                 blocks = frame.blocks,
                 input = winIn,
@@ -5112,9 +5117,19 @@ class AgentForegroundService : Service() {
                 online = AgentRuntime.wsState.value == WsConnState.REGISTERED,
                 unlocked = svc.isDeviceInteractiveAndUnlocked(),
                 silentAutoPoll = true,
-                reconcileOnly = autoEnteredForReconcile || (needsReconcile && !autoEnteredFromPatrol),
-                releaseProof = profile.reconcileTailProofs[activeContact.stableContactId],
+                reconcileOnly = readOnly,
+                releaseProof = profile.reconcileTailProofs[managerId],
             )
+            val consumed = managerVerifiedClean || operatorActionInFlight.get()
+            if (homeAt != null && (consumed || !PatrolRecovery.freshWake(now, homeAt)) &&
+                unreadHomeTriggerAtMs.remove(managerId, homeAt)
+            ) {
+                unreadHomeTriggerCountByContact.remove(managerId)
+                unreadHomePreviewByContact.remove(managerId)
+            }
+            if (notification != null && (consumed || !PatrolRecovery.freshWake(now, notification.second))) {
+                recentNotifTextByContact.remove(managerId, notification)
+            }
             if (managerVerifiedClean && sameRound() && directVisitId == activeContact.stableContactId &&
                 WeChatIsolationController.engine.getActiveVerifiedContact()?.verificationId == activeContact.verificationId &&
                 WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId == frame.windowId &&
