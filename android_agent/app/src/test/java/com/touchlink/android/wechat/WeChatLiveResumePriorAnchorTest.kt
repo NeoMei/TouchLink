@@ -270,6 +270,8 @@ class WeChatLiveResumePriorAnchorTest {
         assertEquals(574, LocalScreenOcrCapture.computeContrastRecheckCropBottomNorm(intArrayOf(189, 480, 812, 574)))
         assertEquals(290, LocalScreenOcrCapture.computeContrastRecheckCropBottomNorm(intArrayOf(150, 230, 560, 290)))
         assertEquals(895, LocalScreenOcrCapture.computeContrastRecheckCropBottomNorm(intArrayOf(150, 860, 560, 920)))
+        assertEquals(895, LocalScreenOcrCapture.computeContrastRecheckCropBottomNorm(intArrayOf(176, 888, 548, 910)))
+        assertEquals(895, LocalScreenOcrCapture.computeContrastRecheckCropBottomNorm(intArrayOf(176, 905, 548, 935)))
     }
 
     private fun realisticTwoLineBubbleFrame(correctionApplied: Boolean, extra: List<OcrLineBlock> = emptyList()): List<OcrLineBlock> {

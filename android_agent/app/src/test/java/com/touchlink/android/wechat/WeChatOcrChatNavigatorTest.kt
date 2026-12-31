@@ -496,4 +496,53 @@ class WeChatOcrChatNavigatorTest {
         )
         assertTrue("Expected cold-start unverified history to fail closed, got $coldStart", coldStart.isEmpty())
     }
+
+    @Test
+    fun classifyScreenRecognizesModernWeChatSearchPageWithoutCancelButton() {
+        fun frameOf(blocks: List<OcrLineBlock>) = WeChatOcrChatNavigator.WindowOcrFrame(
+            windowId = 42,
+            windowTitle = "微信",
+            osWindowUserMatchPrimary = true,
+            visibleWindows = emptyList(),
+            blocks = blocks,
+        )
+
+        val modernEmptySearch = frameOf(
+            listOf(
+                blk("搜索本地或网络结果", 180, 72, 610, 102),
+                blk("最近在搜", 40, 165, 220, 195),
+                blk("按住说话 问AI", 340, 540, 660, 580),
+            )
+        )
+        assertTrue(
+            WeChatOcrChatNavigator.classifyScreen(modernEmptySearch) is WeChatOcrChatNavigator.PrimaryScreenKind.SearchPage,
+        )
+
+        val modernPopulatedSearch = frameOf(
+            listOf(
+                blk("DianDianMusic", 180, 72, 520, 102),
+                blk("点点", 180, 185, 300, 212),
+                blk("微信号: DianDianMusic", 180, 218, 560, 244),
+                blk("查找账号:DianDianMusic", 170, 278, 650, 308),
+                blk("搜索网络结果", 110, 355, 360, 382),
+            )
+        )
+        assertTrue(
+            WeChatOcrChatNavigator.classifyScreen(modernPopulatedSearch) is WeChatOcrChatNavigator.PrimaryScreenKind.SearchPage,
+        )
+
+        val homeListWithTabs = frameOf(
+            listOf(
+                blk("微信(13)", 400, 58, 600, 92),
+                blk("Mac已登录", 180, 125, 420, 155),
+                blk("微信", 80, 940, 170, 975),
+                blk("通讯录", 330, 940, 440, 975),
+                blk("发现", 580, 940, 670, 975),
+                blk("我", 840, 940, 910, 975),
+            )
+        )
+        assertTrue(
+            WeChatOcrChatNavigator.classifyScreen(homeListWithTabs) is WeChatOcrChatNavigator.PrimaryScreenKind.HomeList,
+        )
+    }
 }

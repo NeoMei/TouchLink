@@ -1846,7 +1846,9 @@ object LocalScreenOcrCapture {
      */
     internal fun computeContrastRecheckCropBottomNorm(boundsNorm: IntArray): Int {
         if (boundsNorm.size != 4) return 895
-        return boundsNorm[3].coerceIn(boundsNorm[1] + 8, 895)
+        val top = boundsNorm[1].coerceIn(0, 895)
+        if (top + 8 > 895) return 895
+        return boundsNorm[3].coerceIn(top + 8, 895)
     }
 
     /**
