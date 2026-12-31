@@ -1725,3 +1725,40 @@ async def test_channel_reconcile_rejects_empty_tree_wrong_screen_account_and_ver
         assert ev_after_ok["needs_unread_reconcile"] is False
     finally:
         await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_patrol_clean_ws_ack_after_commit_rechecks_generation_under_lock_pg(pg_reg_env):
+    from app.services.wechat_cs_device_assignment import compute_reconcile_epoch
+
+    db, sub_id = pg_reg_env["db"], pg_reg_env["sub_id"]
+    phone = _SimRelayPhone(pg_reg_env["ws_url"], "dev-pg-reg-01", pg_reg_env["real_tok"], _real_caps())
+    await phone.connect()
+    try:
+        async with db.session_factory() as session:
+            sub = await session.get(ServiceSubscription, sub_id, with_for_update=True)
+            assert sub.needs_unread_reconcile
+            payload = {
+                "subscription_id": sub_id, "binding_version": sub.binding_version,
+                "verified_wechat_id": sub.wechat_id, "wechat_clone_slot": "primary",
+                "android_user_id": 0, "verified_contacts_clean": True, "top_header_clean": True,
+                "reconcile_epoch": compute_reconcile_epoch(sub),
+            }
+            waiting = await phone.send_event_no_wait(
+                "WECHAT_PATROL_HOME_CLEAN", payload, "hold_old", method="event.pushEventWithAck",
+            )
+            await asyncio.sleep(0.12)
+            assert not waiting.done()
+            sub.require_unread_reconcile()
+            await session.commit()
+            current = compute_reconcile_epoch(sub)
+            assert current != payload["reconcile_epoch"]
+        assert (await asyncio.wait_for(waiting, 4))["result"] == {"ok": False, "applied": False}
+        async with db.session_factory() as session:
+            assert (await session.get(ServiceSubscription, sub_id)).needs_unread_reconcile
+        ack = await phone.push_event("WECHAT_PATROL_HOME_CLEAN", {**payload, "reconcile_epoch": current}, "current")
+        assert ack["result"] == {"ok": True, "applied": True}
+        async with db.session_factory() as session:
+            assert not (await session.get(ServiceSubscription, sub_id)).needs_unread_reconcile
+    finally:
+        await phone.close()

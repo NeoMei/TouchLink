@@ -545,4 +545,46 @@ class WeChatOcrChatNavigatorTest {
             WeChatOcrChatNavigator.classifyScreen(homeListWithTabs) is WeChatOcrChatNavigator.PrimaryScreenKind.HomeList,
         )
     }
+
+    @Test fun searchWordsInsidePrivateOrGroupChatsAreNotSearchScreens() {
+        for (title in listOf("联系人甲", "讨论组(3)", "搜索")) {
+            val f = frameOf(
+                blk(title, 380, 60, 580, 100),
+                blk("最近在搜", 180, 220, 440, 250),
+                blk("查找账号:demo", 190, 320, 620, 360),
+                blk("搜索网络结果", 180, 440, 450, 480),
+            )
+            assertFalse(WeChatOcrChatNavigator.classifyScreen(f) is WeChatOcrChatNavigator.PrimaryScreenKind.SearchPage)
+        }
+    }
+
+    @Test fun selectOnlyUniqueExactContactAboveOtherSearchSections() {
+        val query = blk("wx_demo", 180, 72, 460, 100)
+        val name = blk("测试联系人", 182, 185, 440, 211)
+        val id = blk("微信号：wx_demo", 180, 217, 530, 244)
+        val more = blk("搜索网络结果", 120, 500, 550, 530)
+        fun pick(vararg rows: OcrLineBlock) =
+            WeChatOcrChatNavigator.uniqueSearchResult(listOf(query) + rows + more, "测试联系人", "wx_demo")
+        assertEquals(name, pick(name, id))
+        for (label in listOf("朋友圈运营", "公众号助手", "小程序开发", "文章编辑")) {
+            val target = name.copy(text = label)
+            assertEquals(target, WeChatOcrChatNavigator.uniqueSearchResult(listOf(query, target, id, more), label, "wx_demo"))
+        }
+        assertEquals(null, pick(name, id.copy(text = "微信号：wx_demo1")))
+        assertEquals(null, pick(name.copy(confidence = 0.35f), id))
+        assertEquals(null, pick(name, id.copy(secondaryText = "微信号:wx_other", secondaryConfidence = 0.95f)))
+        assertEquals(null, pick(name, name, id))
+        for (section in listOf("公众号", "群聊", "聊天记录", "小程序", "查找账号", "搜索网络结果")) {
+            assertEquals(null, pick(blk(section, 60, 140, 380, 164), name, id))
+        }
+    }
+
+    @Test fun skipInvalidOrClippedContrastCropsBeforeCreatingRects() {
+        assertTrue(LocalScreenOcrCapture.hasUsableContrastBounds(intArrayOf(100, 887, 300, 910)))
+        for (y in listOf(888, 895, 896, 999, Int.MAX_VALUE, -1)) {
+            assertFalse(LocalScreenOcrCapture.hasUsableContrastBounds(intArrayOf(100, y, 300, 920)))
+        }
+        assertFalse(LocalScreenOcrCapture.hasUsableContrastBounds(intArrayOf(20, 250, 20, 300)))
+        assertFalse(LocalScreenOcrCapture.hasUsableContrastBounds(intArrayOf(0, 1)))
+    }
 }

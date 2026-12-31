@@ -659,4 +659,32 @@ class WeChatManagedProfileTest {
             WeChatIsolationController.managedPermanentContacts().map { it.stableContactId },
         )
     }
+
+    @Test fun authoritativeEmptyHeartbeatRevokesVaultAndEngineWithoutDroppingPrimary() {
+        var vault: com.touchlink.android.wechat.PermanentVerificationVaultSnapshot? = null
+        WeChatIsolationController.installPermanentVaultStore({ vault }, { vault = it })
+        try {
+            val mgr = WsManagedProfileSessionManager(nowProvider = { 20_000L })
+            val conn = mgr.openConnection("dev_managed_1", hasDeviceAuth = true)
+            mgr.recordRegisterRequest(conn, "reg")
+            val profile = managedJson().put("reconcile_epoch", "scope1").put(
+                "permanent_verified_contacts",
+                JSONArray().put(JSONObject().put("contact_verification_id", "receipt")
+                    .put("stable_contact_id", "stable1").put("contact_display_name", "测试甲").put("live_role", "customer")),
+            )
+            mgr.handleRegisterResponse(conn, "reg", JSONObject().put("id", "reg").put("result",
+                JSONObject().put("ok", true).put("wechat_managed_profile", profile)), "dev_managed_1", true)
+            verifyPrimaryMeTab("wxid_managed_primary", "受管客服主号")
+            assertEquals(1, vault?.contacts?.size)
+            assertTrue(WeChatIsolationController.engine.hasAnyPermanentVerifiedContacts())
+            mgr.handlePeerManagedProfile(conn, "revoke", managedJson().put("reconcile_epoch", "scope2"), "dev_managed_1", true)
+            assertEquals(0, vault?.contacts?.size)
+            assertFalse(WeChatIsolationController.engine.hasAnyPermanentVerifiedContacts())
+            // A fresh Me-tab check remains valid. No permanent proof survives without a receipt.
+            assertFalse(WeChatIsolationController.engine.hasPermanentPrimaryProof())
+            assertTrue(AgentRuntime.wechatPrimaryVerified.value)
+        } finally {
+            WeChatIsolationController.installPermanentVaultStore({ null }, {})
+        }
+    }
 }

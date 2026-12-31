@@ -1,3 +1,4 @@
+import hashlib
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -8,6 +9,7 @@ from app.db.models import (
     ServiceSubscription,
     User,
     WeChatCsChannelGrant,
+    WeChatCsCustomer,
     WeChatCsDeviceAuthorization,
     WeChatCsManagedDeviceAssignment,
 )
@@ -32,6 +34,8 @@ def _registered_hub():
 
 def _base_perm_config(*, device_id="dev_rec", binding_version=2, wechat_id="neomei", contacts=None):
     return {
+        "operator_relay": {"enabled": True, "binding_state": "bound", "operator_wechat_id": "DianDianMusic",
+                           "stable_contact_id_verified": True},
         "permanent_verifications": {
             "binding_version": binding_version,
             "device_id": device_id,
@@ -126,7 +130,12 @@ async def test_managed_profile_exposes_reconcile_state_and_epoch():
                 wechat_id="neomei",
                 wechat_account_name="梅雪峰",
             )
-            s.add_all([u, d, sub, auth, grant, assign])
+            full_tail = "长" * 160 + "末尾"
+            customer = WeChatCsCustomer(
+                subscription_id=sub.id, user_id=u.id, customer_name="fixture", stable_contact_id="quukk2026",
+                stable_contact_binding_version=2, stable_contact_verified=True, last_reply_text=full_tail,
+            )
+            s.add_all([u, d, sub, auth, grant, assign, customer])
             await s.commit()
 
             profile = await resolve_device_managed_profile(
@@ -135,6 +144,8 @@ async def test_managed_profile_exposes_reconcile_state_and_epoch():
                 expected_token_hash="tok_rec",
             )
             assert profile["enabled"] is True
+            assert profile["known_contact_tails"]["quukk2026"] == full_tail[:160]
+            assert profile["known_contact_tail_digests"]["quukk2026"] == hashlib.sha256(full_tail.encode()).hexdigest()
             assert profile["needs_unread_reconcile"] is True
             assert profile["reconcile_epoch"] == compute_reconcile_epoch(sub)
             assert profile["reconcile_epoch"].startswith("v2:r:")
@@ -273,3 +284,26 @@ async def test_scoped_reconcile_fail_closed_invariants_and_full_clearance():
             assert (await s.get(ServiceSubscription, "sub_rec")).needs_unread_reconcile is True
     finally:
         await db.close()
+
+
+def test_reconcile_scope_is_bound_to_complete_receipts_and_current_operator():
+    from app.services.wechat_cs_device_assignment import extract_authoritative_permanent_contacts
+
+    sub = ServiceSubscription(binding_version=2, channel_config_json=_base_perm_config())
+    def contacts():
+        return extract_authoritative_permanent_contacts(
+            sub, device_id="dev_rec", binding_version=2, verified_wechat_id="neomei"
+        )
+
+    assert len(contacts()) == 2
+    before = compute_reconcile_epoch(sub)
+    sub.channel_config_json["operator_relay"]["operator_wechat_id"] = "new_operator"
+    assert compute_reconcile_epoch(sub) != before
+    assert contacts() == []
+    for field, value in (("binding_version", "two"), ("wechat_clone_slot", "clone"), ("contacts", {"unknown": {}})):
+        sub.channel_config_json = _base_perm_config()
+        sub.channel_config_json["permanent_verifications"][field] = value
+        assert contacts() == []
+    sub.channel_config_json = _base_perm_config()
+    sub.channel_config_json["permanent_verifications"]["contacts"]["customer:quukk2026"]["contact_verification_id"] = "new"
+    assert compute_reconcile_epoch(sub) != before

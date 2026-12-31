@@ -762,6 +762,7 @@ async def update_wechat_cs_config(
 ):
     eff_sub_id = req.subscription_id or subscription_id
     sub, _ = await _ensure_sub_for_user(session, user=user, subscription_id=eff_sub_id)
+    await session.refresh(sub, with_for_update=True)
 
     next_dev = req.bound_device_id.strip() if req.bound_device_id is not None else sub.bound_device_id
     next_slot = req.wechat_clone_slot if req.wechat_clone_slot in ("primary", "clone") else sub.wechat_clone_slot
@@ -852,7 +853,7 @@ async def update_wechat_cs_config(
 
     if binding_changed:
         sub.binding_version = int(getattr(sub, "binding_version", 1) or 1) + 1
-        sub.needs_unread_reconcile = True
+        sub.require_unread_reconcile()
         cancelled_stale = await cancel_stale_outbound_for_binding(
             session, subscription_id=sub.id, new_binding_version=sub.binding_version
         )
@@ -928,6 +929,7 @@ async def bind_wechat_cs_account_from_app(
     """Called by Android App (or Console) after the user logs into their customer service WeChat account."""
     eff_sub_id = req.subscription_id or subscription_id
     sub, _ = await _ensure_sub_for_user(session, user=user, subscription_id=eff_sub_id)
+    await session.refresh(sub, with_for_update=True)
     next_slot = "clone" if req.wechat_clone_slot == "clone" else "primary"
     next_dev = req.device_id.strip() if req.device_id.strip() else sub.bound_device_id
     if next_dev:
@@ -958,7 +960,7 @@ async def bind_wechat_cs_account_from_app(
     sub.bound_device_id = next_dev
     if changed:
         sub.binding_version = int(getattr(sub, "binding_version", 1) or 1) + 1
-        sub.needs_unread_reconcile = True
+        sub.require_unread_reconcile()
         await cancel_stale_outbound_for_binding(
             session, subscription_id=sub.id, new_binding_version=sub.binding_version
         )
@@ -2231,7 +2233,10 @@ async def _dispatch_wechat_cs_mcp_tool(
                 async with db.session_factory() as session:
                     db_sub = await session.get(ServiceSubscription, fresh_sub.id)
                     ingested = (
-                        await ingest_unread_candidates_from_obs(session, sub=db_sub, obs=obs_dict)
+                        await ingest_unread_candidates_from_obs(
+                            session, sub=db_sub, obs=obs_dict, expected_generation=fresh_sub.reconcile_generation,
+                            expected_binding_version=fresh_sub.binding_version,
+                        )
                         if db_sub is not None
                         else []
                     )
@@ -2883,6 +2888,7 @@ async def reconcile_wechat_cs_channel_unread(
                 ws_hub=ws_hub,
                 dev=dev_row,
                 expected_binding_version=expected_bv,
+                expected_generation=fresh.reconcile_generation,
                 require_account_proof=True,
             )
         except ValueError as exc:

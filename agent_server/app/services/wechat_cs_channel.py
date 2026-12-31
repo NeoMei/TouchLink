@@ -714,6 +714,16 @@ def _resolve_notification_source_slot(
     return (implied_slots[0] if implied_slots else ""), resolved_uid, ""
 
 
+async def _serialize_sqlite_reconcile(session: AsyncSession, *, device_id: str = "", sub_id: str = "") -> None:
+    # SQLite ignores FOR UPDATE. Start the write transaction before reading the snapshot.
+    if session.get_bind().dialect.name == "sqlite":
+        scope = "id=:value" if sub_id else "bound_device_id=:value"
+        await session.execute(
+            text(f"UPDATE service_subscriptions SET event_seq=event_seq WHERE {scope}"),
+            {"value": sub_id or device_id},
+        )
+
+
 async def record_device_home_patrol_clean(
     db,
     ws_hub,
@@ -754,27 +764,29 @@ async def record_device_home_patrol_clean(
     if not sub_id or not verified_wxid or type(raw_bv) is not int or raw_bv <= 0:
         return False
 
-    scoped_epoch = ""
+    scoped_epoch = raw.get("reconcile_epoch")
+    if not isinstance(scoped_epoch, str) or not scoped_epoch:
+        return False
     reconciled_ids: set[str] = set()
     if is_scoped_clean:
-        raw_epoch = raw.get("reconcile_epoch")
         raw_ids = raw.get("reconciled_stable_contact_ids")
-        if not isinstance(raw_epoch, str) or not raw_epoch.strip():
-            return False
         if not isinstance(raw_ids, list) or not raw_ids:
             return False
         for item in raw_ids:
             if not isinstance(item, str) or not item.strip():
                 return False
             reconciled_ids.add(item.strip())
-        scoped_epoch = raw_epoch.strip()
+        if len(reconciled_ids) != len(raw_ids):
+            return False
 
     sess = ws_hub.get_session(device_id) if (ws_hub is not None and device_id) else None
     if sess is None or not getattr(sess, "registered", False):
         return False
     async with db.session_factory() as session:
-        sub = await session.get(ServiceSubscription, sub_id)
-        if sub is None or sub.status != "active":
+        await _serialize_sqlite_reconcile(session, sub_id=sub_id)
+        sub = await session.get(ServiceSubscription, sub_id, with_for_update=True)
+        if (sub is None or sub.status != "active" or sub.service_code != "wechat_cs"
+                or sub.channel_type != "device_wechat" or (sub.expires_at and _as_utc(sub.expires_at) <= utcnow())):
             return False
         if (sub.bound_device_id or "").strip() != device_id:
             return False
@@ -784,15 +796,14 @@ async def record_device_home_patrol_clean(
             return False
         if (sub.wechat_id or "").strip() != verified_wxid:
             return False
-        if is_scoped_clean:
-            from app.services.wechat_cs_device_assignment import (
-                compute_reconcile_epoch,
-                extract_authoritative_permanent_contacts,
-            )
+        from app.services.wechat_cs_device_assignment import (
+            compute_reconcile_epoch,
+            extract_authoritative_permanent_contacts,
+        )
 
-            expected_epoch = compute_reconcile_epoch(sub)
-            if scoped_epoch != expected_epoch:
-                return False
+        if scoped_epoch != compute_reconcile_epoch(sub):
+            return False
+        if is_scoped_clean:
             expected_contacts = extract_authoritative_permanent_contacts(
                 sub,
                 device_id=device_id,
@@ -800,8 +811,17 @@ async def record_device_home_patrol_clean(
                 verified_wechat_id=verified_wxid,
             )
             expected_ids = {c["stable_contact_id"] for c in expected_contacts if c.get("stable_contact_id")}
-            if not expected_ids or not expected_ids.issubset(reconciled_ids):
+            customer_ids = {c["stable_contact_id"] for c in expected_contacts if c["live_role"] == "customer"}
+            verified = (await session.scalars(select(WeChatCsCustomer.stable_contact_id).where(
+                WeChatCsCustomer.subscription_id == sub_id,
+                WeChatCsCustomer.stable_contact_binding_version == raw_bv,
+                WeChatCsCustomer.stable_contact_verified.is_(True),
+                WeChatCsCustomer.is_group.is_(False),
+            ))).all()
+            if not expected_ids or expected_ids != reconciled_ids or not set(verified).issubset(customer_ids):
                 return False
+        if getattr(sess, "closed", False) or (getattr(sess, "ws_session_id", None) and ws_hub.get_session(device_id) is not sess):
+            return False
         if sub.needs_unread_reconcile:
             sub.needs_unread_reconcile = False
             await session.commit()
@@ -841,6 +861,7 @@ async def record_device_notification_event(
     wake_sub_ids: list[str] = []
 
     async with db.session_factory() as session:
+        await _serialize_sqlite_reconcile(session, device_id=device_id)
         subs = list(
             (
                 await session.execute(
@@ -848,7 +869,7 @@ async def record_device_notification_event(
                         ServiceSubscription.service_code == "wechat_cs",
                         ServiceSubscription.status == "active",
                         ServiceSubscription.bound_device_id == device_id,
-                    ).order_by(ServiceSubscription.id)
+                    ).order_by(ServiceSubscription.id).with_for_update()
                 )
             ).scalars().all()
         )
@@ -878,7 +899,7 @@ async def record_device_notification_event(
             slot_subs = [s for s in valid_subs if (s.wechat_clone_slot or "primary") == hint_slot]
             if len(slot_subs) > 1:
                 for s in slot_subs:
-                    s.needs_unread_reconcile = True
+                    s.require_unread_reconcile()
                 await session.commit()
                 return []
             matched_subs = slot_subs
@@ -893,7 +914,7 @@ async def record_device_notification_event(
         if not matched_subs:
             if ambiguous_multi:
                 for s in valid_subs:
-                    s.needs_unread_reconcile = True
+                    s.require_unread_reconcile()
                 await session.commit()
             return []
 
@@ -988,7 +1009,7 @@ async def record_device_notification_event(
 
             sub.last_notification_at = now
             if ambiguous_multi:
-                sub.needs_unread_reconcile = True
+                sub.require_unread_reconcile()
             dedupe_key = f"notif:{device_id}:{sub.wechat_clone_slot}:{ts_ms or int(now.timestamp())}:{digest}"
             cname = clean_title if clean_title and clean_title not in ("微信", "WeChat") else ""
             _, created = await append_channel_event(
@@ -1071,6 +1092,7 @@ async def record_device_connection_change(
 ) -> None:
     """Persists device offline / reconnect events and marks subscriptions for unread reconciliation."""
     async with db.session_factory() as session:
+        await _serialize_sqlite_reconcile(session, device_id=device_id)
         subs = list(
             (
                 await session.execute(
@@ -1078,7 +1100,7 @@ async def record_device_connection_change(
                         ServiceSubscription.service_code == "wechat_cs",
                         ServiceSubscription.status == "active",
                         ServiceSubscription.bound_device_id == device_id,
-                    ).order_by(ServiceSubscription.id)
+                    ).order_by(ServiceSubscription.id).with_for_update()
                 )
             ).scalars().all()
         )
@@ -1087,7 +1109,7 @@ async def record_device_connection_change(
 
         now = utcnow()
         for sub in subs:
-            sub.needs_unread_reconcile = True
+            sub.require_unread_reconcile()
             if connected:
                 sub.last_device_reconnect_at = now
                 warning = "设备已重连，离线期间可能存在未捕获通知，请重新核对未读消息列表；无法补回的历史消息需人工确认"
@@ -1226,6 +1248,8 @@ def _persist_permanent_verification_on_sub(
     else:
         contacts_map = {}
 
+    if sub.needs_unread_reconcile and f"{live_role}:{stable_id}" not in contacts_map:
+        sub.require_unread_reconcile()
     contacts_map[f"{live_role}:{stable_id}"] = {
         "contact_verification_id": ctv_id,
         "stable_contact_id": stable_id,
@@ -3469,11 +3493,18 @@ async def ingest_unread_candidates_from_obs(
     ws_hub=None,
     dev: Device | None = None,
     expected_binding_version: int | None = None,
+    expected_generation: str | None = None,
     require_account_proof: bool = False,
 ) -> list[dict[str, Any]]:
     """Extracts unread candidates from observation and persists deduplicated `unread_detected` events."""
     from app.services.wechat_operator_relay import get_operator_relay_config, is_operator_private_chat
 
+    await session.flush()
+    original_generation = sub.reconcile_generation if expected_generation is None else expected_generation
+    await _serialize_sqlite_reconcile(session, sub_id=sub.id)
+    await session.refresh(sub, with_for_update=True)
+    if original_generation != sub.reconcile_generation:
+        raise ValueError("RECONCILE_GENERATION_CHANGED: 未读状态已更新，请重新核对")
     obs_dict = validate_reconcile_home_observation(
         obs,
         sub=sub,
@@ -3565,7 +3596,10 @@ async def ingest_unread_candidates_from_obs(
             meta_json={"x": item.get("x"), "y": item.get("y")},
         )
         recorded.append({"customer_name": cname, "preview": preview, "seq": ev.seq, "created": created})
-    sub.needs_unread_reconcile = needs_reconcile_review
+    if needs_reconcile_review:
+        sub.require_unread_reconcile()
+    else:
+        sub.needs_unread_reconcile = False
     await session.flush()
     return recorded
 
@@ -3633,6 +3667,7 @@ async def _resolve_device_primary_ingress_subscription(
         return None, claim_err_code, claim_err_detail, False
 
     cur_now = _as_utc(now) or utcnow()
+    await _serialize_sqlite_reconcile(session, device_id=device_id)
     subs = list(
         (
             await session.execute(
@@ -3641,7 +3676,7 @@ async def _resolve_device_primary_ingress_subscription(
                     ServiceSubscription.status == "active",
                     ServiceSubscription.channel_type == "device_wechat",
                     ServiceSubscription.bound_device_id == device_id,
-                ).order_by(ServiceSubscription.id)
+                ).order_by(ServiceSubscription.id).with_for_update()
             )
         ).scalars().all()
     )

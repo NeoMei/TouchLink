@@ -2486,9 +2486,12 @@ object WeChatIsolationController {
                 val permContactsChanged = profile.permanentVerifiedContacts != prev.permanentVerifiedContacts
                 val reconcileStateChanged = profile.needsUnreadReconcile != prev.needsUnreadReconcile ||
                     profile.reconcileEpoch != prev.reconcileEpoch
-                if (profile.knownContactTails != prev.knownContactTails || permContactsChanged || reconcileStateChanged) {
+                if (profile.knownContactTails != prev.knownContactTails ||
+                    profile.knownContactTailDigests != prev.knownContactTailDigests || permContactsChanged || reconcileStateChanged
+                ) {
                     activeManagedProfile = prev.copy(
                         knownContactTails = profile.knownContactTails,
+                        knownContactTailDigests = profile.knownContactTailDigests,
                         permanentVerifiedContacts = profile.permanentVerifiedContacts,
                         needsUnreadReconcile = profile.needsUnreadReconcile,
                         reconcileEpoch = profile.reconcileEpoch,
@@ -2496,7 +2499,7 @@ object WeChatIsolationController {
                     AgentRuntime.setWechatManagedProfile(activeManagedProfile)
                 }
                 engine.updateConfig(effectiveConfigLocked(effectiveSettings))
-                if (permContactsChanged && activeManagedProfile.permanentVerifiedContacts.isNotEmpty()) {
+                if (permContactsChanged || profile.reconcileEpoch.isNotBlank()) {
                     mergeServerPermanentContactsIntoVaultLocked(activeManagedProfile)
                 }
                 hydratePermanentVaultLocked()
@@ -2642,9 +2645,10 @@ object WeChatIsolationController {
         if (!profile.active || profile.wechatId.isBlank() || profile.subscriptionId.isBlank() || profile.bindingVersion <= 0) {
             return
         }
-        if (profile.permanentVerifiedContacts.isEmpty()) return
-        val saver = permanentVaultSaveHook ?: return
-        val existing = loadStoredPermanentVaultLocked()?.takeIf { v ->
+        val authoritative = profile.reconcileEpoch.isNotBlank()
+        if (!authoritative && profile.permanentVerifiedContacts.isEmpty()) return
+        val saver = permanentVaultSaveHook
+        val existing = (loadStoredPermanentVaultLocked() ?: engine.exportPermanentVerificationVault())?.takeIf { v ->
             v.primaryWechatId == profile.wechatId &&
                 v.subscriptionId == profile.subscriptionId &&
                 v.bindingVersion == profile.bindingVersion &&
@@ -2652,9 +2656,26 @@ object WeChatIsolationController {
         }
         val nowMs = System.currentTimeMillis()
         val mergedByKey = LinkedHashMap<String, VerifiedContactSession>()
-        existing?.contacts?.forEach { c ->
+        val keep = { c: VerifiedContactSession ->
+            !authoritative || profile.permanentVerifiedContacts.any { seed ->
+                seed.stableContactId == c.stableContactId && seed.contactVerificationId == c.serverVerificationId &&
+                    seed.displayName == c.displayTitle &&
+                    (seed.liveRole == "operator") == (c.role == ContactVerificationRole.MANAGER)
+            }
+        }
+        val removed = (existing?.contacts.orEmpty() + engine.exportPermanentVerificationVault()?.contacts.orEmpty())
+            .filterNot(keep)
+        for (c in removed) engine.removePermanentVerifiedContact(c.role, c.stableContactId)
+        if (removed.isNotEmpty()) {
+            liveSessionEpoch++
+            scopedConsentManager.invalidateAll()
+            liveEngine.resetSession("受管联系人核验已变更")
+            AgentRuntime.setWechatContactVerification(false, "", "", false, "")
+        }
+        existing?.contacts?.filter(keep)?.forEach { c ->
             mergedByKey["${c.role.wire}:${c.stableContactId}"] = c
         }
+        if (existing == null && profile.permanentVerifiedContacts.isEmpty()) return
         var addedAny = false
         for (seed in profile.permanentVerifiedContacts) {
             val role = if (seed.liveRole == "operator") ContactVerificationRole.MANAGER else ContactVerificationRole.CUSTOMER
@@ -2689,24 +2710,31 @@ object WeChatIsolationController {
                 addedAny = true
             }
         }
-        if (existing == null || addedAny || !existing.primaryByOcr) {
+        if (existing == null || addedAny || removed.isNotEmpty()) {
             val updatedVault = PermanentVerificationVaultSnapshot(
                 primaryWechatId = profile.wechatId,
                 primaryWechatName = profile.wechatAccountName.ifBlank { existing?.primaryWechatName.orEmpty() },
-                primaryByOcr = true,
+                primaryByOcr = existing?.primaryByOcr ?: true,
                 primaryVerifiedAtMs = existing?.primaryVerifiedAtMs?.takeIf { it > 0L } ?: nowMs,
                 subscriptionId = profile.subscriptionId,
                 bindingVersion = profile.bindingVersion,
                 managedProfileActive = true,
                 contacts = mergedByKey.values.toList(),
             )
-            runCatching { saver.invoke(updatedVault) }
+            runCatching { saver?.invoke(updatedVault) }
+            engine.hydratePermanentVerificationVault(updatedVault)
         }
     }
 
     private fun hydratePermanentVaultLocked() {
         val loader = permanentVaultLoadHook ?: return
         val vault = runCatching { loader.invoke() }.getOrNull() ?: return
+        val profile = activeManagedProfile
+        if (profile.active && profile.reconcileEpoch.isNotBlank() && vault.contacts.any { contact ->
+                profile.permanentVerifiedContacts.none { it.contactVerificationId == contact.serverVerificationId &&
+                    it.stableContactId == contact.stableContactId && it.displayName == contact.displayTitle &&
+                    (it.liveRole == "operator") == (contact.role == ContactVerificationRole.MANAGER) }
+            }) return
         if (engine.hydratePermanentVerificationVault(vault) && engine.hasPermanentPrimaryProof()) {
             val wxId = vault.primaryWechatId.trim()
             if (wxId.isNotEmpty()) {

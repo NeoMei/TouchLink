@@ -161,11 +161,13 @@ async def test_codex_audit_round1_operator_relay_patrol_clean_and_cancel_races(m
                     "wechat_clone_slot": "primary", **invalid,
                 },
             )
+        from app.services.wechat_cs_device_assignment import compute_reconcile_epoch
         cleared_true = await channel.record_device_home_patrol_clean(
             db,
             hub,
             device_id="dev_aud",
             payload={
+                "reconcile_epoch": compute_reconcile_epoch(sub),
                 "verified_contacts_clean": True,
                 "top_header_clean": True,
                 "subscription_id": "sub_aud",
