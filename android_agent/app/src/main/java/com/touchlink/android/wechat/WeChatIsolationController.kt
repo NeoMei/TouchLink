@@ -2485,7 +2485,7 @@ object WeChatIsolationController {
             ) {
                 val permContactsChanged = profile.permanentVerifiedContacts != prev.permanentVerifiedContacts
                 val reconcileStateChanged = profile.needsUnreadReconcile != prev.needsUnreadReconcile ||
-                    profile.reconcileEpoch != prev.reconcileEpoch
+                    profile.reconcileEpoch != prev.reconcileEpoch || profile.reconcileTailProofs != prev.reconcileTailProofs
                 if (profile.knownContactTails != prev.knownContactTails ||
                     profile.knownContactTailDigests != prev.knownContactTailDigests || permContactsChanged || reconcileStateChanged
                 ) {
@@ -2495,6 +2495,7 @@ object WeChatIsolationController {
                         permanentVerifiedContacts = profile.permanentVerifiedContacts,
                         needsUnreadReconcile = profile.needsUnreadReconcile,
                         reconcileEpoch = profile.reconcileEpoch,
+                        reconcileTailProofs = profile.reconcileTailProofs,
                     )
                     AgentRuntime.setWechatManagedProfile(activeManagedProfile)
                 }

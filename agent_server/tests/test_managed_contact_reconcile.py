@@ -12,12 +12,16 @@ from app.db.models import (
     WeChatCsCustomer,
     WeChatCsDeviceAuthorization,
     WeChatCsManagedDeviceAssignment,
+    WeChatCsOperatorCommand,
+    WeChatCsOutboundMessage,
+    WeChatCsRelaySession,
 )
 from app.db.session import DatabaseManager
 from app.services import wechat_cs_channel as channel
 from app.services.wechat_cs_device_assignment import (
     compute_reconcile_epoch,
     resolve_device_managed_profile,
+    reconcile_tail_proofs,
 )
 
 
@@ -307,3 +311,73 @@ def test_reconcile_scope_is_bound_to_complete_receipts_and_current_operator():
     sub.channel_config_json = _base_perm_config()
     sub.channel_config_json["permanent_verifications"]["contacts"]["customer:quukk2026"]["contact_verification_id"] = "new"
     assert compute_reconcile_epoch(sub) != before
+
+
+@pytest.mark.asyncio
+async def test_terminal_evidence_is_bound_to_latest_round_reply_and_binding():
+    db = DatabaseManager("sqlite+aiosqlite:///:memory:")
+    await db.init_db()
+    now = datetime.now(timezone.utc)
+    try:
+        async with db.session_factory() as session:
+            cfg = _base_perm_config()
+            cfg["operator_relay"]["relay_binding_version"] = 3
+            sub = ServiceSubscription(
+                id="s", user_id="u", service_code="wechat_cs", status="active", channel_type="device_wechat",
+                bound_device_id="dev_rec", binding_version=2, wechat_id="neomei", wechat_clone_slot="primary",
+                needs_unread_reconcile=True, channel_config_json=cfg,
+            )
+            shared = dict(subscription_id="s", user_id="u")
+            mgr = dict(**shared, binding_version=2, relay_binding_version=3, handle_code="001",
+                       identity_confidence="verified_device", customer_id="c")
+            proof = "a" * 64
+            command = WeChatCsOperatorCommand(
+                **mgr, status="executed", command_kind="release", sender_wechat_id="DianDianMusic",
+                device_id="dev_rec", source_msg_id="op_" + proof, dedupe_key="liveop:s:op:" + proof,
+                clone_slot="primary", created_at=now,
+            )
+            relay = WeChatCsRelaySession(**mgr, status="released", round_seq=1, client_request_id="r",
+                                         customer_name="fixture", closed_at=now)
+            customer = WeChatCsCustomer(
+                **shared, id="c", stable_contact_id="quukk2026", stable_contact_binding_version=2,
+                stable_contact_verified=True, last_reply_text="fixture", last_message_at=now, last_inbound_seq=3,
+                takeover_version=7, customer_name="fixture",
+            )
+            sent = WeChatCsOutboundMessage(
+                **shared, expected_binding_version=2, expected_takeover_version=7, expected_last_inbound_seq=3,
+                customer_id="c", customer_name="fixture", client_request_id="o", status="ui_displayed",
+                delivery_confidence="ui_verified", device_id="dev_rec", reply_text="fixture", completed_at=now,
+            )
+            session.add_all([User(id="u", username="fixture"), Device(id="dev_rec", owner_user_id="u", token_hash="test"),
+                             sub, customer, command, relay, sent])
+            await session.commit()
+            good = await reconcile_tail_proofs(session, sub)
+            assert good == {"DianDianMusic": proof, "quukk2026": hashlib.sha256(b"fixture").hexdigest()}
+            epoch = compute_reconcile_epoch(sub, good)
+            for obj, attr, bad, removed in (
+                (command, "device_id", "other", "DianDianMusic"), (command, "status", "failed", "DianDianMusic"),
+                (command, "relay_binding_version", 4, "DianDianMusic"), (relay, "status", "active_takeover", "DianDianMusic"),
+                (command, "source_msg_id", "op_" + "b" * 64, "DianDianMusic"),
+                (sent, "status", "unknown", "quukk2026"), (sent, "expected_last_inbound_seq", 2, "quukk2026"),
+                (sent, "delivery_confidence", "pending", "quukk2026"), (customer, "takeover_version", 8, "quukk2026"),
+            ):
+                saved = getattr(obj, attr)
+                setattr(obj, attr, bad)
+                await session.flush()
+                reduced = await reconcile_tail_proofs(session, sub)
+                assert removed not in reduced and len(reduced) == 1
+                assert compute_reconcile_epoch(sub, reduced) != epoch
+                setattr(obj, attr, saved)
+            session.add(WeChatCsOperatorCommand(**mgr, command_kind="reply", dedupe_key="other",
+                                                created_at=now + timedelta(seconds=1)))
+            await session.commit()
+            assert "DianDianMusic" not in await reconcile_tail_proofs(session, sub)
+        assert not await channel.record_device_home_patrol_clean(
+            db, _registered_hub(), device_id="dev_rec",
+            payload=dict(subscription_id="s", verified_wechat_id="neomei", binding_version=2, android_user_id=0,
+                         wechat_clone_slot="primary", top_header_clean=False, verified_contacts_clean=True,
+                         reconcile_scope="managed_contacts_complete", reconcile_epoch=epoch,
+                         reconcile_direct_visit=True, reconciled_stable_contact_ids=list(good)),
+        )
+    finally:
+        await db.close()

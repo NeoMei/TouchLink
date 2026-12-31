@@ -799,9 +799,10 @@ async def record_device_home_patrol_clean(
         from app.services.wechat_cs_device_assignment import (
             compute_reconcile_epoch,
             extract_authoritative_permanent_contacts,
+            reconcile_tail_proofs,
         )
 
-        if scoped_epoch != compute_reconcile_epoch(sub):
+        if scoped_epoch != compute_reconcile_epoch(sub, await reconcile_tail_proofs(session, sub)):
             return False
         if is_scoped_clean:
             expected_contacts = extract_authoritative_permanent_contacts(

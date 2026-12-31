@@ -143,4 +143,84 @@ class PatrolRecoveryTest {
         assertFalse(PatrolRecovery.reliableTail(confirmed.copy(isGroupDetected = true), emptyList()))
         assertTrue(PatrolRecovery.reliableTail(confirmed, emptyList()))
     }
+
+    @Test fun managerRetryRequiresRecentEvidenceWhileReconciling() {
+        val now = 100_000L
+        assertTrue(PatrolRecovery.managerReadOnly(true, true, now, null, null))
+        assertTrue(PatrolRecovery.managerReadOnly(true, false, now, null, null))
+        assertFalse(PatrolRecovery.managerReadOnly(true, false, now, null, now - 60_000L))
+        assertFalse(PatrolRecovery.managerReadOnly(true, true, now, now - 10_000L, null))
+        assertTrue(PatrolRecovery.managerReadOnly(true, false, now, now - 60_001L, now + 1))
+        assertFalse(PatrolRecovery.managerReadOnly(false, false, now, null, null))
+    }
+
+    @Test fun releaseNeedsExactServerReceiptAndSameTwoLatestBubbles() {
+        val anchor = WeChatChatBackfillVerifier.ParsedChatItem(
+            "示例", WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND, "text", "",
+            intArrayOf(180, 810, 340, 829), hasBubbleContainerProof = true,
+        )
+        val release = anchor.copy(text = "交还 003", bounds = intArrayOf(180, 870, 340, 888))
+        val proof = VerifiedOperatorCommand.submissionDigest("sub", 4, anchor.text, release.text, "")
+        val frame = WeChatChatBackfillVerifier.ParsedPrivateChatScreen(
+            ok = true, items = listOf(anchor, release), hasUncertainNoticeOrBubble = true,
+            uncertainDetail = WeChatChatBackfillVerifier.PrivateChatUncertainDetail.RIGHT_SELF_LOW_CONF,
+        )
+        val rows = frame.items.map { OcrLineBlock(it.text, it.bounds, hasBubbleContainerProof = true, provenBubbleSide = 1) }
+        fun accepted(f: WeChatChatBackfillVerifier.ParsedPrivateChatScreen = frame,
+                     digest: String? = proof, blocks: List<OcrLineBlock> = rows) =
+            PatrolRecovery.confirmedRelease(f, blocks, "sub", 4, digest)
+        assertTrue(accepted())
+        assertFalse(accepted(digest = null))
+        assertFalse(accepted(digest = "a".repeat(64)))
+        assertFalse(accepted(frame.copy(hasLowConfidenceInbound = true)))
+        assertFalse(accepted(frame.copy(items = listOf(anchor.copy(text = "不同"), release))))
+        assertFalse(accepted(frame.copy(items = listOf(anchor, release.copy(text = "交还 004")))))
+        assertFalse(accepted(frame.copy(items = listOf(anchor, release.copy(hasCorroboratedConfidence = false)))))
+        assertFalse(accepted(frame.copy(items = listOf(anchor, release, anchor))))
+        assertFalse(accepted(blocks = rows + OcrLineBlock("新行", intArrayOf(150, 890, 190, 900))))
+        assertFalse(PatrolRecovery.confirmedRelease(frame, rows, "sub", 5, proof))
+    }
+
+    @Test fun wrappedReceiptRequiresFullProofAndOneCorroboratedInternalLine() {
+        val start = WeChatChatBackfillVerifier.ParsedChatItem(
+            "测试订单内容已保存，", WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF, "text", "",
+            intArrayOf(171, 746, 807, 840), hasBubbleContainerProof = true,
+        )
+        val gap = start.copy(
+            text = "明天下午再确认，", side = WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS,
+            msgType = "ambiguous", bounds = intArrayOf(165, 845, 821, 866),
+            hasBubbleContainerProof = false, hasCorroboratedConfidence = false, confidence = 0.74f,
+        )
+        val end = start.copy(text = "共三件。", bounds = intArrayOf(187, 871, 413, 889))
+        val row = OcrLineBlock(gap.text, gap.bounds, confidence = gap.confidence,
+            secondaryText = gap.text, secondaryConfidence = 0.99f)
+        val preview = start.text.replace('，', ',') + gap.text + end.text
+        val proof = VerifiedOperatorCommand.digest(preview)
+        val frame = WeChatChatBackfillVerifier.ParsedPrivateChatScreen(
+            ok = true, items = listOf(start, gap, end), hasUncertainNoticeOrBubble = true,
+            uncertainDetail = WeChatChatBackfillVerifier.PrivateChatUncertainDetail.RIGHT_SELF_LOW_CONF,
+        )
+        fun accepted(f: WeChatChatBackfillVerifier.ParsedPrivateChatScreen = frame, middle: OcrLineBlock = row,
+                     digest: String? = proof, text: String = preview) =
+            PatrolRecovery.confirmedWrappedReply(f, listOf(OcrLineBlock(start.text, start.bounds), middle,
+                OcrLineBlock(end.text, end.bounds)), text, digest)
+        assertTrue(accepted())
+        assertFalse(accepted(digest = null))
+        assertFalse(accepted(digest = VerifiedOperatorCommand.digest(preview + "更多")))
+        assertFalse(accepted(middle = row.copy(secondaryText = "不一致")))
+        assertFalse(accepted(middle = row.copy(provenBubbleSide = 1)))
+        assertFalse(accepted(frame.copy(hasUncertainInboundBoundary = true)))
+        assertFalse(accepted(frame.copy(items = listOf(start, gap, end.copy(text = "共五件。")))))
+        assertFalse(accepted(frame.copy(items = listOf(start, gap, end.copy(hasBubbleContainerProof = false)))))
+        assertFalse(accepted(frame.copy(items = listOf(start, gap, end, gap))))
+        val longStart = start.copy(text = "长".repeat(160))
+        val longFrame = frame.copy(items = listOf(longStart, gap, end))
+        val full = longStart.text + gap.text + end.text
+        val digest = VerifiedOperatorCommand.digest(full)
+        assertTrue(accepted(longFrame, digest = digest, text = full.take(160)))
+        assertFalse(accepted(longFrame, digest = digest, text = "短".repeat(160)))
+        assertFalse(accepted(longFrame, digest = VerifiedOperatorCommand.digest(full + "新"), text = full.take(160)))
+        assertFalse(accepted(longFrame.copy(items = listOf(longStart, gap, end.copy(text = "共四件。"))),
+            digest = digest, text = full.take(160)))
+    }
 }
