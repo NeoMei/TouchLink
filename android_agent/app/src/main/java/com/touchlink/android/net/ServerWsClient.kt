@@ -290,6 +290,9 @@ object WsManagedProfileProtocol {
             }
         }
 
+        val needsUnreadReconcile = rawValue.optBoolean("needs_unread_reconcile", false)
+        val reconcileEpoch = rawValue.optString("reconcile_epoch", "").trim()
+
         return ValidationDecision.Apply(
             WeChatManagedProfileState(
                 active = true,
@@ -303,6 +306,8 @@ object WsManagedProfileProtocol {
                 syncedAtMs = nowMs,
                 knownContactTails = tailsMap,
                 permanentVerifiedContacts = permContacts,
+                needsUnreadReconcile = needsUnreadReconcile,
+                reconcileEpoch = reconcileEpoch,
             )
         )
     }

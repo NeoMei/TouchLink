@@ -2483,11 +2483,22 @@ object WeChatIsolationController {
                 prev.wechatId == profile.wechatId &&
                 prev.wechatAccountName == profile.wechatAccountName
             ) {
-                if (profile.knownContactTails.isNotEmpty() || prev.knownContactTails.isNotEmpty()) {
-                    activeManagedProfile = prev.copy(knownContactTails = profile.knownContactTails)
+                val permContactsChanged = profile.permanentVerifiedContacts != prev.permanentVerifiedContacts
+                val reconcileStateChanged = profile.needsUnreadReconcile != prev.needsUnreadReconcile ||
+                    profile.reconcileEpoch != prev.reconcileEpoch
+                if (profile.knownContactTails != prev.knownContactTails || permContactsChanged || reconcileStateChanged) {
+                    activeManagedProfile = prev.copy(
+                        knownContactTails = profile.knownContactTails,
+                        permanentVerifiedContacts = profile.permanentVerifiedContacts,
+                        needsUnreadReconcile = profile.needsUnreadReconcile,
+                        reconcileEpoch = profile.reconcileEpoch,
+                    )
                     AgentRuntime.setWechatManagedProfile(activeManagedProfile)
                 }
                 engine.updateConfig(effectiveConfigLocked(effectiveSettings))
+                if (permContactsChanged && activeManagedProfile.permanentVerifiedContacts.isNotEmpty()) {
+                    mergeServerPermanentContactsIntoVaultLocked(activeManagedProfile)
+                }
                 hydratePermanentVaultLocked()
                 syncRuntimeBindingEpochLocked(effectiveSettings)
                 refreshSensitiveContextLocked(effectiveSettings)
@@ -2544,6 +2555,18 @@ object WeChatIsolationController {
 
     fun knownManagedContactTails(): Map<String, String> = synchronized(managedLock) {
         if (activeManagedProfile.active) activeManagedProfile.knownContactTails else emptyMap()
+    }
+
+    fun managedNeedsUnreadReconcile(): Boolean = synchronized(managedLock) {
+        activeManagedProfile.active && activeManagedProfile.needsUnreadReconcile
+    }
+
+    fun managedReconcileEpoch(): String = synchronized(managedLock) {
+        if (activeManagedProfile.active) activeManagedProfile.reconcileEpoch else ""
+    }
+
+    fun managedPermanentContacts(): List<ManagedPermanentContactSeed> = synchronized(managedLock) {
+        if (activeManagedProfile.active) activeManagedProfile.permanentVerifiedContacts else emptyList()
     }
 
     fun clearManagedProfile(

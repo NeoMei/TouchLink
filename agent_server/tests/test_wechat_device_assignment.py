@@ -387,7 +387,9 @@ async def test_pg_http_ws_managed_device_assignment_e2e_and_invalidation(live_pg
             try:
                 assert reg_ack["result"]["ok"] is True
                 profile = reg_ack["result"]["wechat_managed_profile"]
-                assert profile == {
+                assert profile["reconcile_epoch"].startswith("v1:")
+                assert isinstance(profile["needs_unread_reconcile"], bool)
+                assert {k: v for k, v in profile.items() if k not in ("needs_unread_reconcile", "reconcile_epoch")} == {
                     "enabled": True,
                     "device_id": "phone-assign-a1",
                     "subscription_id": sub_a["id"],
@@ -404,6 +406,8 @@ async def test_pg_http_ws_managed_device_assignment_e2e_and_invalidation(live_pg
                     "wechat_clone_slot",
                     "wechat_id",
                     "wechat_account_name",
+                    "needs_unread_reconcile",
+                    "reconcile_epoch",
                 }
                 for forbidden in ("token", "email", "phone", "username", "user_id", "grant_id", "password"):
                     assert forbidden not in profile

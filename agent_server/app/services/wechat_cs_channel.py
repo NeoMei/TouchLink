@@ -722,10 +722,27 @@ async def record_device_home_patrol_clean(
     payload: dict[str, Any] | None = None,
 ) -> bool:
     raw = payload or {}
-    # Require top_header_clean == True (`微信` with zero unread count) before lifting unread-reconcile protection,
-    # preventing premature clearance when unread chats sit inside collapsed `16个置顶聊天` or off-screen rows (P1-03).
-    if raw.get("top_header_clean") is not True or raw.get("verified_contacts_clean") is not True:
+    # Dual-path fail-closed unread reconciliation:
+    # Path A (global): top_header_clean == True (`微信` with zero unread count) && verified_contacts_clean == True.
+    # Path B (managed-contact scoped): top_header_clean is False (unrelated groups/chats still unread),
+    #   reconcile_scope == "managed_contacts_complete", reconcile_direct_visit == True,
+    #   reconcile_epoch matches server-issued epoch, and reconciled_stable_contact_ids covers EVERY
+    #   authoritative permanent verified managed contact for this binding (non-empty).
+    # Legacy/partial top_header_clean == False payloads remain strictly rejected (P1-03).
+    if raw.get("verified_contacts_clean") is not True:
         return False
+    raw_top_clean = raw.get("top_header_clean")
+    if type(raw_top_clean) is not bool:
+        return False
+    is_global_clean = raw_top_clean is True
+    is_scoped_clean = (
+        not is_global_clean
+        and raw.get("reconcile_scope") == "managed_contacts_complete"
+        and raw.get("reconcile_direct_visit") is True
+    )
+    if not is_global_clean and not is_scoped_clean:
+        return False
+
     slot, uid, source_error = _resolve_notification_source_slot(raw)
     if source_error or slot != "primary" or uid != 0 or type(raw.get("android_user_id")) is not int:
         return False
@@ -736,6 +753,22 @@ async def record_device_home_patrol_clean(
     raw_bv = raw.get("binding_version")
     if not sub_id or not verified_wxid or type(raw_bv) is not int or raw_bv <= 0:
         return False
+
+    scoped_epoch = ""
+    reconciled_ids: set[str] = set()
+    if is_scoped_clean:
+        raw_epoch = raw.get("reconcile_epoch")
+        raw_ids = raw.get("reconciled_stable_contact_ids")
+        if not isinstance(raw_epoch, str) or not raw_epoch.strip():
+            return False
+        if not isinstance(raw_ids, list) or not raw_ids:
+            return False
+        for item in raw_ids:
+            if not isinstance(item, str) or not item.strip():
+                return False
+            reconciled_ids.add(item.strip())
+        scoped_epoch = raw_epoch.strip()
+
     sess = ws_hub.get_session(device_id) if (ws_hub is not None and device_id) else None
     if sess is None or not getattr(sess, "registered", False):
         return False
@@ -751,6 +784,24 @@ async def record_device_home_patrol_clean(
             return False
         if (sub.wechat_id or "").strip() != verified_wxid:
             return False
+        if is_scoped_clean:
+            from app.services.wechat_cs_device_assignment import (
+                compute_reconcile_epoch,
+                extract_authoritative_permanent_contacts,
+            )
+
+            expected_epoch = compute_reconcile_epoch(sub)
+            if scoped_epoch != expected_epoch:
+                return False
+            expected_contacts = extract_authoritative_permanent_contacts(
+                sub,
+                device_id=device_id,
+                binding_version=raw_bv,
+                verified_wechat_id=verified_wxid,
+            )
+            expected_ids = {c["stable_contact_id"] for c in expected_contacts if c.get("stable_contact_id")}
+            if not expected_ids or not expected_ids.issubset(reconciled_ids):
+                return False
         if sub.needs_unread_reconcile:
             sub.needs_unread_reconcile = False
             await session.commit()
