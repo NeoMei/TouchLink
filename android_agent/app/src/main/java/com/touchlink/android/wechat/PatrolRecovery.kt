@@ -114,45 +114,14 @@ internal object PatrolRecovery {
         val prev = preview.trim()
         if (text.isEmpty() || prev.isEmpty()) return false
         if (matchesServerTail(text, prev, proof)) return true
-        if (!proof.isNullOrBlank() &&
-            VerifiedOperatorCommand.digest(prev) == proof &&
-            VerifiedSendOcrPolicy.criticalTokens(text) == VerifiedSendOcrPolicy.criticalTokens(prev) &&
+        // A truncated preview cannot establish which full reply was seen. In that case
+        // only the complete (possibly joined) observation above can match the server digest.
+        if (proof.isNullOrBlank() || VerifiedOperatorCommand.digest(prev) != proof) return false
+        if (VerifiedSendOcrPolicy.criticalTokens(text) == VerifiedSendOcrPolicy.criticalTokens(prev) &&
             VerifiedSendOcrPolicy.canonicalForCompare(text) == VerifiedSendOcrPolicy.canonicalForCompare(prev)
-        ) {
-            return true
-        }
-        if (!allowFuzzyRightSelf || prev.length < 16) return false
-        if (WeChatOcrChatNavigator.bubblesMatchFuzzy(text, prev)) return true
-        // Long multi-line older RIGHT_SELF anchor bubbles can have 3+ low-conf OCR typos or a split tail line.
-        val normObs = VerifiedSendOcrPolicy.canonicalForCompare(text)
-        val normPrev = VerifiedSendOcrPolicy.canonicalForCompare(prev)
-        val prevAtServerCap = prev.codePointCount(0, prev.length) >= 160
-        val tokenRefObs = if (prevAtServerCap && text.length > prev.length) text.take(prev.length) else text
-        if (normObs.length >= 24 && normPrev.length >= 24 &&
-            VerifiedSendOcrPolicy.criticalTokens(tokenRefObs) == VerifiedSendOcrPolicy.criticalTokens(prev)
-        ) {
-            val minLen = minOf(normObs.length, normPrev.length)
-            val maxDiff = maxOf(2, minLen / 10)
-            if (kotlin.math.abs(normObs.length - normPrev.length) <= maxDiff &&
-                WeChatOcrChatNavigator.boundedEditDistanceForOcr(normObs, normPrev, maxDiff) <= maxDiff
-            ) {
-                return true
-            }
-            if (normPrev.startsWith(normObs) || normObs.startsWith(normPrev)) {
-                return true
-            }
-            // Prefix match on first 24+ canonical chars when a long multi-line anchor was split mid-bubble
-            val prefixLen = minOf(24, minLen)
-            if (WeChatOcrChatNavigator.boundedEditDistanceForOcr(
-                    normObs.take(prefixLen),
-                    normPrev.take(prefixLen),
-                    2,
-                ) <= 2
-            ) {
-                return true
-            }
-        }
-        return false
+        ) return true
+        // Compare the whole bubble, preserving negation and number order even for long replies.
+        return allowFuzzyRightSelf && prev.length >= 16 && WeChatOcrChatNavigator.bubblesMatchFuzzy(text, prev)
     }
 
     /**
