@@ -1,0 +1,275 @@
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from app.db.models import (
+    Device,
+    ServiceSubscription,
+    User,
+    WeChatCsChannelGrant,
+    WeChatCsDeviceAuthorization,
+    WeChatCsManagedDeviceAssignment,
+)
+from app.db.session import DatabaseManager
+from app.services import wechat_cs_channel as channel
+from app.services.wechat_cs_device_assignment import (
+    compute_reconcile_epoch,
+    resolve_device_managed_profile,
+)
+
+
+def _registered_hub():
+    return SimpleNamespace(
+        get_session=lambda _did: SimpleNamespace(
+            registered=True,
+            capabilities=["wechat_managed_profile_v1"],
+            supported_methods=["wechat.verifiedSendReply"],
+        ),
+        is_connected=lambda _did: True,
+    )
+
+
+def _base_perm_config(*, device_id="dev_rec", binding_version=2, wechat_id="neomei", contacts=None):
+    return {
+        "permanent_verifications": {
+            "binding_version": binding_version,
+            "device_id": device_id,
+            "verified_wechat_id": wechat_id,
+            "contacts": contacts
+            if contacts is not None
+            else {
+                "customer:quukk2026": {
+                    "contact_verification_id": "ctv_cust_1",
+                    "stable_contact_id": "quukk2026",
+                    "contact_display_name": "酷客",
+                    "live_role": "customer",
+                    "source_proof": "media_projection_contact_profile",
+                },
+                "operator:DianDianMusic": {
+                    "contact_verification_id": "ctv_mgr_1",
+                    "stable_contact_id": "DianDianMusic",
+                    "contact_display_name": "点点",
+                    "live_role": "operator",
+                    "source_proof": "media_projection_contact_profile",
+                },
+            },
+        }
+    }
+
+
+@pytest.mark.asyncio
+async def test_managed_profile_exposes_reconcile_state_and_epoch():
+    db = DatabaseManager("sqlite+aiosqlite:///:memory:")
+    await db.init_db()
+    t_recon = datetime(2026, 12, 31, 9, 40, 0, tzinfo=timezone.utc)
+    try:
+        async with db.session_factory() as s:
+            u = User(id="u_rec", username="rec", role="user", status="active")
+            d = Device(
+                id="dev_rec",
+                owner_user_id="u_rec",
+                token_hash="tok_rec",
+                status="idle",
+                android_api=35,
+                capabilities=["intent", "a11y", "wechat_managed_profile_v1"],
+            )
+            sub = ServiceSubscription(
+                id="sub_rec",
+                user_id="u_rec",
+                service_code="wechat_cs",
+                status="active",
+                mode="external_mcp",
+                external_reply_only=True,
+                channel_type="device_wechat",
+                bound_device_id="dev_rec",
+                wechat_id="neomei",
+                wechat_account_name="梅雪峰",
+                wechat_clone_slot="primary",
+                binding_version=2,
+                needs_unread_reconcile=True,
+                last_device_reconnect_at=t_recon,
+                channel_config_json=_base_perm_config(),
+            )
+            auth = WeChatCsDeviceAuthorization(
+                id="wca_rec",
+                device_code_hash="dch_rec",
+                user_code="REC-1234",
+                user_id="u_rec",
+                subscription_id="sub_rec",
+                status="claimed",
+                expires_at=t_recon + timedelta(hours=1),
+            )
+            grant = WeChatCsChannelGrant(
+                id="wcg_rec",
+                subscription_id="sub_rec",
+                active_subscription_id="sub_rec",
+                user_id="u_rec",
+                authorization_id="wca_rec",
+                token_hash="gth_rec",
+                binding_version=2,
+                bound_device_id="dev_rec",
+                wechat_account_name="梅雪峰",
+                wechat_id="neomei",
+                wechat_clone_slot="primary",
+            )
+            assign = WeChatCsManagedDeviceAssignment(
+                id="asgn_rec",
+                subscription_id="sub_rec",
+                user_id="u_rec",
+                grant_id="wcg_rec",
+                device_id="dev_rec",
+                active_device_id="dev_rec",
+                enabled=True,
+                confirmed_primary_only=True,
+                binding_version=2,
+                wechat_id="neomei",
+                wechat_account_name="梅雪峰",
+            )
+            s.add_all([u, d, sub, auth, grant, assign])
+            await s.commit()
+
+            profile = await resolve_device_managed_profile(
+                s,
+                device_id="dev_rec",
+                expected_token_hash="tok_rec",
+            )
+            assert profile["enabled"] is True
+            assert profile["needs_unread_reconcile"] is True
+            assert profile["reconcile_epoch"] == compute_reconcile_epoch(sub)
+            assert profile["reconcile_epoch"].startswith("v2:r:")
+            assert {c["stable_contact_id"] for c in profile["permanent_verified_contacts"]} == {
+                "quukk2026",
+                "DianDianMusic",
+            }
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_scoped_reconcile_fail_closed_invariants_and_full_clearance():
+    db = DatabaseManager("sqlite+aiosqlite:///:memory:")
+    await db.init_db()
+    hub = _registered_hub()
+    t1 = datetime(2026, 12, 31, 9, 40, 0, tzinfo=timezone.utc)
+    try:
+        async with db.session_factory() as s:
+            u = User(id="u_sc", username="sc", role="user")
+            d = Device(id="dev_rec", owner_user_id="u_sc", token_hash="tok", status="online")
+            sub = ServiceSubscription(
+                id="sub_rec",
+                user_id="u_sc",
+                service_code="wechat_cs",
+                status="active",
+                channel_type="device_wechat",
+                bound_device_id="dev_rec",
+                wechat_id="neomei",
+                wechat_clone_slot="primary",
+                binding_version=2,
+                needs_unread_reconcile=True,
+                last_device_reconnect_at=t1,
+                channel_config_json=_base_perm_config(),
+            )
+            s.add_all([u, d, sub])
+            await s.commit()
+            epoch1 = compute_reconcile_epoch(sub)
+
+        base_payload = {
+            "subscription_id": "sub_rec",
+            "verified_wechat_id": "neomei",
+            "binding_version": 2,
+            "android_user_id": 0,
+            "wechat_clone_slot": "primary",
+            "top_header_clean": False,
+            "verified_contacts_clean": True,
+            "reconcile_scope": "managed_contacts_complete",
+            "reconcile_epoch": epoch1,
+            "reconcile_direct_visit": True,
+            "reconciled_stable_contact_ids": ["quukk2026", "DianDianMusic"],
+        }
+
+        # 1. Legacy P1-03 payload (top_header_clean=False without scoped proof) MUST still fail
+        assert not await channel.record_device_home_patrol_clean(
+            db,
+            hub,
+            device_id="dev_rec",
+            payload={
+                "subscription_id": "sub_rec",
+                "verified_wechat_id": "neomei",
+                "binding_version": 2,
+                "android_user_id": 0,
+                "wechat_clone_slot": "primary",
+                "top_header_clean": False,
+                "verified_contacts_clean": True,
+            },
+        )
+
+        # 2. Missing reconcile_direct_visit=True -> rejected
+        assert not await channel.record_device_home_patrol_clean(
+            db, hub, device_id="dev_rec", payload={**base_payload, "reconcile_direct_visit": False}
+        )
+
+        # 3. Partial contact coverage (missing operator DianDianMusic) -> rejected
+        assert not await channel.record_device_home_patrol_clean(
+            db, hub, device_id="dev_rec", payload={**base_payload, "reconciled_stable_contact_ids": ["quukk2026"]}
+        )
+
+        # 4. Stale/mismatched reconcile_epoch -> rejected
+        assert not await channel.record_device_home_patrol_clean(
+            db, hub, device_id="dev_rec", payload={**base_payload, "reconcile_epoch": "v2:r:2026-12-31T08:00:00+00:00"}
+        )
+
+        # 5. Spoofed source signals / invalid types -> rejected
+        for bad in (
+            {"android_user_id": False},
+            {"android_user_id": 999},
+            {"is_clone": True},
+            {"top_header_clean": "false"},
+            {"reconciled_stable_contact_ids": ["quukk2026", 123]},
+            {"reconcile_scope": "partial"},
+        ):
+            assert not await channel.record_device_home_patrol_clean(
+                db, hub, device_id="dev_rec", payload={**base_payload, **bad}
+            )
+
+        async with db.session_factory() as s:
+            assert (await s.get(ServiceSubscription, "sub_rec")).needs_unread_reconcile is True
+
+        # 6. Complete direct-visit managed-contact proof with matching epoch -> clears even when top_header_clean=False!
+        assert await channel.record_device_home_patrol_clean(
+            db, hub, device_id="dev_rec", payload=base_payload
+        )
+        async with db.session_factory() as s:
+            assert (await s.get(ServiceSubscription, "sub_rec")).needs_unread_reconcile is False
+
+        # 7. After a fresh reconnect, epoch advances -> replaying epoch1 MUST be rejected, new epoch succeeds!
+        async with db.session_factory() as s:
+            sub = await s.get(ServiceSubscription, "sub_rec")
+            sub.needs_unread_reconcile = True
+            sub.last_device_reconnect_at = t1 + timedelta(minutes=5)
+            await s.commit()
+            epoch2 = compute_reconcile_epoch(sub)
+        assert epoch2 != epoch1
+
+        assert not await channel.record_device_home_patrol_clean(
+            db, hub, device_id="dev_rec", payload=base_payload
+        )
+        assert await channel.record_device_home_patrol_clean(
+            db, hub, device_id="dev_rec", payload={**base_payload, "reconcile_epoch": epoch2}
+        )
+        async with db.session_factory() as s:
+            assert (await s.get(ServiceSubscription, "sub_rec")).needs_unread_reconcile is False
+
+        # 8. Empty authoritative permanent_verifications MUST fail-closed on Path B (only Path A can clear)
+        async with db.session_factory() as s:
+            sub = await s.get(ServiceSubscription, "sub_rec")
+            sub.needs_unread_reconcile = True
+            sub.channel_config_json = _base_perm_config(contacts={})
+            await s.commit()
+        assert not await channel.record_device_home_patrol_clean(
+            db, hub, device_id="dev_rec", payload={**base_payload, "reconcile_epoch": epoch2}
+        )
+        async with db.session_factory() as s:
+            assert (await s.get(ServiceSubscription, "sub_rec")).needs_unread_reconcile is True
+    finally:
+        await db.close()

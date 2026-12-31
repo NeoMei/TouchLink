@@ -590,4 +590,73 @@ class WeChatManagedProfileTest {
         assertFalse(AgentRuntime.wechatPrimaryVerified.value)
         assertEquals("", WeChatIsolationController.effectiveBoundWechatId(emptyPlatformWithManaged))
     }
+
+    @Test
+    fun reconcileStateUpdatesRefreshWithoutResettingPrimaryVerification() {
+        val mgr = WsManagedProfileSessionManager(nowProvider = { 20_000L })
+        val connId = mgr.openConnection("dev_managed_1", hasDeviceAuth = true)
+        mgr.recordRegisterRequest(connId, "reg_rec_1")
+        val initialPayload = managedJson(bindingVersion = 7).apply {
+            put("needs_unread_reconcile", true)
+            put("reconcile_epoch", "v7:r:2026-12-31T09:40:00+00:00")
+            put(
+                "permanent_verified_contacts",
+                JSONArray().put(
+                    JSONObject()
+                        .put("contact_verification_id", "ctv_1")
+                        .put("stable_contact_id", "quukk2026")
+                        .put("contact_display_name", "酷客")
+                        .put("live_role", "customer")
+                ),
+            )
+        }
+        mgr.handleRegisterResponse(
+            connId,
+            "reg_rec_1",
+            JSONObject().put("id", "reg_rec_1").put("result", JSONObject().put("ok", true).put("wechat_managed_profile", initialPayload)),
+            "dev_managed_1",
+            true,
+        )
+        verifyPrimaryMeTab("wxid_managed_primary", "受管客服主号")
+        assertTrue(AgentRuntime.wechatPrimaryVerified.value)
+        assertTrue(WeChatIsolationController.managedNeedsUnreadReconcile())
+        assertEquals("v7:r:2026-12-31T09:40:00+00:00", WeChatIsolationController.managedReconcileEpoch())
+        assertEquals(listOf("quukk2026"), WeChatIsolationController.managedPermanentContacts().map { it.stableContactId })
+
+        val updatedPayload = managedJson(bindingVersion = 7).apply {
+            put("needs_unread_reconcile", false)
+            put("reconcile_epoch", "v7:r:2026-12-31T09:40:00+00:00")
+            put(
+                "permanent_verified_contacts",
+                JSONArray()
+                    .put(
+                        JSONObject()
+                            .put("contact_verification_id", "ctv_1")
+                            .put("stable_contact_id", "quukk2026")
+                            .put("contact_display_name", "酷客")
+                            .put("live_role", "customer")
+                    )
+                    .put(
+                        JSONObject()
+                            .put("contact_verification_id", "ctv_2")
+                            .put("stable_contact_id", "DianDianMusic")
+                            .put("contact_display_name", "点点")
+                            .put("live_role", "operator")
+                    ),
+            )
+        }
+        mgr.handlePeerManagedProfile(
+            connectionId = connId,
+            reqId = "srv_rec_update",
+            params = updatedPayload,
+            latestDeviceId = "dev_managed_1",
+            latestHasDeviceAuth = true,
+        )
+        assertTrue(AgentRuntime.wechatPrimaryVerified.value)
+        assertFalse(WeChatIsolationController.managedNeedsUnreadReconcile())
+        assertEquals(
+            listOf("quukk2026", "DianDianMusic"),
+            WeChatIsolationController.managedPermanentContacts().map { it.stableContactId },
+        )
+    }
 }

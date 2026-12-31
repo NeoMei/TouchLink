@@ -505,6 +505,60 @@ async def disable_managed_device_assignment(
         return _serialize_assignment_status(sub=sub, row=row, elig=elig)
 
 
+def compute_reconcile_epoch(sub: ServiceSubscription) -> str:
+    bv = int(getattr(sub, "binding_version", 1) or 1)
+    recon = _as_utc(getattr(sub, "last_device_reconnect_at", None))
+    discon = _as_utc(getattr(sub, "last_device_disconnect_at", None))
+    if recon is not None:
+        stamp = f"r:{recon.isoformat()}"
+    elif discon is not None:
+        stamp = f"d:{discon.isoformat()}"
+    else:
+        stamp = "init"
+    return f"v{bv}:{stamp}"
+
+
+def extract_authoritative_permanent_contacts(
+    sub: ServiceSubscription,
+    *,
+    device_id: str,
+    binding_version: int,
+    verified_wechat_id: str,
+) -> list[dict[str, str]]:
+    raw_cfg = sub.channel_config_json if isinstance(sub.channel_config_json, dict) else {}
+    perm_ver = raw_cfg.get("permanent_verifications")
+    if not (
+        isinstance(perm_ver, dict)
+        and int(perm_ver.get("binding_version") or 0) == int(binding_version)
+        and str(perm_ver.get("device_id") or "").strip() == (device_id or "").strip()
+        and str(perm_ver.get("verified_wechat_id") or "").strip() == (verified_wechat_id or "").strip()
+    ):
+        return []
+    raw_contacts = perm_ver.get("contacts")
+    if not isinstance(raw_contacts, dict) or not raw_contacts:
+        return []
+    verified_list: list[dict[str, str]] = []
+    for item in raw_contacts.values():
+        if not isinstance(item, dict):
+            continue
+        ctv_id = str(item.get("contact_verification_id") or "").strip()
+        sid = str(item.get("stable_contact_id") or "").strip()
+        dname = str(item.get("contact_display_name") or "").strip()
+        lrole = str(item.get("live_role") or "").strip()
+        if ctv_id and sid and dname and lrole in ("customer", "operator"):
+            verified_list.append(
+                {
+                    "contact_verification_id": ctv_id,
+                    "stable_contact_id": sid,
+                    "contact_display_name": dname,
+                    "live_role": lrole,
+                    "source_proof": str(item.get("source_proof") or "media_projection_contact_profile").strip(),
+                    "dedupe_key": str(item.get("dedupe_key") or "").strip(),
+                }
+            )
+    return verified_list
+
+
 async def resolve_device_managed_profile(
     session: AsyncSession,
     *,
@@ -573,46 +627,26 @@ async def resolve_device_managed_profile(
         if tail:
             known_tails[sid] = tail[:160]
 
+    bv = int(getattr(sub, "binding_version", 1) or 1)
     result: dict[str, Any] = {
         "enabled": True,
         "device_id": dev.id,
         "subscription_id": sub.id,
-        "binding_version": int(getattr(sub, "binding_version", 1) or 1),
+        "binding_version": bv,
         "wechat_clone_slot": "primary",
         "wechat_id": sub.wechat_id,
         "wechat_account_name": sub.wechat_account_name or "",
+        "needs_unread_reconcile": bool(getattr(sub, "needs_unread_reconcile", False)),
+        "reconcile_epoch": compute_reconcile_epoch(sub),
     }
     if known_tails:
         result["known_contact_tails"] = known_tails
-    raw_cfg = sub.channel_config_json if isinstance(sub.channel_config_json, dict) else {}
-    perm_ver = raw_cfg.get("permanent_verifications")
-    if (
-        isinstance(perm_ver, dict)
-        and int(perm_ver.get("binding_version") or 0) == int(getattr(sub, "binding_version", 1) or 1)
-        and str(perm_ver.get("device_id") or "").strip() == dev.id
-        and str(perm_ver.get("verified_wechat_id") or "").strip() == (sub.wechat_id or "").strip()
-    ):
-        raw_contacts = perm_ver.get("contacts")
-        if isinstance(raw_contacts, dict) and raw_contacts:
-            verified_list: list[dict[str, str]] = []
-            for item in raw_contacts.values():
-                if not isinstance(item, dict):
-                    continue
-                ctv_id = str(item.get("contact_verification_id") or "").strip()
-                sid = str(item.get("stable_contact_id") or "").strip()
-                dname = str(item.get("contact_display_name") or "").strip()
-                lrole = str(item.get("live_role") or "").strip()
-                if ctv_id and sid and dname and lrole in ("customer", "operator"):
-                    verified_list.append(
-                        {
-                            "contact_verification_id": ctv_id,
-                            "stable_contact_id": sid,
-                            "contact_display_name": dname,
-                            "live_role": lrole,
-                            "source_proof": str(item.get("source_proof") or "media_projection_contact_profile").strip(),
-                            "dedupe_key": str(item.get("dedupe_key") or "").strip(),
-                        }
-                    )
-            if verified_list:
-                result["permanent_verified_contacts"] = verified_list
+    verified_list = extract_authoritative_permanent_contacts(
+        sub,
+        device_id=dev.id,
+        binding_version=bv,
+        verified_wechat_id=sub.wechat_id or "",
+    )
+    if verified_list:
+        result["permanent_verified_contacts"] = verified_list
     return result
