@@ -566,6 +566,10 @@ class WeChatOcrChatNavigatorTest {
         fun pick(vararg rows: OcrLineBlock) =
             WeChatOcrChatNavigator.uniqueSearchResult(listOf(query) + rows + more, "测试联系人", "wx_demo")
         assertEquals(name, pick(name, id))
+        for (label in listOf("朋友圈运营", "公众号助手", "小程序开发", "文章编辑")) {
+            val target = name.copy(text = label)
+            assertEquals(target, WeChatOcrChatNavigator.uniqueSearchResult(listOf(query, target, id, more), label, "wx_demo"))
+        }
         assertEquals(null, pick(name, id.copy(text = "微信号：wx_demo1")))
         assertEquals(null, pick(name.copy(confidence = 0.35f), id))
         assertEquals(null, pick(name, id.copy(secondaryText = "微信号:wx_other", secondaryConfidence = 0.95f)))

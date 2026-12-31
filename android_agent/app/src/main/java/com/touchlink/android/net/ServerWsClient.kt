@@ -250,6 +250,9 @@ object WsManagedProfileProtocol {
             }
         }
 
+        val digestMap = rawValue.optJSONObject("known_contact_tail_digests")?.let { raw ->
+            tailsMap.keys.associateWith { sid -> raw.optString(sid, "") }
+        }.orEmpty()
         val rawPermContacts = rawValue.optJSONArray("permanent_verified_contacts")
         val permContacts = mutableListOf<ManagedPermanentContactSeed>()
         if (rawPermContacts != null) {
@@ -305,6 +308,7 @@ object WsManagedProfileProtocol {
                 wechatAccountName = accountName,
                 syncedAtMs = nowMs,
                 knownContactTails = tailsMap,
+                knownContactTailDigests = digestMap,
                 permanentVerifiedContacts = permContacts,
                 needsUnreadReconcile = needsUnreadReconcile,
                 reconcileEpoch = reconcileEpoch,

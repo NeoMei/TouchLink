@@ -25,17 +25,6 @@ internal object WeChatOcrChatNavigator {
     private const val WECHAT_PKG = "com.tencent.mm"
     private val MAIN_TAB_NAMES = setOf("微信", "通讯录", "发现", "我")
     private val GROUP_SUFFIX_RE = Regex(""".*[\(（]\d+[\)）]$""")
-    private val WEB_SEARCH_ROW_MARKERS = listOf(
-        "搜一搜",
-        "网络查找",
-        "搜索网络结果",
-        "查找账号",
-        "查找微信号",
-        "查找手机",
-        "文章",
-        "公众号",
-        "小程序",
-    )
     private val SEARCH_SECTION_CUTOFF_MARKERS = listOf(
         "公众号", "小程序", "聊天记录", "文章", "群聊", "视频号", "朋友圈", "查找手机",
         "查找账号",
@@ -1062,13 +1051,19 @@ internal object WeChatOcrChatNavigator {
         val rows = blocks.filter { it.boundsNorm.size == 4 }
         if (rows.none { it.reliableLabel() && it.centerY() in 30..120 &&
                 it.boundsNorm[0] in 90..290 && it.text.trim() == sid }) return null
-        val cutoff = rows.filter { b -> b.centerY() >= 125 && candidateTextsForRow(b).any { txt ->
-            SEARCH_SECTION_CUTOFF_MARKERS.any { txt.contains(it) }
-        } }.minOfOrNull { it.boundsNorm[1] } ?: 780
+        val cutoff = rows.filter { b ->
+            b.centerY() >= 125 && candidateTextsForRow(b).any { label ->
+                val text = label.replace('：', ':').trim()
+                SEARCH_SECTION_CUTOFF_MARKERS.any { marker ->
+                    // Left-aligned section labels and explicit search actions, never arbitrary substrings.
+                    (text == marker && (b.boundsNorm[0] < 150 || text != name)) ||
+                        text.startsWith("$marker:") || text.startsWith("$marker ") && text != name
+                }
+            }
+        }.minOfOrNull { it.boundsNorm[1] } ?: 780
         val results = rows.filter { it.centerY() in 140 until cutoff && it.boundsNorm[0] in 110..450 }
         val title = results.singleOrNull { it.text.trim() == name } ?: return null
-        if (!title.reliableLabel() || GROUP_SUFFIX_RE.matches(name) ||
-            WEB_SEARCH_ROW_MARKERS.any { name.contains(it) }) return null
+        if (!title.reliableLabel() || GROUP_SUFFIX_RE.matches(name)) return null
         val id = results.singleOrNull { normalizedIdLabel(it.text) == sid } ?: return null
         return title.takeIf { id.reliableLabel() && id.centerY() - title.centerY() in 12..56 &&
             kotlin.math.abs(id.boundsNorm[0] - title.boundsNorm[0]) <= 50 }

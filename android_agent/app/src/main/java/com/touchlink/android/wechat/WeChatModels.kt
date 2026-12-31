@@ -672,6 +672,7 @@ data class WeChatManagedProfileState(
     val syncedAtMs: Long = 0L,
     val noticeZh: String = "",
     val knownContactTails: Map<String, String> = emptyMap(),
+    val knownContactTailDigests: Map<String, String> = emptyMap(),
     val permanentVerifiedContacts: List<ManagedPermanentContactSeed> = emptyList(),
     val needsUnreadReconcile: Boolean = false,
     val reconcileEpoch: String = "",

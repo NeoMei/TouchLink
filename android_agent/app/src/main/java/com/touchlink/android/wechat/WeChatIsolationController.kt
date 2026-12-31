@@ -2486,9 +2486,12 @@ object WeChatIsolationController {
                 val permContactsChanged = profile.permanentVerifiedContacts != prev.permanentVerifiedContacts
                 val reconcileStateChanged = profile.needsUnreadReconcile != prev.needsUnreadReconcile ||
                     profile.reconcileEpoch != prev.reconcileEpoch
-                if (profile.knownContactTails != prev.knownContactTails || permContactsChanged || reconcileStateChanged) {
+                if (profile.knownContactTails != prev.knownContactTails ||
+                    profile.knownContactTailDigests != prev.knownContactTailDigests || permContactsChanged || reconcileStateChanged
+                ) {
                     activeManagedProfile = prev.copy(
                         knownContactTails = profile.knownContactTails,
+                        knownContactTailDigests = profile.knownContactTailDigests,
                         permanentVerifiedContacts = profile.permanentVerifiedContacts,
                         needsUnreadReconcile = profile.needsUnreadReconcile,
                         reconcileEpoch = profile.reconcileEpoch,

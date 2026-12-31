@@ -90,6 +90,16 @@ class PatrolRecoveryTest {
         assertNull(tracker.nextPendingContactId(listOf("quukk2026"), 200_000L, maxAttemptsPerEpoch = 3))
     }
 
+    @Test fun longReplyRequiresTheEntireServerTail() {
+        val preview = "长".repeat(160)
+        val digest = VerifiedOperatorCommand.digest(preview + "末尾")
+        assertTrue(PatrolRecovery.matchesServerTail(preview + "末尾", preview, digest))
+        assertFalse(PatrolRecovery.matchesServerTail(preview + "不同", preview, digest))
+        assertFalse(PatrolRecovery.matchesServerTail(preview, preview, digest))
+        assertFalse(PatrolRecovery.matchesServerTail(preview, preview, null))
+        assertTrue(PatrolRecovery.matchesServerTail("短消息", "短消息", null))
+    }
+
     @Test fun directVisitsDoNotInventUnreadEvidence() {
         assertFalse(PatrolRecovery.explicitUnread(true, true, 0, false))
         assertTrue(PatrolRecovery.explicitUnread(true, true, 1, false))

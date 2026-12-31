@@ -5201,7 +5201,9 @@ class AgentForegroundService : Service() {
             }
 
             suspend fun markCustomerReconciledIfApplicable() {
-                if (directVisitId == sid && sameRound() && PatrolRecovery.reliableTail(parsedBubbles, frame.blocks) &&
+                if (directVisitId == sid && sameRound() &&
+                    WeChatIsolationController.getActiveManagedProfile().knownContactTailDigests[sid] == profile.knownContactTailDigests[sid] &&
+                    PatrolRecovery.reliableTail(parsedBubbles, frame.blocks) &&
                     stillCurrent() && managedReconcileTracker.isActive()
                 ) {
                     managedReconcileTracker.markReconciled(sid)
@@ -5241,7 +5243,8 @@ class AgentForegroundService : Service() {
             }
 
             val trailingSelf = visibleBubbles.lastOrNull()?.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
-            val rawServerTail = WeChatIsolationController.knownManagedContactTails()[sid].orEmpty().trim()
+            val rawServerTail = profile.knownContactTails[sid].orEmpty().trim()
+            val tailDigest = profile.knownContactTailDigests[sid]
             val serverTail = if (WeChatOcrChatNavigator.isMeaningfulTailAnchor(rawServerTail)) rawServerTail else ""
             val rawLocalAnchor = lastCustomerTailAnchor[sid].orEmpty().trim()
             val localAnchor = if (WeChatOcrChatNavigator.isMeaningfulTailAnchor(rawLocalAnchor)) rawLocalAnchor else ""
@@ -5282,7 +5285,7 @@ class AgentForegroundService : Service() {
                         deliveredAfterSelfPairByContact[sid] = selfKey to 0
                     }
                 }
-                val knownSelf = serverTail.isNotBlank() && visibleBubbles.last().text.trim() == serverTail
+                val knownSelf = PatrolRecovery.matchesServerTail(visibleBubbles.last().text, serverTail, tailDigest)
                 if ((confirmedTail || knownSelf) && !hasExplicitTrigger && visibleBubbles.last().hasCorroboratedConfidence) {
                     markCustomerReconciledIfApplicable()
                 }
@@ -5466,7 +5469,7 @@ class AgentForegroundService : Service() {
             }
             val tail = visibleBubbles.lastOrNull()
             val matchesKnownTail = tail != null && tail.hasCorroboratedConfidence && serverTail.isNotEmpty() &&
-                tail.text.trim() == serverTail && !hasExplicitTrigger
+                PatrolRecovery.matchesServerTail(tail.text, serverTail, tailDigest) && !hasExplicitTrigger
             if (newlyDeliveredCount > 0 || matchesKnownTail) markCustomerReconciledIfApplicable()
             val needMoreReconcileVisits = managedReconcileTracker.isActive() &&
                 !managedReconcileTracker.isComplete(expectedReconcileIds)

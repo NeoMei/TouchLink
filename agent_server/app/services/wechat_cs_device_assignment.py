@@ -642,6 +642,7 @@ async def resolve_device_managed_profile(
         )
     ).scalars().all()
     known_tails: dict[str, str] = {}
+    tail_digests: dict[str, str] = {}
     for c in cust_rows:
         sid = (c.stable_contact_id or "").strip()
         if not sid:
@@ -656,6 +657,8 @@ async def resolve_device_managed_profile(
             tail = in_txt or out_txt
         if tail:
             known_tails[sid] = tail[:160]
+            # Keep the bounded preview for navigation, verify the complete tail on device.
+            tail_digests[sid] = hashlib.sha256(tail.encode("utf-8")).hexdigest()
 
     bv = int(getattr(sub, "binding_version", 1) or 1)
     result: dict[str, Any] = {
@@ -671,6 +674,7 @@ async def resolve_device_managed_profile(
     }
     if known_tails:
         result["known_contact_tails"] = known_tails
+        result["known_contact_tail_digests"] = tail_digests
     verified_list = extract_authoritative_permanent_contacts(
         sub,
         device_id=dev.id,

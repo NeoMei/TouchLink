@@ -11,6 +11,14 @@ internal object PatrolRecovery {
     fun mayReturnHomeAfterReconcile(autoEnteredForReconcile: Boolean, candidates: Int, accepted: Int): Boolean =
         autoEnteredForReconcile && candidates >= 0 && accepted == candidates
 
+    fun matchesServerTail(text: String, preview: String, digest: String?): Boolean {
+        val observed = text.trim()
+        if (observed.isEmpty() || preview.isEmpty() || !observed.startsWith(preview)) return false
+        if (digest != null) return VerifiedOperatorCommand.digest(observed) == digest
+        // A legacy preview at the server limit may be truncated.
+        return preview.codePointCount(0, preview.length) < 160 && observed == preview
+    }
+
     fun explicitUnread(enteredFromPatrol: Boolean, directVisit: Boolean, count: Int, freshNotification: Boolean) =
         (enteredFromPatrol && !directVisit) || count > 0 || freshNotification
 
