@@ -598,6 +598,7 @@ class WeChatManagedProfileTest {
         mgr.recordRegisterRequest(connId, "reg_rec_1")
         val initialPayload = managedJson(bindingVersion = 7).apply {
             put("needs_unread_reconcile", true)
+            put("reconcile_tail_proofs", JSONObject().put("quukk2026", "a".repeat(64)).put("removed", "b".repeat(64)))
             put("reconcile_epoch", "v7:r:2026-12-31T09:40:00+00:00")
             put(
                 "permanent_verified_contacts",
@@ -621,6 +622,7 @@ class WeChatManagedProfileTest {
         assertTrue(AgentRuntime.wechatPrimaryVerified.value)
         assertTrue(WeChatIsolationController.managedNeedsUnreadReconcile())
         assertEquals("v7:r:2026-12-31T09:40:00+00:00", WeChatIsolationController.managedReconcileEpoch())
+        assertEquals(mapOf("quukk2026" to "a".repeat(64)), WeChatIsolationController.getActiveManagedProfile().reconcileTailProofs)
         assertEquals(listOf("quukk2026"), WeChatIsolationController.managedPermanentContacts().map { it.stableContactId })
 
         val updatedPayload = managedJson(bindingVersion = 7).apply {
@@ -654,6 +656,7 @@ class WeChatManagedProfileTest {
         )
         assertTrue(AgentRuntime.wechatPrimaryVerified.value)
         assertFalse(WeChatIsolationController.managedNeedsUnreadReconcile())
+        assertTrue(WeChatIsolationController.getActiveManagedProfile().reconcileTailProofs.isEmpty())
         assertEquals(
             listOf("quukk2026", "DianDianMusic"),
             WeChatIsolationController.managedPermanentContacts().map { it.stableContactId },

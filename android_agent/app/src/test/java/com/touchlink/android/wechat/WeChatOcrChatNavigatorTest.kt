@@ -546,6 +546,53 @@ class WeChatOcrChatNavigatorTest {
         )
     }
 
+    private val ftsActivity = "com.tencent.mm.plugin.fts.ui.FTSMainUI"
+
+    @Test fun modernFtsWindowAcceptsMergedPlaceholderButNotChatBodyAlone() {
+        val search = frameOf(
+            blk("Q 搜索本地或网络结果", 39, 78, 575, 103).copy(confidence = 0.62f),
+            blk("最近在搜", 41, 161, 194, 180).copy(confidence = 0.63f),
+            blk("fixture", 31, 191, 246, 222).copy(provenBubbleSide = 1),
+        )
+        fun accepted(f: WeChatOcrChatNavigator.WindowOcrFrame) =
+            WeChatOcrChatNavigator.classifyScreen(f) is WeChatOcrChatNavigator.PrimaryScreenKind.SearchPage
+        assertFalse(accepted(search))
+        val fts = search.copy(activity = ftsActivity)
+        assertTrue(accepted(fts))
+        assertFalse(accepted(fts.copy(blocks = fts.blocks.drop(1))))
+        assertFalse(accepted(fts.copy(blocks = fts.blocks.take(1))))
+        assertFalse(accepted(fts.copy(blocks = listOf(fts.blocks.first().copy(text = "名片")) + fts.blocks.drop(1))))
+        assertFalse(accepted(fts.copy(blocks = listOf(fts.blocks.first().copy(provenBubbleSide = 1)) + fts.blocks.drop(1))))
+    }
+
+    @Test fun ftsContactRequiresExactQueryPairedIdAndCorroboratedTitle() {
+        val q = blk("Q wx_demo", 166, 78, 472, 96).copy(confidence = 0.80f)
+        val n = blk("|样例", 161, 187, 275, 207).copy(
+            confidence = 0.62f, secondaryText = "样例", secondaryConfidence = 0.99f,
+        )
+        val id = blk("微信号：wx_demo", 178, 218, 536, 232).copy(confidence = 0.72f)
+        val more = blk("查找账号:wx_demo", 60, 283, 633, 304)
+        fun pick(query: OcrLineBlock = q, name: OcrLineBlock = n, label: OcrLineBlock = id,
+                 extra: List<OcrLineBlock> = emptyList(), activity: String = ftsActivity) =
+            WeChatOcrChatNavigator.uniqueSearchResult(listOf(query, name, label, more) + extra, "样例", "wx_demo", activity)
+        assertEquals(n, pick())
+        val corroborated = n.copy(text = "样例", confidence = 0.54f)
+        assertEquals(corroborated, pick(name = corroborated))
+        assertEquals(null, pick(activity = "com.tencent.mm.ui.LauncherUI"))
+        for (wrong in listOf("Qwx_demo", "A wx_demo", "Q wx_demo1", "Q wx_Demo", "XQ wx_demo")) {
+            assertEquals(null, pick(query = q.copy(text = wrong)))
+        }
+        assertEquals(null, pick(name = n.copy(text = "另样例")))
+        assertEquals(null, pick(name = n.copy(secondaryText = "另名")))
+        assertEquals(null, pick(name = n.copy(secondaryConfidence = 0.4f)))
+        assertEquals(null, pick(name = n.copy(confidence = 0.9f)))
+        assertEquals(null, pick(name = n.copy(hasBubbleContainerProof = true)))
+        assertEquals(null, pick(label = id.copy(text = "微信号：wx_demo2")))
+        assertEquals(null, pick(label = id.copy(confidence = 0.6f)))
+        assertEquals(null, pick(extra = listOf(corroborated)))
+        assertEquals(null, pick(extra = listOf(blk("聊天记录", 41, 145, 180, 162))))
+    }
+
     @Test fun searchWordsInsidePrivateOrGroupChatsAreNotSearchScreens() {
         for (title in listOf("联系人甲", "讨论组(3)", "搜索")) {
             val f = frameOf(

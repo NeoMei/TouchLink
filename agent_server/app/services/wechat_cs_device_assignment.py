@@ -18,6 +18,9 @@ from app.db.models import (
     WeChatCsChannelGrant,
     WeChatCsCustomer,
     WeChatCsManagedDeviceAssignment,
+    WeChatCsOperatorCommand,
+    WeChatCsOutboundMessage,
+    WeChatCsRelaySession,
     resolve_device_type,
     utcnow,
 )
@@ -507,7 +510,79 @@ async def disable_managed_device_assignment(
         return _serialize_assignment_status(sub=sub, row=row, elig=elig)
 
 
-def compute_reconcile_epoch(sub: ServiceSubscription) -> str:
+async def reconcile_tail_proofs(session: AsyncSession, sub: ServiceSubscription) -> dict[str, str]:
+    """Bind terminal observations to the current device. Never return command text."""
+    if not sub.needs_unread_reconcile:
+        return {}
+    contacts = extract_authoritative_permanent_contacts(
+        sub, device_id=sub.bound_device_id, binding_version=sub.binding_version, verified_wechat_id=sub.wechat_id,
+    )
+    if not contacts:
+        return {}
+    proofs: dict[str, str] = {}
+    customer_ids = [c["stable_contact_id"] for c in contacts if c["live_role"] == "customer"]
+    if customer_ids:
+        customer, sent = WeChatCsCustomer, WeChatCsOutboundMessage
+        rows = await session.execute(
+            select(customer.stable_contact_id, sent.reply_text)
+            .join_from(customer, sent, sent.customer_id == customer.id)
+            .where(
+                customer.subscription_id == sub.id, customer.user_id == sub.user_id,
+                customer.stable_contact_verified.is_(True), customer.is_group.is_(False),
+                customer.stable_contact_binding_version == sub.binding_version,
+                customer.stable_contact_id.in_(customer_ids),
+                sent.subscription_id == sub.id, sent.user_id == sub.user_id,
+                sent.device_id == sub.bound_device_id, sent.wechat_clone_slot == "primary",
+                sent.channel_type == "device_wechat", sent.expected_binding_version == sub.binding_version,
+                sent.expected_takeover_version == customer.takeover_version,
+                sent.expected_last_inbound_seq == customer.last_inbound_seq,
+                sent.status == "ui_displayed", sent.delivery_confidence == "ui_verified",
+                sent.completed_at == customer.last_message_at, sent.reply_text == customer.last_reply_text,
+            )
+        )
+        for sid, text in rows:
+            if text and text.strip():
+                proofs[sid] = hashlib.sha256(text.strip().encode()).hexdigest()
+
+    operator = next((c["stable_contact_id"] for c in contacts if c["live_role"] == "operator"), None)
+    if not operator:
+        return proofs
+    relay_version = sub.channel_config_json["operator_relay"].get("relay_binding_version")
+    if type(relay_version) is not int or relay_version <= 0:
+        return proofs
+    cmd, relay = WeChatCsOperatorCommand, WeChatCsRelaySession
+    # Never fall back to an older release after a newer command, takeover or pending session.
+    recent = (await session.scalars(
+        select(cmd).where(cmd.subscription_id == sub.id).order_by(cmd.created_at.desc()).limit(2)
+    )).all()
+    if not recent or (len(recent) > 1 and recent[0].created_at == recent[1].created_at):
+        return proofs
+    last = recent[0]
+    if not (last.command_kind == "release" and last.status == "executed" and last.sender_wechat_id == operator
+            and last.binding_version == sub.binding_version and last.relay_binding_version == relay_version
+            and last.device_id == sub.bound_device_id and last.clone_slot == "primary"
+            and last.user_id == sub.user_id and last.identity_confidence == "verified_device"):
+        return proofs
+    digest = last.source_msg_id.removeprefix("op_")
+    if not (last.source_msg_id == f"op_{digest}" and len(digest) == 64
+            and all(ch in "0123456789abcdef" for ch in digest)
+            and last.dedupe_key == f"liveop:{sub.id}:op:{digest}"):
+        return proofs
+    latest = await session.scalar(
+        select(relay).where(relay.subscription_id == sub.id).order_by(relay.round_seq.desc()).limit(1)
+    )
+    if (latest and latest.user_id == sub.user_id and latest.customer_id == last.customer_id
+            and latest.handle_code == last.handle_code and latest.binding_version == sub.binding_version
+            and latest.relay_binding_version == relay_version and latest.identity_confidence == "verified_device"
+            and latest.status == "released" and latest.closed_at is not None
+            and not await session.scalar(select(relay.id).where(
+                relay.subscription_id == sub.id, relay.status.in_(("pending_takeover", "active_takeover")),
+            ).limit(1))):
+        proofs[operator] = digest
+    return proofs
+
+
+def compute_reconcile_epoch(sub: ServiceSubscription, proofs: dict[str, str] | None = None) -> str:
     bv = int(getattr(sub, "binding_version", 1) or 1)
     recon = _as_utc(getattr(sub, "last_device_reconnect_at", None))
     discon = _as_utc(getattr(sub, "last_device_disconnect_at", None))
@@ -521,6 +596,8 @@ def compute_reconcile_epoch(sub: ServiceSubscription) -> str:
     cfg = cfg if isinstance(cfg, dict) else {}
     # A receipt rotation or a change to the manager also invalidates partial visits.
     scope = [getattr(sub, "reconcile_generation", ""), cfg.get("permanent_verifications"), cfg.get("operator_relay")]
+    if proofs:
+        scope.append(proofs)
     digest = hashlib.sha256(json.dumps(scope, sort_keys=True, default=str).encode()).hexdigest()[:32]
     return f"v{bv}:{stamp}:{digest}"
 
@@ -661,6 +738,7 @@ async def resolve_device_managed_profile(
             tail_digests[sid] = hashlib.sha256(tail.encode("utf-8")).hexdigest()
 
     bv = int(getattr(sub, "binding_version", 1) or 1)
+    proofs = await reconcile_tail_proofs(session, sub)
     result: dict[str, Any] = {
         "enabled": True,
         "device_id": dev.id,
@@ -670,8 +748,10 @@ async def resolve_device_managed_profile(
         "wechat_id": sub.wechat_id,
         "wechat_account_name": sub.wechat_account_name or "",
         "needs_unread_reconcile": bool(getattr(sub, "needs_unread_reconcile", False)),
-        "reconcile_epoch": compute_reconcile_epoch(sub),
+        "reconcile_epoch": compute_reconcile_epoch(sub, proofs),
     }
+    if proofs:
+        result["reconcile_tail_proofs"] = proofs
     if known_tails:
         result["known_contact_tails"] = known_tails
         result["known_contact_tail_digests"] = tail_digests

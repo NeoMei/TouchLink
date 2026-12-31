@@ -22,6 +22,76 @@ internal object PatrolRecovery {
     fun explicitUnread(enteredFromPatrol: Boolean, directVisit: Boolean, count: Int, freshNotification: Boolean) =
         (enteredFromPatrol && !directVisit) || count > 0 || freshNotification
 
+    // Only a terminal, server-proven pair may supersede a weak *older* self message.
+    // Never skip uncertain inbound content, media, a group, or a newer row below the proof.
+    private fun terminalFrame(
+        parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen, blocks: List<OcrLineBlock>,
+    ): Boolean {
+        if (!parsed.ok || parsed.isGroupDetected || parsed.hasUncertainInboundBoundary ||
+            parsed.hasLowConfidenceInbound || parsed.items.isEmpty() ||
+            WeChatChatBackfillVerifier.hasNotAtBottomOcrEvidence(blocks)
+        ) return false
+        if (parsed.hasUncertainNoticeOrBubble &&
+            parsed.uncertainDetail != WeChatChatBackfillVerifier.PrivateChatUncertainDetail.RIGHT_SELF_LOW_CONF
+        ) return false
+        val last = parsed.items.last()
+        if (last.bounds.size != 4 || last.bounds[3] !in 800..895 || !last.hasBubbleContainerProof ||
+            !last.hasCorroboratedConfidence || last.msgType != "text"
+        ) return false
+        return blocks.isNotEmpty() && blocks.none { b ->
+            val media = b.historyMediaBoundaryObservation
+            (media != null && (media.status != HistoryMediaBoundaryStatus.NONE || media.hasUnexplainedContentBelowMedia)) ||
+                b.boundsNorm.size != 4 || b.boundsNorm[1] in (last.bounds[3] + 1)..895
+        }
+    }
+
+    fun confirmedRelease(
+        parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen, blocks: List<OcrLineBlock>,
+        subscription: String, binding: Int?, proof: String?,
+    ): Boolean {
+        if (proof.isNullOrBlank() || binding == null || binding <= 0 || subscription.isBlank() ||
+            parsed.items.size < 2 || !terminalFrame(parsed, blocks) ||
+            parsed.items.any { it.side == WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS }
+        ) return false
+        val (anchor, last) = parsed.items.takeLast(2)
+        if (anchor.text.isBlank() || anchor.msgType != "text" || !anchor.hasCorroboratedConfidence ||
+            !anchor.hasBubbleContainerProof || anchor.bounds.size != 4 || anchor.bounds[3] >= last.bounds[1] ||
+            last.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
+        ) return false
+        val command = VerifiedOperatorCommand.parse(last.text) ?: return false
+        return command.kind == VerifiedOperatorCommand.Kind.RELEASE &&
+            VerifiedOperatorCommand.submissionDigest(subscription, binding, anchor.text, command.canonicalText, "") == proof
+    }
+
+    fun confirmedWrappedReply(
+        parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen, blocks: List<OcrLineBlock>,
+        preview: String, proof: String?,
+    ): Boolean {
+        if (proof.isNullOrBlank() || preview.length < 16 || VerifiedOperatorCommand.digest(preview) != proof ||
+            !terminalFrame(parsed, blocks) || parsed.items.size < 3
+        ) return false
+        // One OCR line can lose its green container between two verified right-side fragments.
+        val (start, gap, end) = parsed.items.takeLast(3)
+        val right = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
+        val ambiguous = WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS
+        if (start.side != right || end.side != right || gap.side != ambiguous || gap.hasBubbleContainerProof ||
+            !start.hasBubbleContainerProof || !start.hasCorroboratedConfidence || start.msgType != "text" ||
+            !WeChatChatBackfillVerifier.hasValidHighConfidence(gap.confidence) ||
+            parsed.items.dropLast(3).any { it.side == ambiguous } ||
+            start.bounds.size != 4 || gap.bounds.size != 4 ||
+            gap.bounds[1] - start.bounds[3] !in 0..12 || end.bounds[1] - gap.bounds[3] !in 0..12 ||
+            kotlin.math.abs(gap.bounds[0] - end.bounds[0]) > 35 ||
+            kotlin.math.abs(gap.bounds[0] - start.bounds[0]) > 35
+        ) return false
+        val row = blocks.singleOrNull { it.boundsNorm.contentEquals(gap.bounds) } ?: return false
+        if (row.provenBubbleSide != 0 || row.hasBubbleContainerProof || row.text.trim() != gap.text ||
+            row.secondaryConfidence !in 0.96f..1f || row.secondaryText.trim() != gap.text
+        ) return false
+        val joined = start.text + gap.text + end.text
+        return VerifiedSendOcrPolicy.criticalTokens(joined) == VerifiedSendOcrPolicy.criticalTokens(preview) &&
+            VerifiedSendOcrPolicy.canonicalForCompare(joined) == VerifiedSendOcrPolicy.canonicalForCompare(preview)
+    }
+
     fun reliableTail(
         parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
         blocks: List<OcrLineBlock>,

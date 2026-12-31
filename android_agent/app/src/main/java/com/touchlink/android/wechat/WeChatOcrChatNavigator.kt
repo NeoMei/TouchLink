@@ -55,6 +55,7 @@ internal object WeChatOcrChatNavigator {
         val homePreviewByTitle: Map<String, String> = emptyMap(),
         val homeTimeByTitle: Map<String, String> = emptyMap(),
         val topHeaderCleanZeroUnread: Boolean = false,
+        val activity: String = "",
     )
 
     data class UnreadHomeRowHit(
@@ -196,6 +197,7 @@ internal object WeChatOcrChatNavigator {
         val (blocks, homeSignals) = captured
         return WindowOcrFrame(
             windowId = expectedWinId,
+            activity = svc.getObservedWeChatActivityForWindow(expectedWinId),
             windowTitle = single.windowTitle,
             osWindowUserMatchPrimary = single.osWindowUserMatchPrimary,
             visibleWindows = metas,
@@ -1022,7 +1024,26 @@ internal object WeChatOcrChatNavigator {
             text.isNotBlank() && candidateTextsForRow(this).size == 1 &&
             !hasBubbleContainerProof && provenBubbleSide == 0
 
-    private fun isSearchLayout(blocks: List<OcrLineBlock>): Boolean {
+    private fun isFts(activity: String) = activity == "com.tencent.mm.plugin.fts.ui.FTSMainUI"
+
+    private fun isSearchLayout(blocks: List<OcrLineBlock>, activity: String = ""): Boolean {
+        // Android reports WeChat search as a separate Activity. Screen OCR sometimes
+        // merges the magnifier into the placeholder or marks a history row as a bubble.
+        val rows = blocks.filter { it.boundsNorm.size == 4 }
+        if (isFts(activity)) {
+            val field = rows.singleOrNull { it.centerY() in 45..115 && it.boundsNorm[0] in 20..290 &&
+                it.boundsNorm[2] in 210..900 && it.text.isNotBlank() && it.provenBubbleSide == 0 &&
+                !it.hasBubbleContainerProof } ?: return false
+            val body = rows.filter { it.centerY() in 135..800 }
+            val placeholder = candidateTextsForRow(field).any { it.contains("搜索本地") && it.contains("网络") }
+            if (placeholder && body.any { b -> b.boundsNorm[0] < 150 && candidateTextsForRow(b).any { label ->
+                    SEARCH_PAGE_BODY_LANDMARKS.any { label.startsWith(it) }
+                } }) return true
+            return field.reliableLabel() && body.any { b ->
+                val id = normalizedIdLabel(b.text)
+                id != null && id.isNotBlank() && matchesQuery(field.text, id, true)
+            }
+        }
         if (blocks.any { b -> b.hasBubbleContainerProof || b.provenBubbleSide != 0 ||
                 (b.boundsNorm.size == 4 && b.centerY() < 125 && GROUP_SUFFIX_RE.matches(b.text.trim()))
             }) return false
@@ -1046,11 +1067,28 @@ internal object WeChatOcrChatNavigator {
         return if (label.startsWith("微信号:")) label.substringAfter(':').trim() else null
     }
 
-    internal fun uniqueSearchResult(blocks: List<OcrLineBlock>, name: String, sid: String): OcrLineBlock? {
-        if (sid.isBlank() || !isSearchLayout(blocks)) return null
+    // ML Kit merges the magnifier and a separator into FTS queries. Never accept a partial ID.
+    private fun matchesQuery(raw: String, id: String, fts: Boolean): Boolean =
+        raw.trim() == id || (fts && raw.trim() == "Q $id")
+
+    private fun OcrLineBlock.searchTitleMatches(name: String, fts: Boolean): Boolean {
+        if (text.trim() == name && reliableLabel()) return true
+        // A short CJK title may be read with a stray vertical stroke on its left.
+        // Require an independent exact high-confidence read and the paired exact ID below.
+        return fts && !hasBubbleContainerProof && provenBubbleSide == 0 &&
+            confidence in 0.5f..<WeChatChatBackfillVerifier.MIN_OCR_CONFIDENCE &&
+            secondaryConfidence in 0.96f..1f && secondaryText.trim() == name &&
+            (text.trim() == name || text.trim() == "|$name")
+    }
+
+    internal fun uniqueSearchResult(
+        blocks: List<OcrLineBlock>, name: String, sid: String, activity: String = "",
+    ): OcrLineBlock? {
+        if (name.isBlank() || sid.isBlank() || !isSearchLayout(blocks, activity)) return null
         val rows = blocks.filter { it.boundsNorm.size == 4 }
-        if (rows.none { it.reliableLabel() && it.centerY() in 30..120 &&
-                it.boundsNorm[0] in 90..290 && it.text.trim() == sid }) return null
+        val fts = isFts(activity)
+        val query = rows.singleOrNull { it.centerY() in 30..120 && it.boundsNorm[0] in 90..290 } ?: return null
+        if (!query.reliableLabel() || !matchesQuery(query.text, sid, fts)) return null
         val cutoff = rows.filter { b ->
             b.centerY() >= 125 && candidateTextsForRow(b).any { label ->
                 val text = label.replace('：', ':').trim()
@@ -1062,8 +1100,8 @@ internal object WeChatOcrChatNavigator {
             }
         }.minOfOrNull { it.boundsNorm[1] } ?: 780
         val results = rows.filter { it.centerY() in 140 until cutoff && it.boundsNorm[0] in 110..450 }
-        val title = results.singleOrNull { it.text.trim() == name } ?: return null
-        if (!title.reliableLabel() || GROUP_SUFFIX_RE.matches(name)) return null
+        val title = results.singleOrNull { name in candidateTextsForRow(it) } ?: return null
+        if (!title.searchTitleMatches(name, fts) || GROUP_SUFFIX_RE.matches(name)) return null
         val id = results.singleOrNull { normalizedIdLabel(it.text) == sid } ?: return null
         return title.takeIf { id.reliableLabel() && id.centerY() - title.centerY() in 12..56 &&
             kotlin.math.abs(id.boundsNorm[0] - title.boundsNorm[0]) <= 50 }
@@ -1083,7 +1121,7 @@ internal object WeChatOcrChatNavigator {
         val bottomTabHits = blocks.count { b ->
             b.boundsNorm.size == 4 && b.centerY() >= 885 && b.text.trim() in MAIN_TAB_NAMES
         }
-        if (bottomTabHits == 0 && isSearchLayout(blocks)) return PrimaryScreenKind.SearchPage(frame)
+        if (bottomTabHits == 0 && isSearchLayout(blocks, frame.activity)) return PrimaryScreenKind.SearchPage(frame)
         if (bottomTabHits >= 2) {
             val hasWeChatTopHeader = blocks.any { b ->
                 if (b.boundsNorm.size != 4) return@any false
@@ -1259,12 +1297,12 @@ internal object WeChatOcrChatNavigator {
         for ((attemptIdx, sx) in searchEntryXCandidates.withIndex()) {
             if (attemptIdx > 0) {
                 val recheck = captureSilentPrimaryWindowOcr(svc, contrastConflictRecheck = false)
-                if (recheck == null || recheck.windowId != preSearchFrame.windowId) break
+                if (recheck == null) break
                 if (classifyScreen(recheck) is PrimaryScreenKind.SearchPage) {
                     searchWindow = recheck.windowId
                     break
                 }
-                if (classifyScreen(recheck) !is PrimaryScreenKind.HomeList) break
+                if (recheck.windowId != preSearchFrame.windowId || classifyScreen(recheck) !is PrimaryScreenKind.HomeList) break
             }
             checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
             val curWin = findSolePrimaryWeChatMeta(svc)?.first?.windowId ?: break
@@ -1305,7 +1343,7 @@ internal object WeChatOcrChatNavigator {
         if (!stillSearching() || searchFrame.windowId != searchWindow) {
             return NavigationOutcome(false, errorCode = "WINDOW_CONTEXT_CHANGED")
         }
-        val targetResult = uniqueSearchResult(searchFrame.blocks, cleanName, cleanStableId)
+        val targetResult = uniqueSearchResult(searchFrame.blocks, cleanName, cleanStableId, searchFrame.activity)
         if (targetResult == null) {
             engine.authorizePrepareWindowTransition(searchFrame.windowId)
             svc.performGlobalNamedAction("back")
