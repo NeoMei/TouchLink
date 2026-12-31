@@ -4,6 +4,43 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PatrolRecoveryTest {
+    private fun manualAfter(observed: String, expected: String, preview: String = expected): Boolean {
+        val anchor = WeChatChatBackfillVerifier.ParsedChatItem(
+            observed, WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF, "text", "",
+            intArrayOf(210, 200, 810, 500), hasBubbleContainerProof = true, hasCorroboratedConfidence = true,
+        )
+        val manual = anchor.copy(text = "测试", bounds = intArrayOf(520, 550, 810, 610))
+        val items = listOf(anchor, manual)
+        return PatrolRecovery.confirmedAnchoredManualSelfTail(
+            WeChatChatBackfillVerifier.ParsedPrivateChatScreen(ok = true, items = items),
+            items.map { OcrLineBlock(it.text, it.bounds) }, preview, VerifiedOperatorCommand.digest(expected),
+        )
+    }
+
+    @Test fun matchingBoilerplateDoesNotProveDifferentReply() {
+        val prefix = "这是用于自动化测试的示例内容".repeat(2)
+        assertFalse(manualAfter(prefix + "申请已经通过请留意进度", prefix + "请补充所需材料再提交"))
+    }
+
+    @Test fun manualAnchorRespectsNegation() {
+        val prefix = "用于测试的长消息".repeat(4)
+        assertFalse(manualAfter(prefix + "可以", prefix + "不可以"))
+    }
+
+    @Test fun truncatedManualAnchorRequiresFullTailProof() {
+        val preview = "示例".repeat(80)
+        val full = preview + "测试甲"
+        assertTrue(manualAfter(full, full, preview))
+        assertFalse(manualAfter(preview + "测试乙", full, preview))
+        assertFalse(manualAfter(preview, full, preview))
+    }
+
+    @Test fun longMultiLineRightSelfAnchorToleratesSmallWholeBubbleOcrNoise() {
+        val expected = "您好，关于您咨询的订单进度和售后处理方案，我已经为您登记并核对完毕，预计今天下午安排专员跟进回电，请您保持电话畅通，如有补充资料也可以直接发给我。"
+        val ocrNoisy = "您好关于您咨询的订单进度和售后处理方案，我已为您登记并核对完毕，预计今天下午安排专员跟进回电，请您保持电话畅通如有补充资料也可直接发给我"
+        assertTrue(manualAfter(ocrNoisy, expected))
+    }
+
     @Test fun unconfirmedOrEmptyOcrNeverTriggersEarlyExit() {
         assertFalse(PatrolRecovery.mayReturnHome(true, true, 0, 0))
         assertFalse(PatrolRecovery.mayReturnHome(true, true, 2, 1))

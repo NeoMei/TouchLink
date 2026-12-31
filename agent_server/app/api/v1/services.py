@@ -3797,12 +3797,14 @@ async def control_wechat_cs_esp32_pinyin_draft(
     from app.services.wechat_ui_locator import device_exec_lock
 
     try:
-        async with device_exec_lock.serial_hold(dev_id, timeout_sec=15.0):
-            res = await ws_hub.call_rpc(dev_id, rpc_method, rpc_params, timeout=75.0)
-    except TimeoutError:
-        raise HTTPException(status_code=409, detail="DEVICE_BUSY: 绑定客服手机当前正在执行其他操作，请稍后重试")
+        async with device_exec_lock.serial_hold(dev_id, f"esp32-pinyin:{req.action}:{sub.id}", wait_timeout_sec=15.0):
+            res = await ws_hub.call_rpc(dev_id, rpc_method, rpc_params, timeout=75.0, session=sess)
     except RpcCallError as exc:
-        raise HTTPException(status_code=502, detail=f"ESP32_PINYIN_RPC_FAILED: {exc}")
+        raise HTTPException(status_code=502, detail=f"ESP32_PINYIN_RPC_FAILED: {exc}") from exc
+    except RuntimeError as exc:
+        if not str(exc).startswith("DEVICE_BUSY:"):
+            raise
+        raise HTTPException(status_code=409, detail="DEVICE_BUSY: 绑定客服手机当前正在执行其他操作，请稍后重试") from exc
 
     async with request.app.state.db.session_factory() as session:
         record_audit_log(

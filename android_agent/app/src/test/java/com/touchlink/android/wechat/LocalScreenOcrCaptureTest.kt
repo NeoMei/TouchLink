@@ -26,6 +26,9 @@ class LocalScreenOcrCaptureTest {
     fun tearDown() {
         WeChatIsolationController.setContactVerificationListener(null)
         WeChatIsolationController.engine.resetAllVerificationForManagedChange()
+        // The shared engine retains its last window source across verification resets.
+        // Leave the simulated clone window before another test starts OCR verification.
+        WeChatIsolationController.engine.onForegroundOrWindowChanged(pkg = "fixture.launcher")
     }
 
     private fun packRgbaBytes(
