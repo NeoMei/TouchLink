@@ -67,7 +67,7 @@ class PatrolRecoveryTest {
         assertTrue(tracker.shouldSendScopedClean(expected, 27_000L))
 
         // Resend throttle after sending
-        tracker.markScopedCleanSent(27_000L)
+        tracker.markScopedCleanAttempt(27_000L)
         assertFalse(tracker.shouldSendScopedClean(expected, 35_000L))
         assertTrue(tracker.shouldSendScopedClean(expected, 42_000L))
 
@@ -88,5 +88,49 @@ class PatrolRecoveryTest {
         tracker.recordAttempt("quukk2026", 120_000L)
         tracker.recordAttempt("quukk2026", 140_000L)
         assertNull(tracker.nextPendingContactId(listOf("quukk2026"), 200_000L, maxAttemptsPerEpoch = 3))
+    }
+
+    @Test fun directVisitsDoNotInventUnreadEvidence() {
+        assertFalse(PatrolRecovery.explicitUnread(true, true, 0, false))
+        assertTrue(PatrolRecovery.explicitUnread(true, true, 1, false))
+        assertTrue(PatrolRecovery.explicitUnread(true, true, 0, true))
+        assertTrue(PatrolRecovery.explicitUnread(true, false, 0, false))
+    }
+
+    @Test fun retryBudgetRecoversAndOpenedChatsCannotBeSilentlySkipped() {
+        val tracker = ManagedContactReconcileTracker()
+        tracker.syncEpoch("s", 2, "epoch", true)
+        val ids = listOf("a")
+        repeat(3) { tracker.recordAttempt("a", 10_000L + it * 15_000L) }
+        assertNull(tracker.nextPendingContactId(ids, 159_999L))
+        assertEquals("a", tracker.nextPendingContactId(ids, 160_000L))
+        tracker.beginVisit("a")
+        assertTrue(tracker.hasUnresolvedVisit())
+        tracker.markReconciled("a")
+        assertTrue(tracker.isComplete(ids))
+        tracker.beginVisit("a")
+        assertFalse(tracker.isComplete(ids))
+        tracker.syncEpoch("s", 2, "epoch2", true)
+        assertFalse(tracker.hasUnresolvedVisit())
+        assertFalse(tracker.isComplete(ids))
+    }
+
+    @Test fun incompleteManagerAndCustomerTailsRemainPending() {
+        val item = WeChatChatBackfillVerifier.ParsedChatItem(
+            "fixture", WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND, "text", "", intArrayOf(120, 300, 400, 340),
+        )
+        val receipt = item.copy(text = "[005] 已交还", side = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF)
+        val parsed = WeChatChatBackfillVerifier.ParsedPrivateChatScreen(ok = true)
+        assertFalse(PatrolRecovery.managerTailConfirmed(emptyList()))
+        assertFalse(PatrolRecovery.managerTailConfirmed(listOf(receipt)))
+        assertFalse(PatrolRecovery.managerTailConfirmed(listOf(receipt, item)))
+        assertFalse(PatrolRecovery.managerTailConfirmed(listOf(item, receipt.copy(hasCorroboratedConfidence = false))))
+        assertTrue(PatrolRecovery.managerTailConfirmed(listOf(item, receipt)))
+        assertFalse(PatrolRecovery.reliableTail(parsed, emptyList()))
+        val confirmed = parsed.copy(items = listOf(item))
+        assertFalse(PatrolRecovery.reliableTail(confirmed.copy(hasLowConfidenceInbound = true), emptyList()))
+        assertFalse(PatrolRecovery.reliableTail(confirmed.copy(hasUncertainInboundBoundary = true), emptyList()))
+        assertFalse(PatrolRecovery.reliableTail(confirmed.copy(isGroupDetected = true), emptyList()))
+        assertTrue(PatrolRecovery.reliableTail(confirmed, emptyList()))
     }
 }

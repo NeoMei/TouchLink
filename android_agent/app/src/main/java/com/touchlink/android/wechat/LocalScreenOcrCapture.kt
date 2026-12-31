@@ -1751,7 +1751,7 @@ object LocalScreenOcrCapture {
     ): List<OcrLineBlock> {
         if (sourceBitmap.isRecycled) return blocks
         val candidates = blocks.mapIndexedNotNull { idx, b ->
-            if (shouldRunContrastConflictMlKitRecheck(b)) idx to b else null
+            if (hasUsableContrastBounds(b.boundsNorm) && shouldRunContrastConflictMlKitRecheck(b)) idx to b else null
         }.sortedByDescending { it.second.boundsNorm[1] }.take(8)
         Log.i(
             LOG_TAG,
@@ -1844,6 +1844,10 @@ object LocalScreenOcrCapture {
      * is the bottom of the last physical line. Multiplying height by lineCount previously doubled the
      * height and cropped the next timestamp / message below the bubble, making an exact match impossible.
      */
+    internal fun hasUsableContrastBounds(b: IntArray): Boolean =
+        b.size == 4 && b[0] in 0..999 && b[2] in (b[0] + 1)..1000 &&
+            b[1] in 0..887 && b[3] in (b[1] + 1)..1000
+
     internal fun computeContrastRecheckCropBottomNorm(boundsNorm: IntArray): Int {
         if (boundsNorm.size != 4) return 895
         val top = boundsNorm[1].coerceIn(0, 895)

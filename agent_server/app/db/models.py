@@ -485,6 +485,16 @@ class ServiceSubscription(Base):
     # Persistent cursor & notification / reconnect tracking
     event_seq: Mapped[int] = mapped_column(Integer, default=0)
     consumer_cursor_seq: Mapped[int] = mapped_column(Integer, default=0)
+    reconcile_generation: Mapped[str] = mapped_column(String(32), default="")
+
+    def require_unread_reconcile(self) -> None:
+        from sqlalchemy.orm.attributes import flag_modified
+
+        self.reconcile_generation = uuid.uuid4().hex
+        self.needs_unread_reconcile = True
+        # Persist True even when this transaction read True before a concurrent clean.
+        flag_modified(self, "needs_unread_reconcile")
+
     needs_unread_reconcile: Mapped[bool] = mapped_column(Boolean, default=False)
     last_notification_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_device_disconnect_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

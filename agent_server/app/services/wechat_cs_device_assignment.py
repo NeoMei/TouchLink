@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime, timezone
 from typing import Any
 
@@ -509,13 +511,18 @@ def compute_reconcile_epoch(sub: ServiceSubscription) -> str:
     bv = int(getattr(sub, "binding_version", 1) or 1)
     recon = _as_utc(getattr(sub, "last_device_reconnect_at", None))
     discon = _as_utc(getattr(sub, "last_device_disconnect_at", None))
-    if recon is not None:
+    if recon is not None and (discon is None or recon >= discon):
         stamp = f"r:{recon.isoformat()}"
     elif discon is not None:
         stamp = f"d:{discon.isoformat()}"
     else:
         stamp = "init"
-    return f"v{bv}:{stamp}"
+    cfg = getattr(sub, "channel_config_json", None)
+    cfg = cfg if isinstance(cfg, dict) else {}
+    # A receipt rotation or a change to the manager also invalidates partial visits.
+    scope = [getattr(sub, "reconcile_generation", ""), cfg.get("permanent_verifications"), cfg.get("operator_relay")]
+    digest = hashlib.sha256(json.dumps(scope, sort_keys=True, default=str).encode()).hexdigest()[:32]
+    return f"v{bv}:{stamp}:{digest}"
 
 
 def extract_authoritative_permanent_contacts(
@@ -529,7 +536,9 @@ def extract_authoritative_permanent_contacts(
     perm_ver = raw_cfg.get("permanent_verifications")
     if not (
         isinstance(perm_ver, dict)
-        and int(perm_ver.get("binding_version") or 0) == int(binding_version)
+        and type(perm_ver.get("binding_version")) is int
+        and perm_ver["binding_version"] == binding_version
+        and perm_ver.get("wechat_clone_slot", "primary") == "primary"
         and str(perm_ver.get("device_id") or "").strip() == (device_id or "").strip()
         and str(perm_ver.get("verified_wechat_id") or "").strip() == (verified_wechat_id or "").strip()
     ):
@@ -538,24 +547,44 @@ def extract_authoritative_permanent_contacts(
     if not isinstance(raw_contacts, dict) or not raw_contacts:
         return []
     verified_list: list[dict[str, str]] = []
-    for item in raw_contacts.values():
-        if not isinstance(item, dict):
-            continue
+    relay = raw_cfg.get("operator_relay") or {}
+    if not isinstance(relay, dict):
+        return []
+    seen = set()
+    for key, item in raw_contacts.items():
+        if not isinstance(item, dict) or not all(isinstance(item.get(k), str) for k in (
+            "contact_verification_id", "stable_contact_id", "contact_display_name", "live_role"
+        )):
+            return []
         ctv_id = str(item.get("contact_verification_id") or "").strip()
         sid = str(item.get("stable_contact_id") or "").strip()
         dname = str(item.get("contact_display_name") or "").strip()
         lrole = str(item.get("live_role") or "").strip()
-        if ctv_id and sid and dname and lrole in ("customer", "operator"):
-            verified_list.append(
-                {
-                    "contact_verification_id": ctv_id,
-                    "stable_contact_id": sid,
-                    "contact_display_name": dname,
-                    "live_role": lrole,
-                    "source_proof": str(item.get("source_proof") or "media_projection_contact_profile").strip(),
-                    "dedupe_key": str(item.get("dedupe_key") or "").strip(),
-                }
-            )
+        if not ctv_id or not sid or not dname or sid in seen or key != f"{lrole}:{sid}":
+            return []
+        if lrole == "operator" and not (
+            relay.get("enabled") is True and relay.get("binding_state") == "bound"
+            and relay.get("stable_contact_id_verified") is True and relay.get("operator_wechat_id") == sid
+        ):
+            return []
+        if lrole not in ("customer", "operator"):
+            return []
+        seen.add(sid)
+        verified_list.append(
+            {
+                "contact_verification_id": ctv_id,
+                "stable_contact_id": sid,
+                "contact_display_name": dname,
+                "live_role": lrole,
+                "source_proof": str(item.get("source_proof") or "media_projection_contact_profile").strip(),
+                "dedupe_key": str(item.get("dedupe_key") or "").strip(),
+            }
+        )
+    if relay.get("enabled") and relay.get("binding_state") == "bound" and not any(
+        c["live_role"] == "operator" and c["stable_contact_id"] == relay.get("operator_wechat_id")
+        for c in verified_list
+    ):
+        return []
     return verified_list
 
 
@@ -608,6 +637,7 @@ async def resolve_device_managed_profile(
                 WeChatCsCustomer.subscription_id == sub.id,
                 WeChatCsCustomer.is_group.is_(False),
                 WeChatCsCustomer.stable_contact_verified.is_(True),
+                WeChatCsCustomer.stable_contact_binding_version == sub.binding_version,
             )
         )
     ).scalars().all()

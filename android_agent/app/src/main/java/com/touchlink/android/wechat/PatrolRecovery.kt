@@ -11,6 +11,26 @@ internal object PatrolRecovery {
     fun mayReturnHomeAfterReconcile(autoEnteredForReconcile: Boolean, candidates: Int, accepted: Int): Boolean =
         autoEnteredForReconcile && candidates >= 0 && accepted == candidates
 
+    fun explicitUnread(enteredFromPatrol: Boolean, directVisit: Boolean, count: Int, freshNotification: Boolean) =
+        (enteredFromPatrol && !directVisit) || count > 0 || freshNotification
+
+    fun reliableTail(
+        parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
+        blocks: List<OcrLineBlock>,
+    ): Boolean = parsed.ok && !parsed.isGroupDetected && !parsed.hasUncertainInboundBoundary &&
+        !parsed.hasLowConfidenceInbound && !parsed.hasUncertainNoticeOrBubble &&
+        parsed.items.any { !it.isSystemNotice } &&
+        !WeChatChatBackfillVerifier.hasNotAtBottomOcrEvidence(blocks) &&
+        blocks.none { b ->
+            val media = b.historyMediaBoundaryObservation
+            media != null && (media.status != HistoryMediaBoundaryStatus.NONE || media.hasUnexplainedContentBelowMedia)
+        }
+
+    fun managerTailConfirmed(visible: List<WeChatChatBackfillVerifier.ParsedChatItem>): Boolean =
+        visible.size >= 2 && visible.takeLast(2).all { it.hasCorroboratedConfidence } &&
+            visible.last().side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF &&
+            VerifiedOperatorCommand.isSystemReceiptText(visible.last().text)
+
     fun mayFlush(
         bindingCurrent: Boolean, verified: Boolean, sameWindow: Boolean, online: Boolean, interrupted: Boolean,
     ): Boolean = bindingCurrent && verified && sameWindow && online && !interrupted
@@ -27,6 +47,7 @@ internal class ManagedContactReconcileTracker {
     private var active: Boolean = false
     private var epochKey: String = ""
     private var epochValue: String = ""
+    private val unresolvedVisits = mutableSetOf<String>()
     private val reconciledIds = LinkedHashSet<String>()
     private val attemptsById = HashMap<String, Int>()
     private val lastAttemptAtMsById = HashMap<String, Long>()
@@ -50,6 +71,7 @@ internal class ManagedContactReconcileTracker {
             active = true
             epochKey = nextKey
             epochValue = cleanEpoch
+            unresolvedVisits.clear()
             reconciledIds.clear()
             attemptsById.clear()
             lastAttemptAtMsById.clear()
@@ -62,6 +84,7 @@ internal class ManagedContactReconcileTracker {
         active = false
         epochKey = ""
         epochValue = ""
+        unresolvedVisits.clear()
         reconciledIds.clear()
         attemptsById.clear()
         lastAttemptAtMsById.clear()
@@ -75,9 +98,21 @@ internal class ManagedContactReconcileTracker {
     fun currentEpoch(): String = if (active) epochValue else ""
 
     @Synchronized
+    fun beginVisit(sid: String) {
+        if (active) {
+            unresolvedVisits.add(sid)
+            reconciledIds.remove(sid)
+        }
+    }
+
+    @Synchronized
+    fun hasUnresolvedVisit(): Boolean = unresolvedVisits.isNotEmpty()
+
+    @Synchronized
     fun markReconciled(stableContactId: String) {
         val sid = stableContactId.trim()
         if (!active || sid.isEmpty()) return
+        unresolvedVisits.remove(sid)
         reconciledIds.add(sid)
         attemptsById.remove(sid)
         lastAttemptAtMsById.remove(sid)
@@ -93,7 +128,7 @@ internal class ManagedContactReconcileTracker {
             hasValid = true
             if (sid !in reconciledIds) return false
         }
-        return hasValid
+        return hasValid && unresolvedVisits.isEmpty() && expectedIds.toSet() == reconciledIds
     }
 
     @Synchronized
@@ -111,9 +146,11 @@ internal class ManagedContactReconcileTracker {
             val sid = raw.trim()
             if (sid.isEmpty() || sid in reconciledIds) continue
             val attempts = attemptsById[sid] ?: 0
-            if (attempts >= maxAttemptsPerEpoch) continue
             val lastAt = lastAttemptAtMsById[sid] ?: 0L
-            if (lastAt > 0L && nowMs - lastAt < retryCooldownMs) continue
+            val exhausted = attempts >= maxAttemptsPerEpoch
+            val cooldown = if (exhausted) maxOf(120_000L, retryCooldownMs) else retryCooldownMs
+            if (lastAt > 0L && nowMs >= lastAt && nowMs - lastAt < cooldown) continue
+            if (exhausted) attemptsById.remove(sid)
             return sid
         }
         return null
@@ -138,7 +175,7 @@ internal class ManagedContactReconcileTracker {
     }
 
     @Synchronized
-    fun markScopedCleanSent(nowMs: Long) {
+    fun markScopedCleanAttempt(nowMs: Long) {
         if (active) {
             lastCleanSentAtMs = nowMs
         }

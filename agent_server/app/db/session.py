@@ -70,6 +70,7 @@ class DatabaseManager:
                     ("active_agent_call_count", "INTEGER DEFAULT 0"),
                     ("event_seq", "INTEGER DEFAULT 0"),
                     ("consumer_cursor_seq", "INTEGER DEFAULT 0"),
+                    ("reconcile_generation", "VARCHAR(32) NOT NULL DEFAULT ''"),
                     ("needs_unread_reconcile", "BOOLEAN DEFAULT FALSE"),
                     ("last_notification_at", "TIMESTAMP"),
                     ("last_device_disconnect_at", "TIMESTAMP"),
