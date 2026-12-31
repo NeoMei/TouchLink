@@ -35,6 +35,12 @@ class PatrolRecoveryTest {
         assertFalse(manualAfter(preview, full, preview))
     }
 
+    @Test fun longMultiLineRightSelfAnchorToleratesSmallWholeBubbleOcrNoise() {
+        val expected = "您好，关于您咨询的订单进度和售后处理方案，我已经为您登记并核对完毕，预计今天下午安排专员跟进回电，请您保持电话畅通，如有补充资料也可以直接发给我。"
+        val ocrNoisy = "您好关于您咨询的订单进度和售后处理方案，我已为您登记并核对完毕，预计今天下午安排专员跟进回电，请您保持电话畅通如有补充资料也可直接发给我"
+        assertTrue(manualAfter(ocrNoisy, expected))
+    }
+
     @Test fun unconfirmedOrEmptyOcrNeverTriggersEarlyExit() {
         assertFalse(PatrolRecovery.mayReturnHome(true, true, 0, 0))
         assertFalse(PatrolRecovery.mayReturnHome(true, true, 2, 1))

@@ -121,7 +121,9 @@ internal object PatrolRecovery {
             VerifiedSendOcrPolicy.canonicalForCompare(text) == VerifiedSendOcrPolicy.canonicalForCompare(prev)
         ) return true
         // Compare the whole bubble, preserving negation and number order even for long replies.
-        return allowFuzzyRightSelf && prev.length >= 16 && WeChatOcrChatNavigator.bubblesMatchFuzzy(text, prev)
+        if (!allowFuzzyRightSelf || prev.length < 16) return false
+        if (WeChatOcrChatNavigator.bubblesMatchFuzzy(text, prev)) return true
+        return prev.length >= 24 && VerifiedSendOcrPolicy.inputTextSufficientlyMatches(text, prev)
     }
 
     /**
