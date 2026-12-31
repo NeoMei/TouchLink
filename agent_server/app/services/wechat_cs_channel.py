@@ -630,6 +630,15 @@ async def apply_customer_takeover_or_release(
     }
     if extra_meta:
         ev_meta.update(extra_meta)
+    # Consumers key verified conversations by stable reference, not our customer row ID.
+    stable_id = (cust.stable_contact_id or "").strip()
+    if (
+        not cust.is_group
+        and cust.stable_contact_verified
+        and int(cust.stable_contact_binding_version or 0) == int(sub.binding_version or 1)
+        and is_valid_wechat_id(stable_id)
+    ):
+        ev_meta["customer_ref"] = f"stable:{stable_id}"
     ev, _ = await append_channel_event(
         session,
         sub=sub,
