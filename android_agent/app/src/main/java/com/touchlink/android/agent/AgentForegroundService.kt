@@ -4778,7 +4778,7 @@ class AgentForegroundService : Service() {
                                     if (rpcDispatcher.isBusy() || AgentRuntime.devicePaused.value) "BUSY" else null
                                 },
                             )
-                            AgentRuntime.log("AUTO_DUTY", "patrol_reconcile_nav role=${nextSeed.liveRole} ok=${nav.ok}")
+                            AgentRuntime.log("AUTO_DUTY", "patrol_reconcile_nav role=${nextSeed.liveRole} ok=${nav.ok} err=${nav.errorCode}")
                             if (nav.ok) {
                                 autoEnteredFromPatrol = true
                                 autoEnteredForReconcile = true
