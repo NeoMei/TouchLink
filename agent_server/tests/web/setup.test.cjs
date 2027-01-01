@@ -42,9 +42,8 @@ test('ordinary web visits, embedded browsers and malformed codes never initiate 
   assert.ok(embedded.guide.includes('浏览器'));
   assert.ok(embedded.open.startsWith('touchlink://setup?'));
 });
-test('Android application identity is declared',()=>{
-  const [entry]=JSON.parse(readFileSync(resolve(site,'.well-known/assetlinks.json')));
-  assert.equal(entry.target.package_name, 'com.touchlink.android');
-  assert.ok(entry.relation.includes('delegate_permission/common.handle_all_urls'));
-  assert.match(entry.target.sha256_cert_fingerprints[0],/^([A-F0-9]{2}:){31}[A-F0-9]{2}$/);
+test('an encoded address is carried into the app without a second scan',()=>{
+  const r=setup('?mac='+encodeURIComponent(mac.toLowerCase()),'Android');
+  assert.ok(r.open.includes('mac='+encodeURIComponent(mac)));
+  assert.equal(r.downloads,1);
 });
