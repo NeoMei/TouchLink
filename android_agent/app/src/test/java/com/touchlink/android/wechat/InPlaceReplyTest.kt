@@ -123,4 +123,52 @@ class InPlaceReplyTest {
         assertFalse(nav.confirmedArrivalTitle(frame.copy(blocks=frame.blocks+title), "客户"))
         assertFalse(header(title.copy(text="客户(3)")))
     }
+
+    @Test fun desktopStartsWithTheNotificationAndNeverLaunchesHomeOnSuccess() {
+        val actions = mutableListOf<String>()
+        fun run(available: Boolean, windows: List<String> = listOf("launcher"), eligible: Boolean = true) =
+            PatrolRecovery.openFromIdle(windows, "agent", "launcher", eligible,
+                openNotification = { actions.add("chat"); available }, launchHome = { actions.add("home") })
+        assertTrue(run(true))
+        assertEquals(listOf("chat"), actions)
+        actions.clear()
+        assertFalse(run(false))
+        assertEquals(listOf("chat","home"), actions)
+        for (windows in listOf(listOf("other"), emptyList(), listOf("launcher","other"))) {
+            actions.clear()
+            assertFalse(run(true, windows))
+            assertFalse("chat" in actions)
+        }
+        actions.clear()
+        assertFalse(run(true, eligible = false))
+        assertFalse("chat" in actions)
+    }
+
+    @Test fun cachedNotificationMustBelongToThisPrimaryWechatPost() {
+        fun usable(expected: Long = 9_900, at: Long = 10_000, creator: String? = WECHAT_PACKAGE, primary: Boolean = true) =
+            PatrolRecovery.matchesNotificationIntent(at, 9_900, expected, creator, primary)
+        assertTrue(usable())
+        assertFalse(usable(9_899))
+        assertFalse(usable(0))
+        assertFalse(usable(at = 9_899))
+        assertFalse(usable(at = 54_901))
+        assertFalse(usable(creator = "other"))
+        assertFalse(usable(creator = null))
+        assertFalse(usable(primary = false))
+    }
+
+    @Test fun openedWindowRequiresANewIdenticalScreenshotBeforeReusingOcr() {
+        fun reusable(window: Int = 101, at: Long = 14_000, pixels: String? = "pixels",
+                     source: WeChatOcrChatNavigator.WindowOcrFrame = frame) =
+            nav.canReuseNotificationRead(source, window, at, pixels)
+        assertTrue(reusable())
+        assertFalse(reusable(window = 102))
+        assertFalse(reusable(at = 9_999))
+        assertFalse(reusable(at = 22_001))
+        assertFalse(reusable(pixels = null))
+        assertFalse(reusable(pixels = "new tail"))
+        assertFalse(reusable(source = frame.copy(osWindowUserMatchPrimary = false)))
+        assertFalse(reusable(source = frame.copy(replyScreenDigest = null)))
+        assertFalse(reusable(source = frame.copy(readAtElapsed = 0)))
+    }
 }

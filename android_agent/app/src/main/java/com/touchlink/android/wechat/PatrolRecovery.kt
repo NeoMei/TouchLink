@@ -415,10 +415,29 @@ internal object PatrolRecovery {
     fun canReturnFromIdleLaunch(now: Long, launch: Long, primary: Boolean?, ime: Boolean): Boolean =
         launch > 0L && now - launch in 0L..12_000L && primary == true && !ime
 
+    // A generic launcher intent can show ColorOS's dual-app chooser. Only try the
+    // specific notification first when starting from the launcher or our own UI.
+    fun openFromIdle(
+        windows: List<String>, ownPackage: String, homePackage: String?, eligible: Boolean,
+        openNotification: () -> Boolean, launchHome: () -> Unit,
+    ): Boolean {
+        if (eligible && idleForeground(windows, ownPackage, homePackage) && openNotification()) return true
+        launchHome()
+        return false
+    }
+
+    fun matchesNotificationIntent(
+        now: Long, posted: Long, expectedPost: Long, creator: String?, primaryCreator: Boolean,
+    ) = posted > 0L && posted == expectedPost && now - posted in 0L..45_000L &&
+        primaryCreator && creator == WECHAT_PACKAGE
+
+    private fun idleForeground(windows: List<String>, ownPackage: String, homePackage: String?) =
+        windows.size == 1 &&
+            (windows.single() == ownPackage || (!homePackage.isNullOrBlank() && windows.single() == homePackage))
+
     fun canStartIdleScan(
         windows: List<String>, ownPackage: String, homePackage: String?, idleMs: Long, managed: Boolean,
-    ): Boolean = managed && idleMs >= 60_000L && windows.size == 1 &&
-        (windows.single() == ownPackage || (!homePackage.isNullOrBlank() && windows.single() == homePackage))
+    ): Boolean = managed && idleMs >= 60_000L && idleForeground(windows, ownPackage, homePackage)
 
     fun acceptWake(now: Long, posted: Long, primary: Boolean?, user: Int?, group: Boolean?): Boolean =
         primary == true && user == 0 && group != true && posted > 0L && freshWake(now, posted)

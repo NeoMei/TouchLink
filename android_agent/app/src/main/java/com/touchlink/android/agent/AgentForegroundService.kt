@@ -4748,6 +4748,8 @@ class AgentForegroundService : Service() {
                 null
             }
         var notificationFrame: WeChatOcrChatNavigator.WindowOcrFrame? = null
+        var notificationArrivalFrame: WeChatOcrChatNavigator.WindowOcrFrame? = null
+        var requestedWindow: Int? = null
         val arrivalEpoch = WeChatIsolationController.currentSessionEpoch()
         var autoEnteredFromPatrol = false
         var autoEnteredForReconcile = false
@@ -4765,8 +4767,30 @@ class AgentForegroundService : Service() {
                     WeChatIsolationController.isPrepareFlowActive() || svc.getVisibleAppWindowMetas().size > 1
                 if (interrupted()) return@withQueuedContact false
                 if (!targetToOpen.matchesBindingSnapshot(patrolSnapshot)) return@withQueuedContact true
+                val notificationPost = recentNotifTextByContact[sid]?.second?.takeIf {
+                    !needsReconcile && profile.active && profile.cloneSlot == "primary" &&
+                        targetToOpen.role == ContactVerificationRole.CUSTOMER &&
+                        targetToOpen.androidUserId == 0 && targetToOpen.cloneSlot == "primary" &&
+                        targetToOpen.primaryWechatId == boundWechatId &&
+                        WeChatIsolationController.engine.findUniquePermanentContactByDisplayTitle(
+                            targetToOpen.displayTitle,
+                        ) == targetToOpen
+                }
+                var openedFromNotification = false
                 if (soleMeta == null) {
-                    WeChatOcrChatNavigator.launchPrimaryWeChatHome(this)
+                    val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                        .resolveActivity(packageManager)?.packageName
+                    openedFromNotification = PatrolRecovery.openFromIdle(
+                        svc.getVisibleAppWindowMetas().map { it.pkg }, packageName, home,
+                        eligible = notificationPost != null && pendingOpenRetryCountByContact[sid] == null,
+                        openNotification = {
+                            WeChatNotificationListenerService.tryOpenRecentPrimaryChatIntent(
+                                targetToOpen.displayTitle, expectedPost = notificationPost,
+                            )
+                        },
+                        launchHome = { WeChatOcrChatNavigator.launchPrimaryWeChatHome(this) },
+                    )
+                    if (openedFromNotification) AgentRuntime.log("AUTO_DUTY", "patrol_notification_open")
                     delay(750L)
                     if (interrupted()) return@withQueuedContact false
                 }
@@ -4776,6 +4800,8 @@ class AgentForegroundService : Service() {
                         svc = svc,
                         targetDisplayName = targetToOpen.displayTitle,
                         targetStableContactId = targetToOpen.stableContactId,
+                        notificationPost = notificationPost,
+                        openedFromNotification = openedFromNotification,
                         readCurrentChat = !needsReconcile && InPlaceReply.canReadOpenContact(
                             targetToOpen, WeChatIsolationController.engine.getActiveVerifiedContact(),
                             soleMeta?.first?.windowId,
@@ -4789,7 +4815,16 @@ class AgentForegroundService : Service() {
                     }
                     AgentRuntime.log("AUTO_DUTY", "patrol_navigation ok=${nav.ok}")
                     autoEnteredFromPatrol = nav.ok
+                    if (notificationPost != null) requestedWindow = nav.windowId
                     notificationFrame = nav.frame?.takeIf { nav.ok && nav.readCurrentChat }
+                    notificationArrivalFrame = nav.frame?.takeIf {
+                        nav.ok && !nav.readCurrentChat && notificationPost != null &&
+                            !it.replyScreenDigest.isNullOrBlank() &&
+                            WeChatOcrChatNavigator.confirmedArrivalTitle(it, targetToOpen.displayTitle) &&
+                            WeChatIsolationController.engine.findUniquePermanentContactByDisplayTitle(
+                                targetToOpen.displayTitle,
+                            ) == targetToOpen
+                    }
                     val retries = pendingOpenRetryCountByContact[sid] ?: 0
                     if (nav.ok || retries >= 2) {
                         pendingOpenRetryCountByContact.remove(sid)
@@ -4804,6 +4839,8 @@ class AgentForegroundService : Service() {
                 }
             }
         }
+
+        if (requestedWindow != null && !autoEnteredFromPatrol) return
 
         // 3b. When server still requires unread reconciliation (`needs_unread_reconcile=true`),
         // unrelated WeChat chats/groups can keep the global unread badge non-zero forever.
@@ -4931,16 +4968,22 @@ class AgentForegroundService : Service() {
             // Consume the just-read notification frame once, never on a later tick.
             val current = notificationFrame
             notificationFrame = null
+            val prior = notificationArrivalFrame?.takeIf {
+                arrivalEpoch == WeChatIsolationController.currentSessionEpoch() &&
+                    !WeChatIsolationController.getActiveManagedProfile().needsUnreadReconcile
+            }
+            notificationArrivalFrame = null
             val scan = current ?: WeChatOcrChatNavigator.captureSilentPrimaryWindowOcr(
                 svc, ocrTimeoutMs = PatrolRecovery.PATROL_OCR_MS,
-                recordReplyScreen = !needsReconcile,
+                recordReplyScreen = !needsReconcile, compareNotification = prior,
             ) ?: return null
             return scan.takeIf {
                 PatrolRecovery.usableScan(
                     window, scan.windowId, WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId,
                     WeChatIsolationController.isBindingSnapshotStillCurrent(patrolSnapshot) &&
                         (!autoEnteredForReconcile || sameRound()) &&
-                        (current == null || arrivalEpoch == WeChatIsolationController.currentSessionEpoch()),
+                        ((current == null && prior == null) ||
+                            arrivalEpoch == WeChatIsolationController.currentSessionEpoch()),
                     AgentRuntime.devicePaused.value || rpcDispatcher.isBusy() || !svc.isDeviceInteractiveAndUnlocked() ||
                         operatorActionInFlight.get() || AgentRuntime.wsState.value != WsConnState.REGISTERED,
                 )
@@ -4950,6 +4993,12 @@ class AgentForegroundService : Service() {
         lastPrivateChatAutoOcrAtMs = System.currentTimeMillis()
         AgentRuntime.lastWeChatScanElapsedMs = android.os.SystemClock.elapsedRealtime()
         var screen = WeChatOcrChatNavigator.classifyScreen(frame)
+        // A new foreground chat cannot inherit the original notification trigger.
+        if (requestedWindow != null && (requestedWindow != frame.windowId ||
+                screen !is WeChatOcrChatNavigator.PrimaryScreenKind.PrivateChat ||
+                screen.chatTitle != targetToOpen?.displayTitle ||
+                WeChatIsolationController.engine.findUniquePermanentContactByDisplayTitle(screen.chatTitle) != targetToOpen)
+        ) return
         val idleLaunch = pendingIdleLaunchMs
         pendingIdleLaunchMs = 0L // only the first classified frame after our own launch
         lastObservedPrivateChatScreen = screen is WeChatOcrChatNavigator.PrimaryScreenKind.PrivateChat
@@ -5224,6 +5273,9 @@ class AgentForegroundService : Service() {
             }
             return
         }
+        if (requestedWindow != null && (targetToOpen == null ||
+                !InPlaceReply.canReadOpenContact(targetToOpen, activeContact, requestedWindow))
+        ) return
         if (autoEnteredForReconcile && (!sameRound() || directVisitId != activeContact.stableContactId ||
             managedSeeds.none { it.stableContactId == directVisitId &&
                 it.contactVerificationId == activeContact.serverVerificationId && it.liveRole == activeContact.role.liveWire() }
