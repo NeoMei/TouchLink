@@ -154,7 +154,16 @@ internal object PatrolRecovery {
         for (block in blocks) {
             val box = block.boundsNorm
             val media = block.historyMediaBoundaryObservation
-            if (box.size != 4 || media?.hasUnexplainedContentBelowMedia == true) return false
+            if (box.size != 4) return false
+            if (media != null && (media.hasUnexplainedContentBelowMedia ||
+                    media.status == HistoryMediaBoundaryStatus.DUPLICATE_OR_AMBIGUOUS)
+            ) {
+                if (inbound || media.status != HistoryMediaBoundaryStatus.UNIQUE_COMPLETE ||
+                    media.candidateCount != 1 || !media.hasInputBarStructure ||
+                    media.coveredSelfTopNorm != bounds[1] || media.mediaBoundsNorm.size != 4 ||
+                    media.mediaBoundsNorm[3] >= bounds[1]
+                ) return false
+            }
             if (box[3] < bounds[1] || box[1] > 895) continue
             if (box[1] < bounds[1] || box[3] > bounds[3] || block.provenBubbleSide != expectedBox ||
                 (media != null && media.status != HistoryMediaBoundaryStatus.NONE)

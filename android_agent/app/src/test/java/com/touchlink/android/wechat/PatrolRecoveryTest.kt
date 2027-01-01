@@ -29,6 +29,17 @@ class PatrolRecoveryTest {
         assertFalse(PatrolRecovery.confirmedLiveText(live,liveBlocks,inbound.text+"不",digest))
         assertFalse(PatrolRecovery.confirmedLiveText(live,blocks,inbound.text,digest))
         assertFalse(PatrolRecovery.confirmedLiveText(live,liveBlocks+OcrLineBlock("新来信",intArrayOf(180,882,489,890)),inbound.text,digest))
+        val media = HistoryMediaBoundaryObservation(
+            HistoryMediaBoundaryStatus.UNIQUE_COMPLETE, 1, 1080, 2376, intArrayOf(), intArrayOf(),
+            intArrayOf(), old.bounds, false, 30, intArrayOf(), intArrayOf(),
+            hasUnexplainedContentBelowMedia = true, hasInputBarStructure = true, coveredSelfTopNorm = 755,
+        )
+        fun withMedia(m: HistoryMediaBoundaryObservation) =
+            listOf(blocks.first().copy(historyMediaBoundaryObservation=m), blocks.last())
+        assertTrue(valid(b=withMedia(media)))
+        assertFalse(valid(b=withMedia(media.copy(coveredSelfTopNorm=null))))
+        assertFalse(valid(b=withMedia(media.copy(coveredSelfTopNorm=744))))
+        assertFalse(valid(b=withMedia(media.copy(candidateCount=2))))
         assertTrue(valid())
         assertFalse(valid(p=null))
         assertFalse(valid(p=proof.reversed()))
