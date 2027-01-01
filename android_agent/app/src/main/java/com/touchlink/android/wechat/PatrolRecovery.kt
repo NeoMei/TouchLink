@@ -420,6 +420,16 @@ internal object PatrolRecovery {
     fun acceptWake(now: Long, posted: Long, primary: Boolean?, user: Int?, group: Boolean?): Boolean =
         primary == true && user == 0 && group != true && posted > 0L && freshWake(now, posted)
 
+    // Contrast OCR on a text-heavy chat with a video card can take 7–9 seconds
+    // on the duty phone. Keep this separate from fast navigation or send timeouts.
+    const val PATROL_OCR_MS = 12_000L
+
+    fun usableScan(
+        requestedWindow: Int, capturedWindow: Int, focusedWindow: Int?,
+        bindingCurrent: Boolean, stopped: Boolean,
+    ): Boolean = requestedWindow > 0 && requestedWindow == capturedWindow &&
+        capturedWindow == focusedWindow && bindingCurrent && !stopped
+
     fun freshWake(nowMs: Long, receivedAtMs: Long): Boolean = nowMs - receivedAtMs in 0L..60_000L
 }
 
