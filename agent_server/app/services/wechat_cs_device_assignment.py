@@ -511,6 +511,51 @@ async def disable_managed_device_assignment(
         return _serialize_assignment_status(sub=sub, row=row, elig=elig)
 
 
+_OCR_PUNCTUATION = str.maketrans("，？！", ",?!")
+
+
+def _matches_notification(summary: str, text: str) -> bool:
+    # Do not fold digits, whitespace, case, or other compatibility characters.
+    return bool(summary) and (
+        summary == text or (
+            any(c.isalnum() for c in text)
+            and summary.translate(_OCR_PUNCTUATION) == text.translate(_OCR_PUNCTUATION)
+        )
+    )
+
+
+async def _within_notification_window(
+    session: AsyncSession, hint: WeChatCsInboundEvent, live: WeChatCsInboundEvent,
+) -> bool:
+    start, end = _as_utc(hint.created_at), _as_utc(live.created_at)
+    if not start or not end or not 0 <= (end - start).total_seconds() <= 300:
+        return False
+    if (end - start).total_seconds() <= 90:
+        return True
+
+    # Allow one complete same-device reconnect, with a fresh post-resync read.
+    # Query all transitions for this subscription so mixed bindings fail closed.
+    ev = WeChatCsInboundEvent
+    required = ("device_offline", "device_online", "resync_required")
+    rows = (await session.scalars(
+        select(ev).where(
+            ev.subscription_id == live.subscription_id, ev.seq > hint.seq, ev.seq < live.seq,
+            ev.event_type.in_(required),
+        ).order_by(ev.seq).limit(4)
+    )).all()
+    if tuple(row.event_type for row in rows) != required:
+        return False
+    previous = start
+    for row in rows:
+        stamp = _as_utc(row.created_at)
+        if (row.user_id != live.user_id or row.device_id != live.device_id
+                or row.binding_version != live.binding_version or row.wechat_clone_slot != live.wechat_clone_slot
+                or row.channel_type != live.channel_type or not stamp or not previous <= stamp <= end):
+            return False
+        previous = stamp
+    return (end - previous).total_seconds() <= 90
+
+
 async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscription,
                                        customer_ids: list[str]) -> dict[str, str]:
     """Bind a verified terminal sequence or matched notification and LIVE pair to the current round."""
@@ -566,12 +611,12 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
                 and hint.channel_type == "device_wechat" and hint.direction == "inbound"
                 and hint.device_id == event.device_id and hint.wechat_clone_slot == event.wechat_clone_slot
                 and hint.binding_version == event.binding_version and hint.user_id == event.user_id
-                and hint.customer_id == event.customer_id and hint.raw_summary == event.content_text
+                and hint.customer_id == event.customer_id and _matches_notification(hint.raw_summary, event.content_text)
                 and isinstance(info, dict) and info.get("source_proof") == "notification_listener_user_handle"
                 and all(m.get("real_device") is True and type(m.get("android_user_id")) is int
                         and m["android_user_id"] == 0 for m in (info, event.meta_json))
-                and 0 <= (_as_utc(event.created_at) - _as_utc(hint.created_at)).total_seconds() <= 90
                 and 4 <= len(event.content_text.strip()) <= 160 and not hint.raw_summary.startswith("[")
+                and await _within_notification_window(session, hint, event)
             ):
                 result["live:" + sid] = hashlib.sha256(event.content_text.strip().encode()).hexdigest()
         texts = [row.content_text.strip() for row in group if verified_text(row)]

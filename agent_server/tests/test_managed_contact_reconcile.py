@@ -453,7 +453,55 @@ async def test_inbound_tail_requires_current_uninterrupted_verified_round():
                 await session.flush()
                 assert "live:quukk2026" not in await reconcile_tail_proofs(session, sub)
                 setattr(obj, field, before)
-            hint = event(4, "hint")
+            # A fresh LIVE read after a confirmed device reconnect may corroborate
+            # the same text despite width changes in punctuation. Hash the LIVE text.
+            notice, live = events[1:]
+            notice.raw_summary = "你好，方便吗？请回复"
+            live.content_text = cust.last_incoming_text = "你好,方便吗?请回复"
+            digest = hashlib.sha256(live.content_text.encode()).hexdigest()
+
+            async def live_digest():
+                await session.flush()
+                return (await reconcile_tail_proofs(session, sub)).get("live:quukk2026")
+
+            assert await live_digest() == digest
+            live.seq = cust.last_inbound_seq = 7
+            notice.created_at = now - timedelta(seconds=273)
+            assert await live_digest() is None
+            markers = []
+            for seq, kind in enumerate(("device_offline", "device_online", "resync_required"), 3):
+                row = event(seq, "")
+                row.event_type = kind
+                row.customer_id = None
+                row.created_at = now - timedelta(seconds=45-seq)
+                markers.append(row)
+            session.add_all(markers)
+            assert await live_digest() == digest
+            for obj, field, bad in [
+                (markers[0], "device_id", "other"), (markers[1], "binding_version", 3),
+                (markers[2], "event_type", "device_online"), (markers[1], "wechat_clone_slot", "clone"),
+                (markers[0], "created_at", now), (notice, "created_at", now-timedelta(seconds=301)),
+                (notice, "raw_summary", "你好，方便吗？请回电"), (notice, "raw_summary", "你好，方便吗！请回复"),
+                (notice, "raw_summary", "你好，方便吗？ 请回复"),
+            ]:
+                before = getattr(obj, field)
+                setattr(obj, field, bad)
+                assert await live_digest() is None
+                setattr(obj, field, before)
+            for marker in markers:
+                marker.created_at -= timedelta(seconds=90)
+            assert await live_digest() is None
+            for marker in markers:
+                marker.created_at += timedelta(seconds=90)
+            assert await live_digest() == digest
+            intervening = event(6, "other")
+            session.add(intervening)
+            assert await live_digest() is None
+            intervening.event_type = "notification_hint"
+            assert await live_digest() is None
+            await session.delete(intervening)
+            assert await live_digest() == digest
+            hint = event(8, "hint")
             hint.event_type = "notification_hint"
             session.add(hint)
             await session.flush()
