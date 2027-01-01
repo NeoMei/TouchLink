@@ -26,9 +26,10 @@ data class RoomMessage(
 internal class GroupReader(private val context: Context) :
     PassiveReader("wechat.groupObservation", "passive_wechat_group_v1") {
     private val source by lazy { platformSource(GroupSource::class.java) }
-    override fun available() = source != null && WeChatNotificationListenerService.connected.value
+    override fun available() = source != null
 
     override fun read(params: JSONObject): JSONObject? {
+        require(WeChatNotificationListenerService.connected.value)
         require(Process.myUid() / 100000 == 0 && context.getSystemService(UserManager::class.java).isUserUnlocked)
         val uid = context.packageManager.getApplicationInfo("com.tencent.mm", 0).uid
         val snapshot = source?.current(params.requiredString("streamId"),

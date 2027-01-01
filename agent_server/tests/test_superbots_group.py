@@ -27,6 +27,8 @@ async def room(server, monkeypatch):
         assert (await c.post(URL + "open", headers=auth, json=data)).status_code == 409
         await rpc(ws, "device.register", device_id="target", device_type="phone", android_api=34,
                   supported_methods=[COMMAND, METHOD], capabilities=CAPS + [CAP], protocol_version="1.1")
+        await heartbeat(ws, capabilities=CAPS + [CAP], wechat_listener_connected=False)
+        assert (await c.post(URL + "open", headers=auth, json=data)).status_code == 409
         await heartbeat(ws, capabilities=CAPS + [CAP])
         yield db, sid, ws, c, auth, data
 
