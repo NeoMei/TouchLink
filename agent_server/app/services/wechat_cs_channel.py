@@ -2079,6 +2079,7 @@ async def execute_idempotent_outbound_send(
                 return winner
             return None
 
+        from app.services.cutover import legacy_blocked
         # Both v14 and signed deliveries reserve under this same cross-process lock.
         from app.config import settings
         if settings.superbots_dispatch_enabled and session.get_bind().dialect.name == "sqlite":
@@ -2088,6 +2089,9 @@ async def execute_idempotent_outbound_send(
         if replay is not None:
             return replay
 
+        if await legacy_blocked(session, sub_id):
+            return {"ok": False, "idempotent_replay": False, "error_code": "CUTOVER_BLOCKED",
+                    "outbound": None, "error_detail": "账号已切换或排空，旧端仅可查单"}
         if db_sub is None:
             return {
                 "ok": False,
@@ -2521,6 +2525,8 @@ async def execute_idempotent_outbound_send(
 
     async def _check_in_lock_guards() -> tuple[bool, str, str, str]:
         async with db.session_factory() as session:
+            if await legacy_blocked(session, sub_id):
+                return False, "cancelled_stale", "CUTOVER_BLOCKED", "账号已切换或排空"
             fresh_sub = await session.get(ServiceSubscription, sub.id)
             fresh_cust = await session.get(WeChatCsCustomer, cust_id)
             if fresh_sub is None or fresh_sub.status != "active":

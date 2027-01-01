@@ -168,7 +168,9 @@ async def eligible(session, hub, scope: Scope, cmd: ClaimedPart):
         raise HTTPException(409, "DEVICE_UNAVAILABLE")
     # B03 opened the stream against a B06 confirmation. Never bootstrap one from a send.
     source = await lock_source(session, hub, scope.grant.token_hash)
-    await lock_stream(session, source, source.stream_id())
+    from app.services.cutover import check_dispatch
+    stream = await lock_stream(session, source, source.stream_id())
+    await check_dispatch(session, hub, scope, stream, delivery.executionEpoch)
     identity = source.identity()
     subject = identity["accountId"]
     app_account = "app_" + digest([cmd.tenantId, "wechat", subject])
