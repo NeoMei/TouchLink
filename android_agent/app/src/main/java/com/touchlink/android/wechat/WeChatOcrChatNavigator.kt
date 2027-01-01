@@ -1199,11 +1199,32 @@ internal object WeChatOcrChatNavigator {
                 (b.boundsNorm[0] + b.boundsNorm[2]) / 2 in 200..800 && b.text.trim() == expected
         } == 1
 
+    // LauncherUI hosts both the chat list and the pull-down mini-program drawer.
+    // In the drawer the single WeChat label is centered at the bottom, not on the left.
+    internal fun isMiniProgramDrawer(blocks: List<OcrLineBlock>): Boolean =
+        blocks.any { it.reliableLabel() && it.text.trim() == "最近使用的小程序" &&
+            it.boundsNorm[0] in 0..150 && it.centerY() in 120..390 } &&
+            blocks.any { it.reliableLabel() && it.text.trim() == "微信" && it.centerY() in 895..990 &&
+                it.boundsNorm[0] >= 380 && it.boundsNorm[2] <= 620 }
+
+    internal fun homeUnreadTab(blocks: List<OcrLineBlock>): OcrLineBlock? {
+        if (isMiniProgramDrawer(blocks)) return null
+        val tab = blocks.singleOrNull { it.boundsNorm.size == 4 && it.centerY() in 895..990 &&
+            it.boundsNorm[0] in 10..190 && it.boundsNorm[2] in 100..245 &&
+            it.text.trim() == "微信" } ?: return null
+        return tab.takeIf { it.reliableLabel() && blocks.any { other ->
+            other.reliableLabel() && other.boundsNorm[0] > 250 &&
+                kotlin.math.abs(other.centerY() - it.centerY()) <= 25 &&
+                other.text.trim() in setOf("通讯录", "发现", "我")
+        } }
+    }
+
     fun classifyScreen(
         frame: WindowOcrFrame,
         expectedTitleHint: String? = null,
     ): PrimaryScreenKind {
         val blocks = frame.blocks
+        if (isMiniProgramDrawer(blocks)) return PrimaryScreenKind.SubPage(frame)
         val bottomTabHits = blocks.count { b ->
             b.boundsNorm.size == 4 && b.centerY() >= 885 && b.text.trim() in MAIN_TAB_NAMES
         }

@@ -3973,8 +3973,6 @@ class AgentForegroundService : Service() {
     @Volatile
     private var lastHomeFoldCollapseAtMs: Long = 0L
     @Volatile
-    private var lastHomeScrollTopAtMs: Long = 0L
-    @Volatile
     private var lastHomeUnreadJumpAtMs: Long = 0L
     @Volatile
     private var homeUnreadJumpHopsRemaining: Int = 0
@@ -5155,7 +5153,7 @@ class AgentForegroundService : Service() {
                     val restore = expandedByPatrolWindow == frame.windowId
                     val expandedFoldBounds = if (restore) WeChatOcrChatNavigator.pinnedControl(frame.blocks, expand = false)
                         else WeChatOcrChatNavigator.findExpandedPinnedFoldRow(frame.blocks)
-                    val atTopAnchor = WeChatOcrChatNavigator.hasHomeListTopAnchor(frame.blocks)
+                    val unreadTab = WeChatOcrChatNavigator.homeUnreadTab(frame.blocks)
                     when {
                         collapsed != null && (topUnread ?: 0) > 0 && !pinnedExpansionAttempted -> {
                             if (svc.dispatchNormTap((collapsed[0] + collapsed[2]) / 2, (collapsed[1] + collapsed[3]) / 2, durationMs = 75L)) {
@@ -5182,32 +5180,24 @@ class AgentForegroundService : Service() {
                             lastPrivateChatAutoOcrAtMs = 0L
                         }
                         restore -> {
-                            // Exhausted expanded-pinned swipes without finding fold bar: pull back to top and release restore lock so unread-tab jumps are never starved.
+                            // A downward drag can open mini-programs even from mid-screen.
+                            // Yield to normal unread navigation on the next fresh frame.
                             expandedByPatrolWindow = null
-                            svc.dispatchNormSwipe(500, 420, 500, 860, durationMs = 240L)
-                            lastPrivateChatAutoOcrAtMs = 0L
                         }
                         // 2. When unread count increased and no visible row matched, double-tap bottom-left 微信(N)
                         // to cycle WeChat natively to the next off-screen unread row (never opens unrelated chats).
-                        homeUnreadJumpHopsRemaining > 0 && patrolNow - lastHomeUnreadJumpAtMs >= 4_000L -> {
+                        unreadTab != null && homeUnreadJumpHopsRemaining > 0 && patrolNow - lastHomeUnreadJumpAtMs >= 4_000L -> {
                             homeUnreadJumpHopsRemaining--
                             lastHomeUnreadJumpAtMs = patrolNow
                             AgentRuntime.log("AUTO_DUTY", "顶部未读上涨且当前屏无匹配联系人，双击微信页签跳下一条未读(剩余=$homeUnreadJumpHopsRemaining)")
-                            svc.dispatchNormTap(125, 943, durationMs = 60L)
+                            val tabX = (unreadTab.boundsNorm[0] + unreadTab.boundsNorm[2]) / 2
+                            val tabY = (unreadTab.boundsNorm[1] + unreadTab.boundsNorm[3]) / 2
+                            if (!svc.dispatchNormTap(tabX, tabY, durationMs = 60L)) return
                             delay(120L)
                             if (AgentRuntime.devicePaused.value || rpcDispatcher.isBusy() || WeChatIsolationController.isPrepareFlowActive() ||
                                 WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId != frame.windowId
                             ) return
-                            svc.dispatchNormTap(125, 943, durationMs = 60L)
-                            lastPrivateChatAutoOcrAtMs = 0L
-                        }
-                        // 3. When idle (no jump burst active) and scrolled away from top while unread exists, pull back to top.
-                        // Start below y=450 and do a single controlled swipe so WeChat's Mini Program drawer is never pulled open.
-                        !atTopAnchor && homeUnreadJumpHopsRemaining == 0 && (topUnread != null && topUnread > 0) &&
-                            patrolNow - lastHomeScrollTopAtMs >= 15_000L -> {
-                            lastHomeScrollTopAtMs = patrolNow
-                            AgentRuntime.log("AUTO_DUTY", "首页列表不在顶部且存在未读($topUnread)，自动下拉回到顶部")
-                            svc.dispatchNormSwipe(500, 450, 500, 860, durationMs = 240L)
+                            svc.dispatchNormTap(tabX, tabY, durationMs = 60L)
                             lastPrivateChatAutoOcrAtMs = 0L
                         }
                     }
