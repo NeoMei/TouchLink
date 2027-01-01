@@ -282,7 +282,7 @@ def serialize_outbound_message(msg: WeChatCsOutboundMessage) -> dict[str, Any]:
         "delivery_confidence": msg.delivery_confidence,
         "receipt_scope": "sender_ui_only",
         "recipient_delivery_status": "unknown",
-        "retry_allowed": msg.status == "failed" and msg.error_code not in ("TITLE_MISSING", "AMBIGUOUS_CUSTOMER", "IDENTITY_UNKNOWN"),
+        "retry_allowed": not (msg.verification_json or {}).get("attachment") and msg.status == "failed" and msg.error_code not in ("TITLE_MISSING", "AMBIGUOUS_CUSTOMER", "IDENTITY_UNKNOWN"),
         "error_code": msg.error_code or "",
         "error_detail": msg.error_detail or "",
         "verification": msg.verification_json or {},
@@ -1999,6 +1999,7 @@ async def execute_idempotent_outbound_send(
     expected_last_inbound_seq: int | None = None,
     verify_ui: bool = True,
     relay_authorization: dict[str, Any] | None = None,
+    attachment=None,
     dispatcher=None,
     webhooks=None,
 ) -> dict[str, Any]:
@@ -2023,6 +2024,7 @@ async def execute_idempotent_outbound_send(
             "outbound": None,
         }
 
+    media_proof = {"attachment": attachment.evidence(clean_ref), "send_driver": "wechat_attachment"} if attachment else {}
     # 1. Idempotency check + pre-send DB validation
     sub_id = sub.id
     async with db.session_factory() as session:
@@ -2035,6 +2037,9 @@ async def execute_idempotent_outbound_send(
             )
             if existing is None:
                 return None
+            if (existing.verification_json or {}).get("attachment") != media_proof.get("attachment"):
+                return {"ok": False, "error_code": "IDEMPOTENCY_CONFLICT", "outbound": None,
+                        "idempotent_replay": False, "error_detail": "发送编号对应的客户或附件已变化"}
             return {
                 "ok": existing.status in ("accepted", "ui_displayed"),
                 "idempotent_replay": True,
@@ -2166,6 +2171,7 @@ async def execute_idempotent_outbound_send(
                 error_code=err_code,
                 error_detail=err_detail,
                 verification_json={
+                    **media_proof,
                     "pre_send_ok": False,
                     "reason": err_code,
                     **({"customer_ref": clean_ref} if clean_ref else {}),
@@ -2263,6 +2269,15 @@ async def execute_idempotent_outbound_send(
                 msg = f"客户「{cname}」尚未完成当前绑定的主微信联系人微信号核验，未知状态阻止发出"
                 return await _reject("failed", "STABLE_CONTACT_UNVERIFIED", msg)
 
+        if attachment and (not eff_target_stable or eff_target_stable != expected_cust_stable_id or cust.is_group
+                           or (db_sub.wechat_clone_slot or "primary") != "primary" or not require_verified_contact):
+            return await _reject("failed", "ATTACHMENT_TARGET_UNVERIFIED", "仅允许主微信已核验单聊发送附件")
+        if attachment:
+            if expected_last_inbound_seq != cur_inbound_seq:
+                return await _reject("cancelled_stale", "ATTACHMENT_ROUND_MISMATCH", "客户来信轮次已变化，附件未发出")
+            linked = ws_hub.get_session((db_sub.bound_device_id or '').strip())
+            if linked is None or "wechat.attachment" not in (linked.supported_methods or ()):
+                return await _reject("failed", "ATTACHMENT_UNSUPPORTED", "接待手机未启用附件发送")
         reply_utf16_len = _utf16_unit_len(reply)
         if reply_utf16_len >= _UI_TREE_MAX_UTF16_UNITS:
             msg = "回复过长，手机无法核对全文。请缩短到 239 个汉字以内，部分表情占两个字。未输入或发送。"
@@ -2295,6 +2310,7 @@ async def execute_idempotent_outbound_send(
             status="accepted",
             delivery_confidence="accepted_only",
             verification_json={
+                **media_proof,
                 "pre_send_checks": {
                     "binding_version": cur_binding_ver,
                     "takeover_version": cur_takeover_ver,
@@ -2340,6 +2356,7 @@ async def execute_idempotent_outbound_send(
     err_code = ""
     err_detail = ""
     verification: dict[str, Any] = {
+        **media_proof,
         "pre_send_checks": {
             "binding_version": cur_binding_ver,
             "takeover_version": cur_takeover_ver,
@@ -2428,7 +2445,7 @@ async def execute_idempotent_outbound_send(
                     incoming_text=incoming_text,
                     reply_text=reply,
                     matched_rule_name=matched_rule_name,
-                    action_taken="reply_text",
+                    action_taken="reply_attachment" if attachment else "reply_text",
                     action_detail=err_detail or verification.get("post_send_ui_detail", ""),
                     status=audit_status,
                     client_request_id=req_id,
@@ -2441,8 +2458,10 @@ async def execute_idempotent_outbound_send(
                     customer_name=cname,
                     customer_id=cust.id if cust is not None else cust_id,
                     direction="outbound",
+                    msg_type=attachment.kind if attachment else "text",
                     content_text=reply if final_status == "ui_displayed" else "",
                     meta_json={
+                        **media_proof,
                         "outbound_id": outbound_id,
                         "client_request_id": req_id,
                         "actor": actor,
@@ -2604,6 +2623,19 @@ async def execute_idempotent_outbound_send(
                             err_code = "CHAT_INPUT_TARGET_UNCONFIRMED"
                             err_detail = "未安全确认唯一聊天输入框目标，已中止输入和发送"
                             verification["input_target_verified"] = False
+                            outcome_verified = True
+                        elif attachment is not None:
+                            from app.services.wechat_attachments import transfer
+
+                            def mark_commit():
+                                nonlocal tap_sent
+                                tap_sent = True
+
+                            final_status, err_code, err_detail = await transfer(
+                                ws_hub, dev_id, attachment, expected_cust_stable_id, sub_id,
+                                cur_binding_ver, _check_in_lock_guards, mark_commit, verification,
+                            )
+                            final_conf = {"ui_displayed": "ui_verified", "unknown": "unknown"}.get(final_status, "failed")
                             outcome_verified = True
                         else:
                             input_pos = pre_input_state["input_pos"]

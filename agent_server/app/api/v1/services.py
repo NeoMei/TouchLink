@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.wechat_attachments import AttachmentInput, MAX_WIRE
 from app.config import settings
 from app.core.auth import get_current_user, get_db_session, get_optional_user
 from app.core.security import generate_token, hash_secret
@@ -2495,6 +2496,8 @@ async def get_wechat_cs_channel_status(
         "reception": reception,
         "subscription": _serialize_sub(fresh, dev, online, request=request, ws_hub=ws_hub),
         "ready_to_send": valid_dev,
+        "attachment_supported": bool(online and sess and "wechat.attachment" in (sess.supported_methods or ())
+                                     and (fresh.wechat_clone_slot or "primary") == "primary"),
         "block_reason_code": "" if valid_dev else err_code,
         "block_reason_detail": "" if valid_dev else err_detail,
         "device_verification_capability": dev_cap,
@@ -2994,6 +2997,47 @@ async def reconcile_wechat_cs_channel_unread(
         "needs_unread_reconcile": needs_unread_reconcile,
         "unread_candidates": items,
     }
+
+
+class ChannelAttachmentRequest(BaseModel):
+    subscription_id: str = ""
+    customer_name: str = Field(default="", max_length=128)
+    customer_ref: str = Field(pattern=r"^stable:[^\s]{1,128}$")
+    client_request_id: str = Field(min_length=1, max_length=128)
+    expected_binding_version: StrictInt = Field(ge=1)
+    expected_takeover_version: StrictInt | None = None
+    expected_last_inbound_seq: StrictInt = Field(ge=0)
+    attachment: AttachmentInput
+
+
+@router.post("/api/v1/services/wechat-cs/channel/messages/send-attachment")
+async def send_wechat_attachment(request: Request, authorization: str | None = Header(default=None),
+                                 x_api_key: str | None = Header(default=None, alias="X-API-Key")):
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > MAX_WIRE:
+            raise HTTPException(413, "ATTACHMENT_TOO_LARGE")
+        raw.extend(chunk)
+    try:
+        req = ChannelAttachmentRequest.model_validate_json(raw)
+    except ValueError:
+        raise HTTPException(422, "ATTACHMENT_INVALID") from None
+    del raw
+    sub, actor = await _authenticate_channel_sub(
+        request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
+    )
+    if sub.mode == "official_agent" and actor == "external_agent":
+        raise HTTPException(403, "MODE_DISABLED")
+    try:
+        media = await asyncio.to_thread(req.attachment.decode)
+    except ValueError:
+        raise HTTPException(422, "ATTACHMENT_INVALID") from None
+    return await execute_idempotent_outbound_send(
+        request.app.state.db, request.app.state.ws_hub, sub=sub, actor=actor,
+        **req.model_dump(exclude={"subscription_id", "attachment"}),
+        reply_text=media.label, attachment=media, verify_ui=True, matched_rule_name="SuperBots 附件",
+        dispatcher=getattr(request.app.state, "dispatcher", None), webhooks=getattr(request.app.state, "webhooks", None),
+    )
 
 
 class ChannelSendMessageRequest(BaseModel):

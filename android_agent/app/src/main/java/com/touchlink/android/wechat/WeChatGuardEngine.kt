@@ -5704,7 +5704,48 @@ class WeChatGuardEngine(
     fun checkActionAllowed(
         action: JSONObject,
         nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
-    ): GuardDecision = synchronized(lock) {
+    ): GuardDecision = checkActionLocked(action, nowMs, null)
+
+    /** Local picker permissions are never decoded from an RPC action or exposed to generic taps. */
+    private var pickerSession: VerifiedContactSession? = null
+    private var pickerDeadline = 0L
+
+    internal fun startAttachmentPicker(owner: VerifiedContactSession) = synchronized(lock) {
+        val now = System.currentTimeMillis()
+        check(owner.role == ContactVerificationRole.CUSTOMER && owner.cloneSlot == "primary" &&
+            VerifiedSendOcrPolicy.sameSession(owner, activeVerifiedContactForWindowLocked(now, currentWindowId, lastObservedNodes)))
+        pickerSession = owner
+        pickerDeadline = now + 60_000L
+    }
+
+    internal fun finishAttachmentPicker() = synchronized(lock) {
+        pickerSession = null
+        pickerDeadline = 0L
+    }
+
+    private fun pickerContactLocked(now: Long): VerifiedContactSession? {
+        val pinned = pickerSession ?: return null
+        if (now !in (pickerDeadline - 60_000L)..pickerDeadline || currentPkg != WECHAT_PACKAGE ||
+            pendingVerificationFlow != null ||
+            !AttachmentPolicy.isPicker(currentActivity)) return null
+        val live = hasValidContactVerificationLocked(now, currentWindowId)
+        return live?.takeIf { AttachmentPolicy.sameTarget(pinned, it, picker = true) }
+    }
+
+    internal fun isAttachmentPicker(owner: VerifiedContactSession, windowId: Int): Boolean = synchronized(lock) {
+        currentWindowId == windowId && pickerSession == owner && pickerContactLocked(System.currentTimeMillis()) != null
+    }
+
+    internal fun attachmentContact(): VerifiedContactSession? = synchronized(lock) {
+        val now = System.currentTimeMillis()
+        pickerContactLocked(now) ?: activeVerifiedContactForWindowLocked(now, currentWindowId, lastObservedNodes)
+    }
+
+    internal fun allowAttachmentTap(owner: VerifiedContactSession): Boolean =
+        checkActionLocked(JSONObject().put("type", "tap").put("require_verified_stable_contact", true)
+            .put("expected_stable_contact_id", owner.stableContactId), AUTO_LOCK_WALL_CLOCK_MS, owner).allowed
+
+    private fun checkActionLocked(action: JSONObject, nowMs: Long, picker: VerifiedContactSession?): GuardDecision = synchronized(lock) {
         @Suppress("NAME_SHADOWING")
         val nowMs = resolveWallNow(nowMs)
         val requestedSlot = action.optString("clone_slot", "").trim().lowercase()
@@ -5819,6 +5860,7 @@ class WeChatGuardEngine(
                     (kind == WeChatActionKind.CLICK_OR_GESTURE && isVerifiedSendTapAction(action, requireVerifiedStable))
                 ) {
                     val activeContact = activeVerifiedContactForWindowLocked(nowMs, currentWindowId, lastObservedNodes)
+                        ?: picker?.let { owner -> pickerContactLocked(nowMs)?.takeIf { AttachmentPolicy.sameTarget(owner, it, picker = true) } }
                     if (activeContact == null) {
                         return GuardDecision(
                             allowed = false,
@@ -9416,6 +9458,7 @@ class WeChatGuardEngine(
     }
 
     private fun clearContactVerificationLocked(preserveVerifiedStepAnchor: Boolean = false) {
+        pickerSession = null
         verifiedContactSession = null
         verifiedStableContactIdAvailable = false
         liveReceptionContinuityActive = false
@@ -9467,6 +9510,7 @@ class WeChatGuardEngine(
             return
         }
         if (!ocrContactWindowValid) return
+        if (pickerContactLocked(nowMs) != null) return
         if (!WeChatInAppAccountDetector.hasReadableUiNodes(nodes)) {
             if (hasOcrPrimaryProof && session.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE) {
                 if (liveReceptionContinuityActive || session.serverVerificationId.isNotBlank()) {
