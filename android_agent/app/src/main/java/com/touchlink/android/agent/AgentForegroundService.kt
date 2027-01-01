@@ -4932,6 +4932,9 @@ class AgentForegroundService : Service() {
                                 targetDisplayName = nextSeed.displayName,
                                 targetStableContactId = nextSeed.stableContactId,
                                 reconcileRead = nextSeed.liveRole == "customer",
+                                reconcileInboundDigest = profile.knownContactTailDigests[nextSeed.stableContactId]?.takeIf {
+                                    !profile.reconcileTailProofs["inbound:${nextSeed.stableContactId}"].isNullOrBlank()
+                                },
                                 expectedLiveDigest = profile.reconcileTailProofs["live:${nextSeed.stableContactId}"],
                                 checkStop = {
                                     if (!sameRound() || !svc.isDeviceInteractiveAndUnlocked() ||
@@ -5776,7 +5779,13 @@ class AgentForegroundService : Service() {
                     !sameRound() || inboundProof.isNullOrBlank() || !stillCurrent() ||
                     parsedBubbles.uncertainDetail != WeChatChatBackfillVerifier.PrivateChatUncertainDetail.RIGHT_SELF_LOW_CONF ||
                     pendingPrimaryNotifications.isNotEmpty() || svc.inspectImeVisibleForReconcile()
-                ) return false
+                ) {
+                    if (autoEnteredForReconcile && matchesKnownTail && !confirmedSequence && !confirmedLive)
+                        AgentRuntime.log("AUTO_DUTY", "patrol_repeat_blocked pending=${pendingPrimaryNotifications.isNotEmpty()} " +
+                            "candidates=${candidates.size} active=${stillCurrent()} ready=${sameRound()} " +
+                            "fresh=${hasFreshNotif} ime=${svc.inspectImeVisibleForReconcile()}")
+                    return false
+                }
                 val next = capturePatrolWindow(frame.windowId) ?: return false
                 if (!stillCurrent() || !sameRound() || pendingPrimaryNotifications.isNotEmpty() ||
                     svc.inspectImeVisibleForReconcile() || next.windowId != frame.windowId ||

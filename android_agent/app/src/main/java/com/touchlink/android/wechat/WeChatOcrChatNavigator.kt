@@ -1340,6 +1340,13 @@ internal object WeChatOcrChatNavigator {
         }
     }
 
+    // Navigation only. The patrol still verifies the current binding and reads the
+    // visible bubbles independently before acknowledging any unread checkpoint.
+    internal fun reconcileArrival(frame: WindowOcrFrame, name: String, digest: String?): Boolean =
+        !digest.isNullOrBlank() && frame.windowId > 0 && confirmedArrivalTitle(frame, name) &&
+            (classifyScreen(frame, name) as? PrimaryScreenKind.PrivateChat)?.chatTitle == name &&
+            matchesLatestIncoming(frame, name, digest)
+
     internal fun reconcileHomeLabel(block: OcrLineBlock, name: String): Boolean =
         name.isNotBlank() && block.boundsNorm.size == 4 && !block.hasBubbleContainerProof &&
             block.provenBubbleSide == 0 && block.text.trim() == name &&
@@ -1356,6 +1363,7 @@ internal object WeChatOcrChatNavigator {
         notificationPost: Long? = null,
         openedFromNotification: Boolean = false,
         reconcileRead: Boolean = false,
+        reconcileInboundDigest: String? = null,
         checkStop: suspend () -> String? = { null },
     ): NavigationOutcome {
         val cleanName = targetDisplayName.trim()
@@ -1376,9 +1384,17 @@ internal object WeChatOcrChatNavigator {
         // Re-read the actual foreground window. If it changed, the same bitmap
         // goes through normal OCR without an extra screenshot or tap.
         val readForPatrol = readCurrentChat || notificationPost != null
+        val reconcileProof = reconcileInboundDigest?.takeIf {
+            reconcileRead && cleanStableId.isNotBlank() && !readForPatrol && inPlace == null &&
+                !openedFromNotification && engine.findUniquePermanentContactByDisplayTitle(cleanName)?.let { contact ->
+                    contact.stableContactId == cleanStableId && contact.role == ContactVerificationRole.CUSTOMER &&
+                        contact.displayTitle == cleanName
+                } == true
+        }
+        val compareTitle = readForPatrol || reconcileProof != null
         suspend fun readForNavigation(compare: InPlaceReply? = null) = captureSilentPrimaryWindowOcr(
-            svc, contrastConflictRecheck = readForPatrol || compare != null, recordReplyScreen = readForPatrol,
-            ocrTimeoutMs = if (readForPatrol || compare != null) PatrolRecovery.PATROL_OCR_MS else 5_500L,
+            svc, contrastConflictRecheck = compareTitle || compare != null, recordReplyScreen = readForPatrol,
+            ocrTimeoutMs = if (compareTitle || compare != null) PatrolRecovery.PATROL_OCR_MS else 5_500L,
             compareArrival = compare,
         )
         val first = readForNavigation(inPlace)
@@ -1393,7 +1409,8 @@ internal object WeChatOcrChatNavigator {
             val kind = classifyScreen(first, expectedTitleHint = cleanName)
             if (kind is PrimaryScreenKind.PrivateChat && kind.chatTitle == cleanName &&
                 (trustedTitle(first, kind.chatTitle, cleanName) ||
-                    ((readForPatrol || inPlace != null) && confirmedArrivalTitle(first, cleanName)))
+                    ((readForPatrol || inPlace != null) && confirmedArrivalTitle(first, cleanName)) ||
+                    reconcileArrival(first, cleanName, reconcileProof))
             ) {
                 if (inPlace != null && !matchesLatestIncoming(first, cleanName, expectedLiveDigest))
                     return NavigationOutcome(false, errorCode = "WINDOW_CONTEXT_CHANGED")
@@ -1485,10 +1502,25 @@ internal object WeChatOcrChatNavigator {
                     checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
                     readForNavigation()?.let { opened ->
                         val kind = classifyScreen(opened, expectedTitleHint = cleanName)
+                        if (reconcileRead) {
+                            checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
+                            if (findSolePrimaryWeChatMeta(svc)?.first?.windowId != opened.windowId)
+                                return NavigationOutcome(false, errorCode = "WINDOW_CONTEXT_CHANGED")
+                        }
                         if (kind is PrimaryScreenKind.PrivateChat &&
-                            trustedTitle(opened, kind.chatTitle, cleanName)
+                            (trustedTitle(opened, kind.chatTitle, cleanName) ||
+                                reconcileArrival(opened, cleanName, reconcileProof))
                         ) {
                             return NavigationOutcome(true, windowId = opened.windowId, frame = opened)
+                        }
+                        if (reconcileRead && kind !is PrimaryScreenKind.HomeList) {
+                            val chat = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(opened.blocks, cleanName)
+                            AgentRuntime.log("AUTO_DUTY", "patrol_arrival parsed=${chat.ok} " +
+                                "matches=${chat.observedHeaderTitle == cleanName} proof=${reconcileProof != null} " +
+                                "corroborated=${confirmedArrivalTitle(opened, cleanName)} " +
+                                "tail=${matchesLatestIncoming(opened, cleanName, reconcileProof)} " +
+                                "verified=${kind is PrimaryScreenKind.PrivateChat}")
+                            return NavigationOutcome(false, errorCode = "CHAT_ARRIVAL_UNVERIFIED")
                         }
                     }
                 }
