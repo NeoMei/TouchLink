@@ -37,6 +37,8 @@ android {
         buildConfigField("boolean", "LOGIN_VERIFICATION", enableLoginVerification.toString())
         buildConfigField("boolean", "PPOCR_ENABLED", enablePpOcrPilot.toString())
         buildConfigField("boolean", "SB_DISPATCH", (providers.gradleProperty("touchlink.dispatch").orNull == "true").toString())
+        buildConfigField("boolean", "CLONE_RECEPTION",
+            (providers.gradleProperty("touchlink.cloneReception").orNull == "true").toString())
         buildConfigField("boolean", "XHS_RECEPTION",
             (providers.gradleProperty("touchlink.xhsReception").orNull == "true").toString())
         if (requestedAbiFilters.isNotEmpty()) {

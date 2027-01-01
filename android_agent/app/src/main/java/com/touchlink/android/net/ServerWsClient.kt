@@ -668,6 +668,7 @@ class ServerWsClient(
     @Volatile
     private var activeConnectionId: String? = null
     private val passiveReaders = buildList<PassiveReader> {
+        if (BuildConfig.CLONE_RECEPTION) add(CloneReader(context))
         if (BuildConfig.XHS_RECEPTION) add(XhsReader(context))
     }
     private fun readCapabilities() = passiveReaders.filter { it.available() }.map { it.capability }
