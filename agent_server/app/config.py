@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     superbots_cutover_auto_subscriptions: list[str] = []
     superbots_dispatch_enabled: bool = False
     superbots_dispatch_secret: str = ""
+    superbots_handoff_enabled: bool = False
+    superbots_handoff_notices: bool = False
     public_base_url: str = ""  # Optional public origin override (e.g. https://touchlink.quukk.com)
 
     allow_private_webhooks: bool | None = None  # defaults: True in dev, False in prod

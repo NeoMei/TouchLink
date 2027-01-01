@@ -10,7 +10,7 @@ import secrets
 import unicodedata
 import weakref
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from sqlalchemy import and_, case, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
@@ -2606,12 +2606,15 @@ async def _check_operator_receipt_guard(
     reject_cancelled_pending: bool = False,
     forward_customer_id: str = "",
     forward_version: int | None = None,
+    check_authority: Callable[[AsyncSession], Awaitable[bool]] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     from app.services.wechat_cs_channel import (
         device_has_contact_profile_capability,
         validate_bound_device_for_sub,
     )
 
+    if check_authority is not None and not await check_authority(session):
+        return "RECEIPT_AUTHORITY_CHANGED", {}
     fresh_sub = await session.get(ServiceSubscription, sub_id)
     if fresh_sub is None or fresh_sub.status != "active":
         return "SUBSCRIPTION_INACTIVE", {}
@@ -2933,6 +2936,7 @@ async def send_operator_receipt(
     allow_retry_failed: bool = False,
     forward_customer_id: str = "",
     forward_version: int | None = None,
+    check_authority: Callable[[AsyncSession], Awaitable[bool]] | None = None,
 ) -> dict[str, Any]:
     """
     Records an internal system receipt / forwarded customer notice addressed to the bound
@@ -3051,6 +3055,7 @@ async def send_operator_receipt(
                     handle_code=clean_handle,
                     reject_cancelled_pending=reject_cancelled_pending,
                     forward_customer_id=forward_customer_id, forward_version=forward_version,
+                    check_authority=check_authority,
                 )
             if guard_err == "HANDLE_CANCELLED_PENDING":
                 raise ValueError(f"HANDLE_CANCELLED_PENDING: 短号 {clean_handle} 已撤销，不可再发送提醒")
@@ -3098,6 +3103,7 @@ async def send_operator_receipt(
                             handle_code=clean_handle,
                             reject_cancelled_pending=reject_cancelled_pending,
                             forward_customer_id=forward_customer_id, forward_version=forward_version,
+                            check_authority=check_authority,
                         )
 
                 try:
@@ -3144,6 +3150,7 @@ async def send_operator_receipt(
                                 handle_code=clean_handle,
                                 reject_cancelled_pending=reject_cancelled_pending,
                                 forward_customer_id=forward_customer_id, forward_version=forward_version,
+                                check_authority=check_authority,
                             )
                             if pre_open_err == "HANDLE_CANCELLED_PENDING":
                                 raise ValueError(
