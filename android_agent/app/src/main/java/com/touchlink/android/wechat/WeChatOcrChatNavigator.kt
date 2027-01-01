@@ -930,6 +930,87 @@ internal object WeChatOcrChatNavigator {
         else -> remaining
     }
 
+    // A double tap on 微信(N) in the toolbar returns to the newest conversations.
+    // The bottom tab cycles through unread rows and can keep landing on an old one.
+    internal fun recentRowsTitle(frame: WindowOcrFrame): OcrLineBlock? {
+        val blocks = frame.blocks
+        if (frame.windowId <= 0 || frame.osWindowUserMatchPrimary == false ||
+            isFts(frame.activity) || classifyScreen(frame) !is PrimaryScreenKind.HomeList ||
+            homeUnreadTab(blocks) == null || hasHomeListTopAnchor(blocks)
+        ) return null
+        val tabNames = blocks.filter {
+            it.reliableLabel() && it.centerY() in 895..990 && it.text.trim() in MAIN_TAB_NAMES
+        }.map { it.text.trim() }.distinct()
+        if (tabNames.size < 3) return null
+        val title = blocks.singleOrNull {
+            val b = it.boundsNorm
+            b.size == 4 && it.centerY() in 30..114 &&
+                (TOP_WECHAT_UNREAD_RE.matches(it.text.trim()) || TOP_WECHAT_CLEAN_RE.matches(it.text.trim()))
+        } ?: return null
+        val b = title.boundsNorm
+        return title.takeIf {
+            it.reliableLabel() && b[0] in 300..499 && b[2] in 470..700 && b[0] < b[2] &&
+                b[1] in 35..90 && b[3] in (b[1] + 1)..112 && (b[0] + b[2]) / 2 in 430..570 &&
+                it.centerY() in 52..96
+        }
+    }
+
+    internal class HomeUnreadJumps {
+        private var window = -1
+        private var previous: Int? = null
+        private var remaining = 0
+        private var checkRecent = false
+        private var lastJumpMs: Long? = null
+
+        fun cancel() {
+            remaining = 0
+            checkRecent = false
+        }
+
+        fun reset() {
+            cancel()
+            window = -1
+            previous = null
+            lastJumpMs = null
+        }
+
+        // A new count starts one bounded search. Pinned-list handling runs before
+        // takeTarget, so defer consuming the search until that scan has finished.
+        fun observe(windowId: Int, unread: Int): Boolean {
+            if (window != windowId) {
+                reset()
+                window = windowId
+            }
+            val before = previous
+            previous = unread
+            remaining = unreadJumpBudget(before, unread, remaining)
+            if (unread == 0) cancel()
+            else if (before == null || unread > before) checkRecent = true
+            return unread == 0 || unread != before
+        }
+
+        fun takeTarget(frame: WindowOcrFrame, nowMs: Long): OcrLineBlock? {
+            if (window != frame.windowId || window <= 0 || frame.osWindowUserMatchPrimary == false ||
+                lastJumpMs?.let { nowMs - it < 4_000L } == true
+            ) return null
+            val tab = homeUnreadTab(frame.blocks) ?: return null
+            if (checkRecent) {
+                checkRecent = false
+                val title = recentRowsTitle(frame)
+                if (title != null) {
+                    lastJumpMs = nowMs
+                    return title
+                }
+            }
+            if (remaining <= 0) return null
+            remaining--
+            // Do not strand the next patrol on an unrelated, old unread row.
+            checkRecent = remaining == 0
+            lastJumpMs = nowMs
+            return tab
+        }
+    }
+
     internal fun pinnedControl(blocks: List<OcrLineBlock>, expand: Boolean): IntArray? {
         val label = if (expand) {
             Regex("""^\d+个置顶聊天(?:[>＞vV∨⌄^∧⌃•·.]+)?$""")
