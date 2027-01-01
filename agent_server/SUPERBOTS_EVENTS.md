@@ -1,0 +1,68 @@
+# SuperBots 受管事件拉取接口
+
+B03-TL 只读微信主应用的既有事件流水。v1 的 `/channel/events`、`/channel/events/ack` 和 `consumer_cursor_seq` 保持独立。新路径默认关闭。部署 B06 定向核验后，设置 `SUPERBOTS_LOGIN_VERIFICATION=true` 和 `SUPERBOTS_ORDERED_EVENTS=true` 并重启服务。关闭后者并重启即停止新拉取，保留水位。数据库启动时只增建流和交付摘要表，不复制正文。
+
+以下端点都用 POST，前缀为 `/api/v1/services/wechat-cs/superbots/event-streams`。使用 `Content-Type: application/json` 和受管凭据 `Authorization: Bearer <tl_sb_…>`。凭据只放请求头。示例中的字母是脱敏引用，成功均返回 200 和 `Cache-Control: no-store`。服务端独立复核授权、订阅、租户、设备所有者、主实例、登录代次和当前认证连接。不能用账号、订阅号、旧 MCP 凭据或操作员 JWT 选择来源。
+
+## 1. 开流 /open
+
+从 B06 的已确认核验结果取两个字段，在票据有效期内提交。
+
+```json
+{"verificationId":"V","proofRef":"P"}
+```
+
+```json
+{"streamId":"S","deviceRef":"D","instanceRef":"I","accountId":"A","epoch":7,"authRev":3,"startSeq":10,"ackSeq":10}
+```
+
+`accountId` 等于核验结果的 `subjectRef`。SuperBots 必须与已有受信映射逐项核对，使用自身租户和绑定的设备引用建立收件上下文。不得依据拉取页或设备事件认领账号。首次开流在订阅写锁下截取最新序号作为已核验起点。之后的事件均从此处继续。同一授权和代次重试不重置。妥善保存 streamId 和身份，后续轮询无需携带短期核验票据。撤权、换号或认证连接变化后停止使用旧流，重新核验。旧流待核对项保留原号，不转给新流。
+
+## 2. 增量与补收 /pull
+
+常规轮询提交 `{"streamId":"S","limit":50}`，从 TL 已确认水位之后返回。补收提交 `{"streamId":"S","afterSeq":10,"limit":50}`。afterSeq 不含自身，只能在 startSeq 到已连续交付的最高序号之间。limit 为 1 至 100，默认 50。每流最多允许 256 条在途，填满后先确认再向后拉取。
+
+```json
+{
+  "protocol":{"name":"workbench","revision":2,"platform":"wechat","workbench_actions":[]},
+  "streamId":"S","deviceRef":"D","instanceRef":"I","accountId":"A","epoch":7,"authRev":3,
+  "ackSeq":10,"afterSeq":10,"nextSeq":11,"latestSeq":13,"hasMore":true,"gap":true,"backfill":false,
+  "events":[{"eventId":"E","streamId":"S","seq":11,"instanceRef":"I","accountId":"A","epoch":7,"authRev":3,
+    "kind":"inbound","target":{"kind":"private","ref":"C"},"speakerRef":"C","payloadRef":"M","proofRef":"Q"}]
+}
+```
+
+nextSeq 是本页末尾，不代表已提交。例中 12 缺失，13 暂不交付。gap 为真时暂停自动提交，从 SuperBots 已连续提交的水位重拉。缺失、身份不符或版本改变未解决前不越过缺口。显式 afterSeq 使整页 backfill 为真。新事件只能在核实证据后作为实时输入，历史私聊标为 backfill。旧通知、未核实方向、群聊与其他不支持的控制事件只返回 capabilities 占位，不暴露姓名、正文或摘要，不授予执行权。
+
+## 3. 取当前来源的原件 /resolve
+
+逐项原样提交同一事件的五个字段，不能拼接其他事件、其他流或旧版本的引用。
+
+```json
+{"streamId":"S","seq":11,"eventId":"E","payloadRef":"M","proofRef":"Q"}
+```
+
+返回 event（与拉取页中的完整事件相同）、readOnly、payload 和 proof。已核验的私聊示例如下。
+
+```json
+{
+  "event":{"eventId":"E","streamId":"S","seq":11,"instanceRef":"I","accountId":"A","epoch":7,"authRev":3,
+    "kind":"inbound","target":{"kind":"private","ref":"C"},"speakerRef":"C","payloadRef":"M","proofRef":"Q"},
+  "readOnly":false,"payload":{"text":"示例消息","messageType":"text"},
+  "proof":{"type":"a11y_verified_live_chat","occurredAt":"2027-01-01T00:00:00+00:00","deviceRef":"D","target":{"kind":"private","ref":"C"},"contactDigest":"H"}
+}
+```
+
+仅在核实私聊目标后，proof 才含 contactDigest。H 为 `sha256(UTF8(streamId + ":stable:" + stable_contact_id))` 的 64 位小写十六进制结果。SuperBots 用本次 streamId 和当前账号已有的 `stable:…` 格式 customer_ref 计算摘要匹配名单。禁止跨流复用或把摘要作为授权。拉取页和未核实事件均不返回该字段。
+
+引用有效期受当前授权、登录、设备连接、目标和原件版本共同限制。取件会再次核对这些条件。原件被撤下或改变后旧引用失效。占位事件只返回 `readOnly:true`、`payload:null` 和 `proof:{"type":"unconfirmed"}`。历史、首次交付时待核对未读、首次由补收取得、已确认及人工接管中的消息只读。不得把 readOnly 为假当成发送许可。
+
+## 4. 连续提交后 /ack
+
+SuperBots 在数据库事务外先取件并核对来源，把受控原件交给同事务投影。仅在页面无缺口、非补收、原件非只读、事件为 inbound 且自身权限有效时才可标记为实时输入。按事件持久化请求号，重试沿用同一请求号。将事件对象原样交给 receiveEvent，最外层提交后才用 streamAck 取水位。拒绝或回滚不确认。只回传连续提交值，禁止直接使用 nextSeq 或 latestSeq。
+
+```json
+{"streamId":"S","ackSeq":11}
+```
+
+成功回包 `{"streamId":"S","ackSeq":11}`。重复或迟到 ACK 返回当前水位，不倒退。丢回包可原样重试。确认前逐项复核已交付摘要和连续性，不能确认未交付或已改变的记录。401/403 停止消费，404 表示未开启或原件不可用，409 按 detail 区分核验过期、来源变化、缺口和未交付水位，422 修正参数。异常不得回退至 v1 自动消费。
