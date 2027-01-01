@@ -1513,17 +1513,31 @@ internal object WeChatOcrChatNavigator {
             svc.performGlobalNamedAction("back")
             delay(550L)
         }
-        val searchFrame = captureSilentPrimaryWindowOcr(svc, contrastConflictRecheck = false)
-        if (searchFrame == null) {
-            return NavigationOutcome(false, errorCode = "SEARCH_OCR_EMPTY")
-        }
+        var searchFrame = captureSilentPrimaryWindowOcr(svc, contrastConflictRecheck = false)
+            ?: return NavigationOutcome(false, errorCode = "SEARCH_OCR_EMPTY")
         if (!stillSearching() || searchFrame.windowId != searchWindow) {
             return NavigationOutcome(false, errorCode = "WINDOW_CONTEXT_CHANGED")
         }
-        val targetResult = uniqueSearchResult(searchFrame.blocks, cleanName, cleanStableId, searchFrame.activity)
+        var targetResult = uniqueSearchResult(searchFrame.blocks, cleanName, cleanStableId, searchFrame.activity)
+        if (targetResult == null && isFts(searchFrame.activity)) {
+            // Results can settle after the IME closes. Never mix evidence across frames.
+            delay(450L)
+            checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
+            if (!stillSearching() || svc.inspectImeVisibleForReconcile())
+                return NavigationOutcome(false, errorCode = "WINDOW_CONTEXT_CHANGED")
+            searchFrame = captureSilentPrimaryWindowOcr(svc, contrastConflictRecheck = true)
+                ?: return NavigationOutcome(false, errorCode = "SEARCH_OCR_EMPTY")
+            if (!stillSearching() || searchFrame.windowId != searchWindow || !isFts(searchFrame.activity))
+                return NavigationOutcome(false, errorCode = "WINDOW_CONTEXT_CHANGED")
+            targetResult = uniqueSearchResult(searchFrame.blocks, cleanName, cleanStableId, searchFrame.activity)
+            AgentRuntime.log("AUTO_DUTY", "patrol_search_settled ok=${targetResult != null}")
+        }
         if (targetResult == null) {
-            engine.authorizePrepareWindowTransition(searchFrame.windowId)
-            svc.performGlobalNamedAction("back")
+            checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
+            if (stillSearching() && isFts(searchFrame.activity)) {
+                engine.authorizePrepareWindowTransition(searchFrame.windowId)
+                svc.performGlobalNamedAction("back")
+            }
             return NavigationOutcome(false, errorCode = "SEARCH_CONTACT_NOT_FOUND")
         }
         val rx = ((targetResult.boundsNorm[0] + targetResult.boundsNorm[2]) / 2).coerceIn(200, 620)

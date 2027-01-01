@@ -53,6 +53,11 @@ internal object PatrolRecovery {
     fun hasRebindFailed(enabled: Boolean, connected: Boolean, consecutiveAttempts: Int): Boolean =
         enabled && !connected && consecutiveAttempts >= 3
 
+    // A LIVE acknowledgement can rotate the server proof. Stay for a fresh read,
+    // without crediting the old visit to the new epoch.
+    fun keepForReconcileRead(pending: Boolean, incomingText: Boolean, candidates: Int, accepted: Int): Boolean =
+        pending && incomingText && candidates > 0 && accepted == candidates
+
     fun mayReturnHome(autoEntered: Boolean, needClean: Boolean, candidates: Int, accepted: Int): Boolean =
         autoEntered && needClean && candidates > 0 && accepted == candidates
 
@@ -570,10 +575,14 @@ internal class ManagedContactReconcileTracker {
         retryCooldownMs: Long = 15_000L,
         maxAttemptsPerEpoch: Int = 3,
         hasLiveInbound: Boolean = false,
+        currentCustomerId: String? = null,
     ): String? {
         if (!active || expectedIds.isEmpty()) return null
         val hardCap = maxAttemptsPerEpoch + 3
-        for (raw in expectedIds) {
+        // Only change visit order. Never insert a contact or skip its cooldown.
+        val ordered = if (currentCustomerId == null) expectedIds
+            else expectedIds.sortedByDescending { it == currentCustomerId }
+        for (raw in ordered) {
             val sid = raw.trim()
             if (sid.isEmpty() || sid in reconciledIds) continue
             val attempts = attemptsById[sid] ?: 0
