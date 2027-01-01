@@ -1,6 +1,7 @@
 package com.touchlink.android.wechat
 
 import android.graphics.Bitmap
+import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 
@@ -26,6 +27,14 @@ internal class InPlaceReply(
     fun unchanged(digest: String?) = screenDigest.isNotBlank() && screenDigest == digest
 
     companion object {
+        fun isFreshCustomerAck(ack: JSONObject?, contact: VerifiedContactSession): Boolean =
+            ack != null && ack.opt("ok") == true && ack.opt("accepted") == true &&
+                ack.opt("deduplicated") == false && ack.opt("auto_reply_allowed") == true &&
+                ack.opt("human_takeover") == false && ack.opt("collect_only") == false &&
+                ack.opt("role") == "customer" && ack.opt("customer_ref") == "stable:${contact.stableContactId}" &&
+                ack.opt("subscription_id") == contact.subscriptionId &&
+                ack.opt("binding_version") == contact.bindingVersion && contact.bindingVersion != null
+
         // Only a digest survives a read. Compare every pixel, including the title,
         // last bubble and input bar, since WeChat can reuse one window for many chats.
         fun fingerprint(bitmap: Bitmap): String = fingerprint(bitmap.width, bitmap.height) { pixels, y, h ->

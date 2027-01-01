@@ -76,6 +76,7 @@ import com.touchlink.android.wechat.WeChatUiGuidance
 import com.touchlink.android.wechat.WECHAT_PACKAGE
 import android.provider.Settings
 import com.touchlink.android.wechat.PatrolRecovery
+import com.touchlink.android.wechat.InPlaceReply
 import com.touchlink.android.wechat.VerifiedSendOcrPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -5627,11 +5628,7 @@ class AgentForegroundService : Service() {
                 val accepted = ack != null && (ack.optBoolean("ok", false) || ack.optBoolean("accepted", false))
                 if (accepted) {
                     newlyDeliveredCount++
-                    freshLastAck = ack != null && ack.opt("deduplicated") == false &&
-                        ack.opt("auto_reply_allowed") == true && ack.opt("human_takeover") == false &&
-                        ack.opt("role") == "customer" && ack.opt("customer_ref") == "stable:$sid" &&
-                        ack.opt("subscription_id") == activeContact.subscriptionId &&
-                        ack.optInt("binding_version", -1) == activeContact.bindingVersion
+                    freshLastAck = InPlaceReply.isFreshCustomerAck(ack, activeContact)
                     synchronized(deliveredSet) {
                         deliveredSet.add(cand.normKey)
                         for (ek in extraNormKeysToMark) {
@@ -5713,6 +5710,7 @@ class AgentForegroundService : Service() {
             ) {
                 WeChatOcrChatNavigator.rememberArrival(frame, activeContact, arrivalEpoch,
                     candidates.last().text, parsedBubbles.items.lastOrNull())
+                if (WeChatOcrChatNavigator.recentArrival != null) wsClient.refreshAfterLiveArrival()
             }
             val shouldReturnForClean = PatrolRecovery.mayReturnHome(
                 autoEnteredFromPatrol, pendingRound, candidates.size, newlyDeliveredCount,

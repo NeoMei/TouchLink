@@ -13,6 +13,25 @@ class InPlaceReplyTest {
     private val digest = VerifiedOperatorCommand.digest(text)
     private val proof = InPlaceReply(contact, 4L, 10_000L, digest, "pixels")
 
+    @Test fun onlyFreshConfirmedAutoReplyBatchesRequestTheNewTail() {
+        val ack = org.json.JSONObject().apply {
+            put("ok", true); put("accepted", true); put("deduplicated", false)
+            put("auto_reply_allowed", true); put("human_takeover", false); put("collect_only", false)
+            put("role", "customer"); put("customer_ref", "stable:client")
+            put("subscription_id", "sub"); put("binding_version", 2)
+        }
+        assertTrue(InPlaceReply.isFreshCustomerAck(ack, contact))
+        for (name in ack.keys().asSequence().toList()) {
+            val incomplete = org.json.JSONObject(ack.toString())
+            incomplete.remove(name)
+            assertFalse(name, InPlaceReply.isFreshCustomerAck(incomplete, contact))
+        }
+        for ((key, value) in mapOf("deduplicated" to true, "role" to "operator", "collect_only" to true,
+            "human_takeover" to true, "binding_version" to 3, "customer_ref" to "stable:other")) {
+            assertFalse(key, InPlaceReply.isFreshCustomerAck(org.json.JSONObject(ack.toString()).put(key,value),contact))
+        }
+    }
+
     @Test fun differentAccountCustomerWindowOrEpochCannotSkipNavigation() {
         assertTrue(proof.matches(contact, 4, 11_000, digest))
         for (other in listOf(null, contact.copy(windowId=102), contact.copy(primaryWechatId="other"),
