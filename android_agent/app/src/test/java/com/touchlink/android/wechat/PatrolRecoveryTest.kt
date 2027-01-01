@@ -7,6 +7,11 @@ class PatrolRecoveryTest {
     @Test fun fallbackRequiresIdleVerifiedSurfaceAndDoesNotRefreshOldNotifications() {
         fun allowed(pkgs: List<String>, age: Long = 61_000L, bound: Boolean = true) =
             PatrolRecovery.canStartIdleScan(pkgs, "own", "home", age, bound)
+        assertTrue(PatrolRecovery.canReturnFromIdleLaunch(5000, 1000, true, false))
+        assertFalse(PatrolRecovery.canReturnFromIdleLaunch(5000, 0, true, false))
+        assertFalse(PatrolRecovery.canReturnFromIdleLaunch(15000, 1000, true, false))
+        assertFalse(PatrolRecovery.canReturnFromIdleLaunch(5000, 1000, false, false))
+        assertFalse(PatrolRecovery.canReturnFromIdleLaunch(5000, 1000, true, true))
         assertTrue(allowed(listOf("own")))
         assertTrue(allowed(listOf("home")))
         assertFalse(allowed(emptyList()))

@@ -3993,6 +3993,7 @@ class AgentForegroundService : Service() {
     private var lastAutoMeTabAttemptAtMs: Long = 0L
     @Volatile
     private var lastIdleScanAttemptMs = 0L
+    private var pendingIdleLaunchMs = 0L
     private var lastPrivateChatAutoOcrAtMs: Long = 0L
     @Volatile
     private var lastObservedPrivateChatScreen: Boolean = false
@@ -4286,6 +4287,7 @@ class AgentForegroundService : Service() {
         autoDutyLoopJob = null
         AgentRuntime.lastDutyTickElapsedMs = 0L
         AgentRuntime.lastWeChatScanElapsedMs = 0L
+        pendingIdleLaunchMs = 0L
         showingPermissionGuidanceBanner = false
         notifRebindConsecutiveAttempts = 0
         notifUnboundAlertLogged = false
@@ -4594,6 +4596,7 @@ class AgentForegroundService : Service() {
         val settings = SettingsStore(this).load()
         val patrolSnapshot = WeChatIsolationController.captureBindingSnapshot(settings)
         if (patrolBinding != null && patrolBinding != patrolSnapshot) {
+            pendingIdleLaunchMs = 0L
             pendingPrimaryNotifications.clear()
             resetPatrolState()
         }
@@ -4891,7 +4894,7 @@ class AgentForegroundService : Service() {
                     !WeChatIsolationController.isPrepareFlowActive()
                 ) {
                     lastIdleScanAttemptMs = elapsed
-                    WeChatOcrChatNavigator.launchPrimaryWeChatHome(this)
+                    pendingIdleLaunchMs = if (WeChatOcrChatNavigator.launchPrimaryWeChatHome(this)) elapsed else 0L
                 }
             }
             return
@@ -4912,6 +4915,8 @@ class AgentForegroundService : Service() {
         lastPrivateChatAutoOcrAtMs = System.currentTimeMillis()
         AgentRuntime.lastWeChatScanElapsedMs = android.os.SystemClock.elapsedRealtime()
         var screen = WeChatOcrChatNavigator.classifyScreen(frame)
+        val idleLaunch = pendingIdleLaunchMs
+        pendingIdleLaunchMs = 0L // only the first classified frame after our own launch
         lastObservedPrivateChatScreen = screen is WeChatOcrChatNavigator.PrimaryScreenKind.PrivateChat
 
         // 4a. When sitting on WeChat HomeList (e.g. foreground WeChat or Mac已登录 suppressing status-bar notifications),
@@ -5158,7 +5163,29 @@ class AgentForegroundService : Service() {
             windowId = frame.windowId,
             osWindowUserMatchPrimary = frame.osWindowUserMatchPrimary,
             visibleWindows = frame.visibleWindows,
-        ) ?: return
+        ) ?: run {
+            // The launcher may resume an unrelated private chat. Never read it as a managed
+            // conversation. Back out once only after our own idle launch and a fresh window check.
+            if (idleLaunch != 0L && targetToOpen == null && !autoEnteredForReconcile &&
+                PatrolRecovery.canReturnFromIdleLaunch(android.os.SystemClock.elapsedRealtime(), idleLaunch,
+                    frame.osWindowUserMatchPrimary, svc.inspectImeVisibleForReconcile()) &&
+                !AgentRuntime.devicePaused.value && svc.isDeviceInteractiveAndUnlocked() &&
+                !rpcDispatcher.isBusyOrRecentlyActive(5_500L) && !operatorActionInFlight.get() &&
+                !WeChatIsolationController.isPrepareFlowActive() && profile.active &&
+                profile == WeChatIsolationController.getActiveManagedProfile() &&
+                WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId == frame.windowId
+            ) {
+                WeChatIsolationController.engine.authorizePrepareWindowTransition(frame.windowId)
+                try {
+                    svc.performGlobalNamedAction("back")
+                    lastPrivateChatAutoOcrAtMs = 0L
+                    delay(650L)
+                } finally {
+                    WeChatIsolationController.engine.revokePrepareWindowTransition()
+                }
+            }
+            return
+        }
         if (autoEnteredForReconcile && (!sameRound() || directVisitId != activeContact.stableContactId ||
             managedSeeds.none { it.stableContactId == directVisitId &&
                 it.contactVerificationId == activeContact.serverVerificationId && it.liveRole == activeContact.role.liveWire() }

@@ -238,6 +238,7 @@ async def device_ws_endpoint(
                         session_obj.monitor_due = 0
                     session_obj.reception_mono = time.monotonic()
                     session_obj.reception = {
+                        "window_ocr": hb.wechat_window_ocr,
                         "listener_enabled": hb.wechat_listener_enabled,
                         "listener_connected": hb.wechat_listener_connected,
                         "a11y": hb.a11y_enabled, "screen_on": hb.screen_on,

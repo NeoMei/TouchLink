@@ -93,6 +93,7 @@ class DeviceHeartbeatParams(BaseModel):
     # Absent fields mean unknown, never a healthy receiver.
     wechat_listener_enabled: StrictBool | None = None
     wechat_listener_connected: StrictBool | None = None
+    wechat_window_ocr: StrictBool | None = None
     wechat_unlocked: StrictBool | None = None
     wechat_patrol_age_ms: StrictInt | None = None
     wechat_scan_age_ms: StrictInt | None = None

@@ -24,6 +24,7 @@ import com.touchlink.android.wechat.ManagedPermanentContactSeed
 import com.touchlink.android.wechat.ManagedProfileSyncStatus
 import com.touchlink.android.wechat.WECHAT_MAX_EVENT_FRAME_BYTES
 import com.touchlink.android.wechat.WeChatNotificationListenerService
+import com.touchlink.android.wechat.WeChatOcrChatNavigator
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import com.touchlink.android.wechat.WeChatIsolationController
 import com.touchlink.android.wechat.WeChatManagedProfileState
@@ -1144,6 +1145,7 @@ class ServerWsClient(
             fun age(at: Long) = if (at in 1L..now) now - at else -1L
             put("wechat_listener_enabled", WeChatIsolationController.isNotificationListenerEnabled(context))
             put("wechat_listener_connected", WeChatNotificationListenerService.connected.value)
+            put("wechat_window_ocr", WeChatOcrChatNavigator.canUseSilentWindowOcr(AgentAccessibilityService.instance))
             put("wechat_unlocked", AgentAccessibilityService.instance?.isDeviceInteractiveAndUnlocked() == true)
             put("wechat_patrol_age_ms", age(AgentRuntime.lastDutyTickElapsedMs))
             put("wechat_scan_age_ms", age(AgentRuntime.lastWeChatScanElapsedMs))

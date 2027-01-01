@@ -2412,6 +2412,11 @@ async def _reception_snapshot(session, hub, sub: ServiceSubscription) -> dict[st
             later.binding_version == ev.binding_version, later.device_id == ev.device_id,
             later.wechat_clone_slot == ev.wechat_clone_slot, later.seq > ev.seq,
             later.event_type == "inbound_message", later.direction == "inbound", later.is_group.is_(False),
+            later.meta_json["source_proof"].as_string().in_(
+                ("media_projection_verified_live_chat", "a11y_verified_live_chat")
+            ),
+            func.coalesce(later.meta_json["history_backfill"].as_boolean(), False).is_(False),
+            func.coalesce(later.meta_json["is_history"].as_boolean(), False).is_(False),
         ).exists(),
     )
     pending_hints = int(await session.scalar(pending) or 0)
@@ -2436,6 +2441,8 @@ async def _reception_snapshot(session, hub, sub: ServiceSubscription) -> dict[st
         code = "SCREEN_LOCKED"
     elif not info["managed"]:
         code = "PROFILE_UNAVAILABLE"
+    elif not info.get("window_ocr"):
+        code = "WINDOW_OCR_UNAVAILABLE"
     elif not info["listener_enabled"]:
         code = "NOTIFICATION_DISABLED"
     elif not info["listener_connected"]:
