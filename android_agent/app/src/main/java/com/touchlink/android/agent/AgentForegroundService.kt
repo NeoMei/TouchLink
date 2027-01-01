@@ -4253,7 +4253,7 @@ class AgentForegroundService : Service() {
 
     private fun startAutoDutyWatcher() {
         if (autoDutyLoopJob?.isActive == true) return
-        autoDutyStartedAtMs = System.currentTimeMillis()
+        autoDutyStartedAtMs = android.os.SystemClock.elapsedRealtime()
         WeChatNotificationListenerService.ensureComponentEnabled(this)
         listenerWatchJob?.cancel()
         listenerWatchJob = scope.launch {
@@ -4286,7 +4286,6 @@ class AgentForegroundService : Service() {
         notifRebindConsecutiveAttempts = 0
         notifUnboundAlertLogged = false
         lastNotifRebindAttemptAtMs = 0L
-        lastNotifComponentToggleAtMs = 0L
         pendingPrimaryNotifications.clear()
         resetPatrolState()
         patrolBinding = null
@@ -4299,17 +4298,16 @@ class AgentForegroundService : Service() {
             notifRebindConsecutiveAttempts = 0
             notifUnboundAlertLogged = false
             lastNotifRebindAttemptAtMs = 0L
-            lastNotifComponentToggleAtMs = 0L
             return
         }
-        val now = System.currentTimeMillis()
+        val now = android.os.SystemClock.elapsedRealtime()
         val listenerEnabled = WeChatIsolationController.isNotificationListenerEnabled(this)
         val strategy = PatrolRecovery.nextRebindStrategy(
             enabled = listenerEnabled,
             connected = false,
             elapsedMs = now - autoDutyStartedAtMs,
-            sinceAttemptMs = now - lastNotifRebindAttemptAtMs,
-            sinceToggleMs = now - lastNotifComponentToggleAtMs,
+            sinceAttemptMs = if (lastNotifRebindAttemptAtMs == 0L) Long.MAX_VALUE else now - lastNotifRebindAttemptAtMs,
+            sinceToggleMs = if (lastNotifComponentToggleAtMs == 0L) Long.MAX_VALUE else now - lastNotifComponentToggleAtMs,
             consecutiveAttempts = notifRebindConsecutiveAttempts,
         )
         if (strategy == PatrolRecovery.NotificationRebindStrategy.NONE) return
@@ -4356,7 +4354,7 @@ class AgentForegroundService : Service() {
             // Avoid flashing a false "需开启无障碍服务" banner during the first ~4s while Android binds
             // AgentAccessibilityService if the service is already enabled in Settings.Secure!
             if (isAccessibilityEnabledInSystemSettings() &&
-                System.currentTimeMillis() - autoDutyStartedAtMs < 4_500L
+                android.os.SystemClock.elapsedRealtime() - autoDutyStartedAtMs < 4_500L
             ) {
                 return
             }
@@ -4379,25 +4377,28 @@ class AgentForegroundService : Service() {
         }
 
         if (!WeChatNotificationListenerService.connected.value &&
-            System.currentTimeMillis() - autoDutyStartedAtMs >= 4_500L
+            android.os.SystemClock.elapsedRealtime() - autoDutyStartedAtMs >= 4_500L
         ) {
             val listenerEnabled = WeChatIsolationController.isNotificationListenerEnabled(this)
+            val failed = PatrolRecovery.hasRebindFailed(listenerEnabled, false, notifRebindConsecutiveAttempts)
             showingPermissionGuidanceBanner = true
             floatingBall.updateGuidanceAction(
-                visible = true,
+                visible = !listenerEnabled || failed,
                 label = "去开启",
                 colorHex = "#D97706",
                 onTap = { openSystemPermissionSettings(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS) },
             )
             val render = overlayCoordinator.onReceptionUpdate(
-                title = if (PatrolRecovery.hasRebindFailed(listenerEnabled, false, notifRebindConsecutiveAttempts)) {
+                title = if (failed) {
                     "通知监听重连失败"
                 } else if (listenerEnabled) {
                     "通知监听正在重连"
                 } else {
                     "需开启通知读取权限"
                 },
-                subtitle = if (listenerEnabled) {
+                subtitle = if (listenerEnabled && !failed) {
+                    "正在自动恢复微信通知监听，暂时无法接收后台提醒"
+                } else if (listenerEnabled) {
                     "已授权但系统未绑定，后台通知将漏接；请点「去开启」重开开关"
                 } else {
                     "点「去开启」授权后可捕获后台新消息通知"

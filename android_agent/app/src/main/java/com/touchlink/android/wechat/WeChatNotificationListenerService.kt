@@ -67,7 +67,7 @@ class WeChatNotificationListenerService : NotificationListenerService() {
             val appContext = context.applicationContext ?: context
             if (!WeChatIsolationController.isNotificationListenerEnabled(appContext)) return false
             return synchronized(rebindLock) {
-                if (_connected.value) return@synchronized false
+                if (_connected.value || !WeChatIsolationController.isNotificationListenerEnabled(appContext)) return@synchronized false
                 val component = ComponentName(appContext, WeChatNotificationListenerService::class.java)
                 if (toggleComponentFallback) {
                     runCatching {
@@ -85,10 +85,11 @@ class WeChatNotificationListenerService : NotificationListenerService() {
                                 PackageManager.DONT_KILL_APP,
                             )
                         }
-                        runCatching { requestRebind(component) }
+                        requestRebind(component)
                         AgentRuntime.log("ISO", "已通过组件状态翻转请求系统强制重绑微信通知监听服务")
                         true
                     }.onFailure { err ->
+                        ensureComponentEnabled(appContext)
                         AgentRuntime.log("ISO", "强制翻转组件重绑微信通知监听失败: ${err::class.simpleName}")
                     }.getOrDefault(false)
                 } else {

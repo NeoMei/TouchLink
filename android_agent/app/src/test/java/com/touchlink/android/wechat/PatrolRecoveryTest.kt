@@ -69,6 +69,15 @@ class PatrolRecoveryTest {
         assertTrue(PatrolRecovery.shouldRebind(true, false, 4_500, 30_000))
     }
 
+    @Test fun flappingBindingKeepsToggleCooldownButMayStillRequestLightweightRecovery() {
+        assertEquals(PatrolRecovery.NotificationRebindStrategy.NONE,
+            PatrolRecovery.nextRebindStrategy(true, false, 90_000, 6_000, 12_000, 1))
+        assertEquals(PatrolRecovery.NotificationRebindStrategy.REQUEST_REBIND,
+            PatrolRecovery.nextRebindStrategy(true, false, 114_000, 30_000, 36_000, 1))
+        assertEquals(PatrolRecovery.NotificationRebindStrategy.NONE,
+            PatrolRecovery.nextRebindStrategy(false, false, 180_000, 60_000, 90_000, 3))
+    }
+
     @Test fun notificationRebindEscalatesToComponentToggleAfterLightweightAttempt() {
         // Unauthorized or already connected never triggers recovery.
         assertEquals(

@@ -35,8 +35,8 @@ internal object PatrolRecovery {
                 NotificationRebindStrategy.NONE
             }
         }
-        if (consecutiveAttempts == 1) {
-            return if (sinceAttemptMs >= 6_000L && sinceToggleMs >= 60_000L) {
+        if (consecutiveAttempts == 1 && sinceToggleMs >= 60_000L) {
+            return if (sinceAttemptMs >= 6_000L) {
                 NotificationRebindStrategy.TOGGLE_COMPONENT_AND_REBIND
             } else {
                 NotificationRebindStrategy.NONE
