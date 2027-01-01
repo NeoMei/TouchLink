@@ -5041,6 +5041,12 @@ class AgentForegroundService : Service() {
             val scan = current ?: WeChatOcrChatNavigator.captureSilentPrimaryWindowOcr(
                 svc, ocrTimeoutMs = PatrolRecovery.PATROL_OCR_MS,
                 recordReplyScreen = !needsReconcile, compareNotification = prior,
+                reconcileReceiptName = if (autoEnteredForReconcile && needsReconcile) {
+                    managedSeeds.singleOrNull { seed ->
+                        seed.stableContactId == directVisitId && seed.liveRole == "customer" &&
+                            profile.reconcileTailProofs.containsKey(seed.stableContactId)
+                    }?.displayName
+                } else null,
             ) ?: return null
             return scan.takeIf {
                 PatrolRecovery.usableScan(
@@ -5592,10 +5598,7 @@ class AgentForegroundService : Service() {
                     val ok = PatrolRecovery.confirmedRepeatedReceipt(
                         frame, next, parsedBubbles, after, activeContact.displayTitle, serverTail, proof,
                     )
-                    val last = visibleBubbles.last()
-                    AgentRuntime.log("AUTO_DUTY", "patrol_receipt_recheck ok=$ok " +
-                        "same=${last.text == after.items.lastOrNull()?.text} " +
-                        "match=${PatrolRecovery.sameReceiptText(last.text, serverTail)}")
+                    AgentRuntime.log("AUTO_DUTY", "patrol_receipt_recheck ok=$ok")
                     return ok && ready()
                 }
                 if (normalReceipt || repeatOutgoingReceipt()) {

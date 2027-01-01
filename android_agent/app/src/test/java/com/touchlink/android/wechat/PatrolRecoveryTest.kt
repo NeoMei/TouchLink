@@ -18,13 +18,21 @@ class PatrolRecoveryTest {
             ok = true, items = listOf(last), observedHeaderTitle = "客户", hasUncertainNoticeOrBubble = true,
             uncertainDetail = WeChatChatBackfillVerifier.PrivateChatUncertainDetail.RIGHT_SELF_LOW_CONF,
         )
-        val first = WeChatOcrChatNavigator.WindowOcrFrame(15, "微信", true, emptyList(), listOf(row), readAtElapsed = 5000)
+        val crop = WeChatOcrChatNavigator.ReceiptReadback("客户", last.bounds.toList(), observed)
+        val first = WeChatOcrChatNavigator.WindowOcrFrame(15, "微信", true, emptyList(), listOf(row),
+            readAtElapsed = 5000, outgoingReadback = crop)
         val second = first.copy(readAtElapsed = 8400)
         fun valid(next: WeChatOcrChatNavigator.WindowOcrFrame = second,
                   after: WeChatChatBackfillVerifier.ParsedPrivateChatScreen = parsed,
                   digest: String? = proof, expected: String = text) =
             PatrolRecovery.confirmedRepeatedReceipt(first, next, parsed, after, "客户", expected, digest)
         assertTrue(valid())
+        assertFalse(valid(next = second.copy(outgoingReadback = null)))
+        assertFalse(valid(next = second.copy(outgoingReadback = crop.copy(text = observed + "不"))))
+        assertFalse(valid(next = second.copy(outgoingReadback = crop.copy(name = "另一人"))))
+        assertFalse(valid(next = second.copy(outgoingReadback = crop.copy(bounds = listOf(1,2,3,4)))))
+        val blurred = parsed.copy(items = listOf(last.copy(text = observed.replace("继续", "继读"))))
+        assertTrue(PatrolRecovery.confirmedRepeatedReceipt(first, second, blurred, blurred, "客户", text, proof))
         assertFalse(PatrolRecovery.confirmedTerminalReceipt(parsed, first.blocks, text, proof))
         assertFalse(valid(digest = null))
         assertFalse(valid(digest = proof.reversed()))

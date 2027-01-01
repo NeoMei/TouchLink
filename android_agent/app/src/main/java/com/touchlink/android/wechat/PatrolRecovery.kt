@@ -177,20 +177,25 @@ internal object PatrolRecovery {
         after: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
         name: String, preview: String, proof: String?,
     ): Boolean {
-        if (name.isBlank() || preview.length !in 32..160 || preview.count { it in '\u4e00'..'\u9fff' } < 24 ||
+        val cropA = first.outgoingReadback ?: return false
+        val cropB = second.outgoingReadback ?: return false
+        if (cropA.name != name || cropB.name != name || cropA.text != cropB.text ||
+            cropA.bounds != before.items.lastOrNull()?.bounds?.toList() ||
+            cropB.bounds != after.items.lastOrNull()?.bounds?.toList() ||
+            name.isBlank() || preview.length !in 32..160 || preview.count { it in '\u4e00'..'\u9fff' } < 24 ||
             first.windowId <= 0 || first.windowId != second.windowId ||
             first.osWindowUserMatchPrimary == false || second.osWindowUserMatchPrimary == false ||
             first.readAtElapsed <= 0 || second.readAtElapsed - first.readAtElapsed !in 1..PATROL_OCR_MS ||
             before.observedHeaderTitle.trim() != name || after.observedHeaderTitle.trim() != name ||
-            !isolatedTerminalText(before, first.blocks, preview, proof, false, repeatedReceipt = true) ||
-            !isolatedTerminalText(after, second.blocks, preview, proof, false, repeatedReceipt = true)
+            !isolatedTerminalText(before, first.blocks, preview, proof, false, cropA.text) ||
+            !isolatedTerminalText(after, second.blocks, preview, proof, false, cropB.text)
         ) return false
         val a = before.items.last()
         val b = after.items.last()
         return a.text == b.text && a.bounds.indices.all { kotlin.math.abs(a.bounds[it] - b.bounds[it]) <= 8 }
     }
 
-    internal fun sameReceiptText(text: String, preview: String): Boolean {
+    private fun sameReceiptText(text: String, preview: String): Boolean {
         fun canonical(s: String) = VerifiedSendOcrPolicy.canonicalForCompare(s).replace('～', '~').replace('〜', '~')
         return canonical(text) == canonical(preview) &&
             VerifiedSendOcrPolicy.criticalTokens(text) == VerifiedSendOcrPolicy.criticalTokens(preview)
@@ -198,7 +203,7 @@ internal object PatrolRecovery {
 
     private fun isolatedTerminalText(
         parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen, blocks: List<OcrLineBlock>,
-        preview: String, proof: String?, inbound: Boolean, repeatedReceipt: Boolean = false,
+        preview: String, proof: String?, inbound: Boolean, readback: String? = null,
     ): Boolean {
         if (!parsed.ok || parsed.isGroupDetected || proof.isNullOrEmpty() ||
             VerifiedOperatorCommand.digest(preview) != proof || blocks.isEmpty() ||
@@ -213,8 +218,8 @@ internal object PatrolRecovery {
             !last.hasBubbleContainerProof || last.msgType != "text" ||
             bounds.size != 4 || bounds[3] !in 800..895 || bounds[1] !in 140 until bounds[3]
         ) return false
-        if (repeatedReceipt) {
-            if (inbound || bounds[3] !in 865..895 || !sameReceiptText(last.text, preview)) return false
+        if (readback != null) {
+            if (inbound || bounds[3] !in 865..895 || !sameReceiptText(readback, preview)) return false
         } else if (!last.hasCorroboratedConfidence ||
             VerifiedSendOcrPolicy.canonicalForCompare(last.text) != VerifiedSendOcrPolicy.canonicalForCompare(preview)
         ) return false
