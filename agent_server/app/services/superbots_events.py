@@ -23,7 +23,7 @@ from app.db.models import (
     Base, Device, ServiceSubscription, Tenant, User, WeChatCsChannelGrant, WeChatCsCustomer,
     WeChatCsInboundEvent, resolve_device_type, utcnow,
 )
-from app.services.wechat_cs_channel import LIVE_PROOF_TO_SOURCE_MODE
+from app.services.wechat_cs_channel import CHANNEL_INBOUND_SEQ, LIVE_PROOF_TO_SOURCE_MODE
 from app.services.wechat_cs_device_assignment import SHARED_POOL_NAMES
 from app.services.wechat_cs_superbots import _as_utc, _grant_matches_subscription
 
@@ -226,6 +226,7 @@ _EVIDENCE_FIELDS = (
     "wechat_clone_slot", "binding_version", "source_mode", "source_proof", "capture_consent_mode",
     "observed_header_title", "stable_contact_id", "stable_contact_id_verified", "identity_confidence",
     "contact_verification_id", "customer_ref", "role", "live_chat", "history_backfill", "is_history",
+    CHANNEL_INBOUND_SEQ,
     "section_time", "takeover_version", "human_takeover", "collect_only", "auto_reply_allowed", "reply_allowed",
 )
 
@@ -326,6 +327,24 @@ async def acknowledge(session, source, stream, seq: int) -> dict:
     return {"streamId": stream.id, "ackSeq": stream.ack_seq}
 
 
+def _matches_inbound_write(ev: WeChatCsInboundEvent, customer: WeChatCsCustomer) -> bool:
+    # A row in the ordered log alone does not prove update_customer_recency.
+    # The marker is covered by the immutable offer and was stored atomically
+    # with the original customer write. Never substitute a later watermark.
+    if not 0 < ev.seq <= customer.last_inbound_seq:
+        return False
+    if CHANNEL_INBOUND_SEQ in ev.meta_json:
+        recorded = ev.meta_json[CHANNEL_INBOUND_SEQ]
+        if type(recorded) is not int or recorded != ev.seq:
+            return False
+        if ev.seq < customer.last_inbound_seq:
+            return True
+    # Pre-upgrade rows can only be matched while still the current message.
+    return (ev.seq == customer.last_inbound_seq and customer.last_inbound_at is not None
+            and _as_utc(customer.last_inbound_at) == _as_utc(ev.occurred_at)
+            and customer.last_incoming_text == ev.content_text.strip())
+
+
 async def resolve(session, source, stream, seq: int, event_id: str, payload_ref: str, proof_ref: str) -> dict:
     missing = HTTPException(404, "SOURCE_UNAVAILABLE")
     if not stream.start_seq < seq <= stream.offered_seq or seq > source.sub.event_seq:
@@ -368,6 +387,8 @@ async def resolve(session, source, stream, seq: int, event_id: str, payload_ref:
                "deviceRef": source.identity()["deviceRef"], "target": item["target"],
                "contactDigest": contact_digest, "originDigest": origin_digest},
     )
+    if item["kind"] == "inbound" and _matches_inbound_write(ev, customer):
+        data["proof"]["channelInboundSeq"] = ev.seq
     if item["kind"] in ("own", "echo"):
         if not settings.superbots_owner_events:
             raise missing

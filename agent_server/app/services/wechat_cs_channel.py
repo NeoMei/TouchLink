@@ -236,6 +236,10 @@ def _as_utc(dt: datetime | None) -> datetime | None:
     return dt
 
 
+# Internal receipt for the write to WeChatCsCustomer, never supplied by a producer.
+CHANNEL_INBOUND_SEQ = "_channel_inbound_seq"
+
+
 def serialize_inbound_event(ev: WeChatCsInboundEvent) -> dict[str, Any]:
     return {
         "id": ev.id,
@@ -257,7 +261,7 @@ def serialize_inbound_event(ev: WeChatCsInboundEvent) -> dict[str, Any]:
         "raw_summary": ev.raw_summary or "",
         "needs_read_confirm": bool(ev.needs_read_confirm),
         "reconcile_warning": ev.reconcile_warning or "",
-        "meta": ev.meta_json or {},
+        "meta": {k: v for k, v in (ev.meta_json or {}).items() if k != CHANNEL_INBOUND_SEQ},
         "occurred_at": ev.occurred_at.isoformat() if ev.occurred_at else None,
         "created_at": ev.created_at.isoformat() if ev.created_at else None,
     }
@@ -393,6 +397,7 @@ async def append_channel_event(
     sub.event_seq = next_seq
     occ = _as_utc(occurred_at) or utcnow()
     eff_meta = dict(meta_json or {})
+    eff_meta.pop(CHANNEL_INBOUND_SEQ, None)
     is_history_event = bool(eff_meta.get("is_history")) or bool(eff_meta.get("history_backfill"))
     if cust is not None and cust.human_takeover and direction == "inbound" and event_type == "inbound_message":
         eff_meta["collect_only"] = True
@@ -435,6 +440,9 @@ async def append_channel_event(
         and not is_history_event
     ):
         cust.last_inbound_seq = next_seq
+        if (event_type == "inbound_message" and not is_group and ev.source_msg_id
+                and eff_meta.get("capture_kind") == "verified_live_chat"):
+            ev.meta_json = {**eff_meta, CHANNEL_INBOUND_SEQ: next_seq}
         cust.last_inbound_at = occ
         if content_text.strip():
             cust.last_incoming_text = content_text.strip()

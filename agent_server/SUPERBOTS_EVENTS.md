@@ -49,13 +49,15 @@ nextSeq 是本页末尾，不代表已提交。例中 12 缺失，13 暂不交�
   "event":{"eventId":"E","streamId":"S","seq":11,"instanceRef":"I","accountId":"A","epoch":7,"authRev":3,
     "kind":"inbound","target":{"kind":"private","ref":"C"},"speakerRef":"C","payloadRef":"M","proofRef":"Q"},
   "readOnly":false,"payload":{"text":"示例消息","messageType":"text"},
-  "proof":{"type":"a11y_verified_live_chat","occurredAt":"2027-01-01T00:00:00+00:00","deviceRef":"D","target":{"kind":"private","ref":"C"},"contactDigest":"H","originDigest":"O"}
+  "proof":{"type":"a11y_verified_live_chat","occurredAt":"2027-01-01T00:00:00+00:00","deviceRef":"D","target":{"kind":"private","ref":"C"},"contactDigest":"H","originDigest":"O","channelInboundSeq":11}
 }
 ```
 
 仅在核实私聊目标后，proof 才含 contactDigest。H 为 `sha256(UTF8(streamId + ":stable:" + stable_contact_id))` 的 64 位小写十六进制结果。SuperBots 用本次 streamId 和当前账号已有的 `stable:…` 格式 customer_ref 计算摘要匹配名单。禁止跨流复用或把摘要作为授权。拉取页和未核实事件均不返回该字段。
 
 同一次确证私聊取件的 `proof.originDigest` 为 `sha256(UTF8(streamId + ":origin:" + (source_msg_id or event_row_id)))` 的小写十六进制值。SuperBots 用同一流和同一客户下的旧 `messages.origin_ref` 计算并比对，命中时去重。缺失原始消息号时，TL 使用事件表主键并保持只读。摘要只用于关联，不授予回复权。拉取页和未确证事件不返回摘要。
+
+`proof.channelInboundSeq` 是可选正整数，仅对已核验的私聊 `inbound` 返回。它记录这条原始消息写入 `customer.last_inbound_seq` 的序号。后续追问不会改变原值。升级前没有写入凭据的记录，仅当仍与该客户当前入站序号、时间和内容一致时才返回。历史、占位、本人发言、系统回显及无法核实的记录均省略字段。该字段不改变 `readOnly` 或授权。本人回复和候选出站应把此值作为 B04 的 `lastInboundSeq`，缺失时不得从页水位、事件位置或其他消息推算。出站仍须再次核对最新入站和接管版本。
 
 引用有效期受当前授权、登录、设备连接、目标和原件版本共同限制。取件会再次核对这些条件。原件被撤下或改变后旧引用失效。占位事件只返回 `readOnly:true`、`payload:null` 和 `proof:{"type":"unconfirmed"}`。历史、首次交付时待核对未读、首次由补收取得、已确认及人工接管中的消息只读。不得把 readOnly 为假当成发送许可。
 
