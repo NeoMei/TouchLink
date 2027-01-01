@@ -1,6 +1,5 @@
 package com.touchlink.android.ui
 
-import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -45,48 +44,6 @@ import com.touchlink.android.ble.EspWifiAp
 import com.touchlink.android.model.BleConnState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-
-sealed interface QrProvisionPayload {
-    data class WifiCredentials(val ssid: String, val password: String) : QrProvisionPayload
-    data class EspPairTarget(val bleName: String, val mac: String) : QrProvisionPayload
-}
-
-/**
- * Parses either:
- *  1) Standard Wi-Fi share QR: `WIFI:T:WPA;S:MyWifi;P:MyPass;;`
- *  2) TouchLink ESP32 setup QR: `https://touchlink.quukk.com/setup?ble=TouchLink&mac=AA:BB:...`
- *     or `touchlink://setup?ble=TouchLink&mac=AA:BB:...`
- */
-fun parseProvisionQr(raw: String): QrProvisionPayload? {
-    val text = raw.trim()
-    if (text.isEmpty()) return null
-
-    if (text.startsWith("WIFI:", ignoreCase = true)) {
-        val body = text.substring(5)
-        fun extractField(key: String): String {
-            val regex = Regex("(?:^|;)$key:((?:\\\\.|[^;])*)")
-            val m = regex.find(body) ?: return ""
-            return m.groupValues[1].replace(Regex("\\\\([\\\\;,:])"), "$1")
-        }
-        val ssid = extractField("S").trim()
-        val pass = extractField("P")
-        if (ssid.isNotEmpty()) {
-            return QrProvisionPayload.WifiCredentials(ssid, pass)
-        }
-        return null
-    }
-
-    if (text.startsWith("touchlink://setup", ignoreCase = true) ||
-        text.contains("/setup", ignoreCase = true)
-    ) {
-        val uri = runCatching { Uri.parse(text) }.getOrNull() ?: return null
-        val ble = uri.getQueryParameter("ble")?.trim().orEmpty().ifEmpty { EspAgentBleClient.TARGET_NAME }
-        val mac = uri.getQueryParameter("mac")?.trim().orEmpty()
-        return QrProvisionPayload.EspPairTarget(bleName = ble, mac = mac)
-    }
-
-    return null
-}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

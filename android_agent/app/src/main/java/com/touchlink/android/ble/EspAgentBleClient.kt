@@ -107,8 +107,13 @@ class EspAgentBleClient(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     fun connectOrScan() {
+        val pinned = preferredTarget
+        if (pinned.isNotEmpty()) {
+            connectAddress(pinned)
+            return
+        }
         val bt = adapter
-        if (bt == null || !bt.isEnabled) {
+        if (bt == null || !bluetoothEnabled()) {
             AgentRuntime.log("BLE", "请先打开手机蓝牙")
             return
         }
@@ -127,41 +132,34 @@ class EspAgentBleClient(private val context: Context) {
         startScan(bt)
     }
 
+    private val config = context.getSharedPreferences("esp_setup", Context.MODE_PRIVATE)
+    @Volatile private var preferredTarget = config.getString("paired_mac", "").orEmpty()
+
     @SuppressLint("MissingPermission")
-    fun connectByMacOrName(mac: String?, name: String? = null) {
-        val bt = adapter
-        if (bt == null || !bt.isEnabled) {
-            AgentRuntime.log("BLE", "请先打开手机蓝牙")
-            return
-        }
-        val cleanMac = mac?.trim()?.uppercase()?.takeIf { it.matches(Regex("^([0-9A-F]{2}:){5}[0-9A-F]{2}$")) }
-        if (cleanMac != null) {
-            val bondedByMac = bt.bondedDevices?.firstOrNull { it.address.equals(cleanMac, ignoreCase = true) }
-            if (bondedByMac != null) {
-                AgentRuntime.log("BLE", "扫码匹配已配对 ESP32 ($cleanMac)，直连 GATT...")
-                connectToDevice(bondedByMac)
-                return
-            }
-            val remote = runCatching { bt.getRemoteDevice(cleanMac) }.getOrNull()
-            if (remote != null) {
-                if (remote.bondState == BluetoothDevice.BOND_NONE) {
-                    AgentRuntime.log("BLE", "扫码发现未配对硬件 ($cleanMac)，发起系统蓝牙配对并连接 GATT...")
-                    runCatching { remote.createBond() }
-                } else {
-                    AgentRuntime.log("BLE", "扫码定位 ESP32 ($cleanMac)，直连 GATT...")
-                }
-                connectToDevice(remote)
-                return
-            }
-        }
-        if (!name.isNullOrBlank()) {
-            val bondedByName = bt.bondedDevices?.firstOrNull { it.name?.equals(name, ignoreCase = true) == true }
-            if (bondedByName != null) {
-                connectToDevice(bondedByName)
-                return
-            }
-        }
-        connectOrScan()
+    fun bluetoothEnabled(): Boolean = runCatching { adapter?.isEnabled == true }.getOrDefault(false)
+
+    fun matchesAddress(mac: String): Boolean = gatt?.device?.address == mac
+
+    @SuppressLint("MissingPermission")
+    fun pairedWith(mac: String): Boolean = runCatching {
+        val device = gatt?.device ?: return false
+        _state.value == BleConnState.READY && device.address == mac && device.bondState == BluetoothDevice.BOND_BONDED
+    }.getOrDefault(false)
+
+    fun rememberPaired(mac: String) {
+        if (pairedWith(mac)) config.edit().putString("paired_mac", mac).apply()
+    }
+
+    @SuppressLint("MissingPermission")
+    fun connectAddress(mac: String) {
+        val bt = adapter ?: return
+        if (!bluetoothEnabled()) return
+        // Never fall back to a nearby device with the same advertised name.
+        val device = bt.getRemoteDevice(mac)
+        preferredTarget = mac
+        if (pairedWith(mac)) return
+        if (device.bondState == BluetoothDevice.BOND_NONE) device.createBond()
+        connectToDevice(device)
     }
 
     @SuppressLint("MissingPermission")
@@ -199,6 +197,7 @@ class EspAgentBleClient(private val context: Context) {
     private val scanCallback = object : ScanCallback() {
         @SuppressLint("MissingPermission")
         override fun onScanResult(callbackType: Int, result: ScanResult) {
+            if (!scanning || preferredTarget.isNotEmpty()) return
             val dev = result.device ?: return
             val name = dev.name ?: result.scanRecord?.deviceName ?: return
             if (name.equals(TARGET_NAME, ignoreCase = true)) {
@@ -220,13 +219,20 @@ class EspAgentBleClient(private val context: Context) {
     @SuppressLint("MissingPermission")
     fun disconnect() {
         stopScan()
+        readyFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        readyFallbackRunnable = null
+        _espWifiStatus.value = EspWifiStatus()
+        pendingAck?.complete("")
+        pendingAck = null
+        pendingAckId = null
         rxChar = null
         txChar = null
-        gatt?.let {
+        val old = gatt
+        gatt = null
+        old?.let {
             runCatching { it.disconnect() }
             runCatching { it.close() }
         }
-        gatt = null
         _state.value = BleConnState.DISCONNECTED
         _espHidReady.value = false
         _espTouchReady.value = false
@@ -234,8 +240,9 @@ class EspAgentBleClient(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    fun sendCommand(cmd: String): Boolean {
+    fun sendCommand(cmd: String, target: BluetoothGatt? = null): Boolean {
         val g = gatt ?: return false
+        if (target != null && g !== target) return false
         val rx = rxChar ?: return false
         val bytes = cmd.toByteArray(Charsets.UTF_8)
         val maxPayload = (negotiatedMtu - 3).coerceAtLeast(20)
@@ -292,7 +299,7 @@ class EspAgentBleClient(private val context: Context) {
         }.getOrElse { cmd.take(64) }
     }
 
-    suspend fun sendCommandAndWait(cmd: String, timeoutMs: Long = 2500L): String? = ackMutex.withLock {
+    suspend fun sendCommandAndWait(cmd: String, timeoutMs: Long = 2500L, target: BluetoothGatt? = null): String? = ackMutex.withLock {
         val seq = cmdSeq.getAndIncrement()
         val wireCmd = if (cmd.trimStart().startsWith("{")) {
             runCatching {
@@ -310,17 +317,15 @@ class EspAgentBleClient(private val context: Context) {
         val waiter = CompletableDeferred<String>()
         pendingAckId = expectedId
         pendingAck = waiter
-        if (!sendCommand(wireCmd)) {
-            pendingAck = null
-            pendingAckId = null
-            return@withLock null
+        try {
+            if (!sendCommand(wireCmd, target)) return@withLock null
+            withTimeoutOrNull(timeoutMs) { waiter.await().ifBlank { null } }
+        } finally {
+            if (pendingAck === waiter) {
+                pendingAck = null
+                pendingAckId = null
+            }
         }
-        val reply = withTimeoutOrNull(timeoutMs) { waiter.await() }
-        if (pendingAck === waiter) {
-            pendingAck = null
-            pendingAckId = null
-        }
-        reply
     }
 
     private fun markReadyAndInit() {
@@ -364,6 +369,7 @@ class EspAgentBleClient(private val context: Context) {
     private val gattCallback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (gatt !== g) return
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 negotiatedMtu = 23
                 cacheRefreshAttempted = false
@@ -378,7 +384,8 @@ class EspAgentBleClient(private val context: Context) {
                 cacheRefreshAttempted = false
                 rxChar = null
                 txChar = null
-                pendingAck?.cancel()
+                _espWifiStatus.value = EspWifiStatus()
+                pendingAck?.complete("")
                 pendingAck = null
                 pendingAckId = null
                 _state.value = BleConnState.DISCONNECTED
@@ -391,6 +398,7 @@ class EspAgentBleClient(private val context: Context) {
 
         @SuppressLint("MissingPermission")
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (gatt !== g) return
             if (status == BluetoothGatt.GATT_SUCCESS && mtu >= 23) {
                 negotiatedMtu = mtu
             }
@@ -400,6 +408,7 @@ class EspAgentBleClient(private val context: Context) {
 
         @SuppressLint("MissingPermission")
         override fun onServiceChanged(g: BluetoothGatt) {
+            if (gatt !== g) return
             readyFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
             readyFallbackRunnable = null
             rxChar = null
@@ -417,6 +426,7 @@ class EspAgentBleClient(private val context: Context) {
 
         @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (gatt !== g) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 AgentRuntime.log("BLE", "服务发现失败: $status")
                 return
@@ -444,7 +454,7 @@ class EspAgentBleClient(private val context: Context) {
                     g.writeDescriptor(cccd)
                 }
                 // Wait for onDescriptorWrite, with 800ms safety fallback
-                val fallback = Runnable { markReadyAndInit() }
+                val fallback = Runnable { if (gatt === g) markReadyAndInit() }
                 readyFallbackRunnable = fallback
                 mainHandler.postDelayed(fallback, 800L)
                 return
@@ -457,6 +467,7 @@ class EspAgentBleClient(private val context: Context) {
             descriptor: BluetoothGattDescriptor,
             status: Int,
         ) {
+            if (gatt !== g) return
             if (descriptor.uuid == UUID_CCCD) {
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     if (refreshGattCacheAndRediscover(g, "cccd_write_status=$status")) {
@@ -472,6 +483,7 @@ class EspAgentBleClient(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
+            if (gatt !== g) return
             if (characteristic.uuid == UUID_NUS_RX && status != BluetoothGatt.GATT_SUCCESS) {
                 refreshGattCacheAndRediscover(g, "rx_write_status=$status")
             }
@@ -482,6 +494,7 @@ class EspAgentBleClient(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray,
         ) {
+            if (gatt !== g) return
             if (characteristic.uuid == UUID_NUS_TX) {
                 handleTxNotify(value)
             }
@@ -492,6 +505,7 @@ class EspAgentBleClient(private val context: Context) {
             g: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic,
         ) {
+            if (gatt !== g) return
             if (characteristic.uuid == UUID_NUS_TX) {
                 @Suppress("DEPRECATION")
                 handleTxNotify(characteristic.value ?: return)
@@ -548,16 +562,20 @@ class EspAgentBleClient(private val context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    suspend fun provisionWifi(ssid: String, password: String, serverUrl: String? = null): Boolean {
+    suspend fun provisionWifi(
+        ssid: String, password: String, serverUrl: String? = null, targetMac: String = "",
+    ): Boolean {
+        val target = gatt ?: return false
+        if (targetMac.isNotEmpty() && (target.device.address != targetMac || !pairedWith(targetMac))) return false
         val payload = org.json.JSONObject().apply {
             put("cmd", "wifi_set")
-            put("ssid", ssid.trim())
+            put("ssid", ssid)
             put("pass", password)
             if (!serverUrl.isNullOrBlank()) {
                 put("server_url", serverUrl.trim())
             }
         }.toString()
-        val reply = sendCommandAndWait(payload, 3500L) ?: return false
+        val reply = sendCommandAndWait(payload, 3500L, target) ?: return false
         return runCatching { org.json.JSONObject(reply).optBoolean("ok", false) }.getOrDefault(false)
     }
 
