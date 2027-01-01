@@ -292,6 +292,15 @@ class WeChatOcrChatNavigatorTest {
     }
 
     @Test
+    fun namedNotificationsNeverOverrideTheTitleWithAGroupMemberOrQuotedSender() {
+        val title = "项目讨论"
+        for (body in listOf("客户: 你好", "[2条] 客户：@值班 你好", "上一条\n客户: 你好")) {
+            assertEquals(listOf(title), WeChatOcrChatNavigator.extractNotificationSenderCandidates(title, body))
+        }
+        assertEquals(listOf("客户"), WeChatOcrChatNavigator.extractNotificationSenderCandidates("[2条] 客户", "同事: 好"))
+    }
+
+    @Test
     fun extractNotificationSenderCandidatesHandlesCountPrefixAndBundledWeChatText() {
         assertEquals(
             listOf("酷客"),

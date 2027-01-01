@@ -352,8 +352,11 @@ internal object WeChatOcrChatNavigator {
             !cleanTitle.equals("微信", ignoreCase = true) &&
             !cleanTitle.equals("WeChat", ignoreCase = true)
         ) {
-            out.add(cleanTitle)
+            // A named group can omit its member count and the OS group flag. In that
+            // case "member: body" belongs to the conversation, never to a second target.
+            return listOf(cleanTitle)
         }
+        if (cleanTitle.isEmpty()) return emptyList()
         for (line in fullText.lines()) {
             val m = NOTIF_BUNDLED_SENDER_RE.find(line.trim()) ?: continue
             val sender = m.groupValues.getOrNull(1)?.trim().orEmpty()

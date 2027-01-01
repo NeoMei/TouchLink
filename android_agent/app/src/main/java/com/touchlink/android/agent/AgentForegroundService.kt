@@ -78,6 +78,7 @@ import com.touchlink.android.wechat.WeChatUiGuidance
 import com.touchlink.android.wechat.WECHAT_PACKAGE
 import android.provider.Settings
 import com.touchlink.android.wechat.PatrolRecovery
+import com.touchlink.android.wechat.PrimaryWeChatLaunch
 import com.touchlink.android.wechat.InPlaceReply
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -4300,7 +4301,12 @@ class AgentForegroundService : Service() {
             while (isActive && AgentRuntime.remoteActive.value) {
                 try {
                     autoDutyTick()
-                    AgentRuntime.lastDutyTickElapsedMs = android.os.SystemClock.elapsedRealtime()
+                    // A running loop behind the system chooser is not a usable patrol.
+                    // Invalidate both samples until we actually read WeChat again.
+                    val blocked = AgentAccessibilityService.instance?.getVisibleAppWindowMetas()
+                        ?.any { it.pkg == PrimaryWeChatLaunch.CHOOSER } == true
+                    if (blocked) AgentRuntime.lastWeChatScanElapsedMs = 0L
+                    AgentRuntime.lastDutyTickElapsedMs = if (blocked) 0L else android.os.SystemClock.elapsedRealtime()
                 } catch (ce: CancellationException) {
                     if (!isActive) throw ce
                     AgentRuntime.log("AUTO_DUTY", "patrol_interrupted")
@@ -4683,6 +4689,23 @@ class AgentForegroundService : Service() {
         val needsReconcile = profile.needsUnreadReconcile
         val reconcileEpoch = profile.reconcileEpoch
         val managedSeeds = profile.permanentVerifiedContacts
+        val homePackage by lazy {
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                .resolveActivity(packageManager)?.packageName
+        }
+        fun mayLaunchPrimary() = profile.active && profile.cloneSlot == "primary" &&
+            boundWechatId.isNotBlank() && boundWechatId == profile.wechatId &&
+            profile.subscriptionId == patrolSnapshot.subscriptionId && profile.bindingVersion == patrolSnapshot.bindingVersion &&
+            WeChatIsolationController.getActiveManagedProfile().let {
+                it.active && it.cloneSlot == profile.cloneSlot && it.wechatId == boundWechatId &&
+                    it.permanentVerifiedContacts == managedSeeds && it.reconcileEpoch == profile.reconcileEpoch &&
+                    it.needsUnreadReconcile == needsReconcile
+            } &&
+            WeChatIsolationController.isBindingSnapshotStillCurrent(patrolSnapshot) &&
+            AgentRuntime.remoteActive.value && AgentRuntime.wsState.value == WsConnState.REGISTERED &&
+            !AgentRuntime.devicePaused.value && !rpcDispatcher.isBusyOrRecentlyActive(5_500L) &&
+            !WeChatIsolationController.isPrepareFlowActive() && !operatorActionInFlight.get() &&
+            !overlayCoordinator.isTaskRunning()
         fun sameRound() = WeChatIsolationController.getActiveManagedProfile().let {
             it.active && it.subscriptionId == patrolSnapshot.subscriptionId && it.bindingVersion == patrolSnapshot.bindingVersion &&
                 it.reconcileEpoch == reconcileEpoch && it.permanentVerifiedContacts == managedSeeds &&
@@ -4807,21 +4830,28 @@ class AgentForegroundService : Service() {
                 }
                 var openedFromNotification = false
                 if (soleMeta == null) {
-                    val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-                        .resolveActivity(packageManager)?.packageName
-                    openedFromNotification = PatrolRecovery.openFromIdle(
-                        svc.getVisibleAppWindowMetas().map { it.pkg }, packageName, home,
-                        eligible = notificationPost != null && pendingOpenRetryCountByContact[sid] == null,
-                        openNotification = {
-                            WeChatNotificationListenerService.tryOpenRecentPrimaryChatIntent(
-                                targetToOpen.displayTitle, expectedPost = notificationPost,
-                            )
-                        },
-                        launchHome = { WeChatOcrChatNavigator.launchPrimaryWeChatHome(this) },
+                    val launch = PrimaryWeChatLaunch.open(
+                        svc, homePackage, ::mayLaunchPrimary,
+                        notification = if (notificationPost != null && pendingOpenRetryCountByContact[sid] == null) {
+                            {
+                                WeChatNotificationListenerService.tryOpenRecentPrimaryChatIntent(
+                                    targetToOpen.displayTitle, expectedPost = notificationPost,
+                                )
+                            }
+                        } else null,
                     )
+                    if (launch == PrimaryWeChatLaunch.Result.DEFERRED || interrupted()) return@withQueuedContact false
+                    if (launch == PrimaryWeChatLaunch.Result.BLOCKED) {
+                        val attempts = pendingOpenRetryCountByContact[sid] ?: 0
+                        if (attempts >= 2) {
+                            pendingOpenRetryCountByContact.remove(sid)
+                            return@withQueuedContact true
+                        }
+                        pendingOpenRetryCountByContact[sid] = attempts + 1
+                        return@withQueuedContact false
+                    }
+                    openedFromNotification = launch == PrimaryWeChatLaunch.Result.NOTIFICATION
                     if (openedFromNotification) AgentRuntime.log("AUTO_DUTY", "patrol_notification_open")
-                    delay(750L)
-                    if (interrupted()) return@withQueuedContact false
                 }
                 try {
                     WeChatIsolationController.setPrepareFlowActive(true)
@@ -4885,13 +4915,10 @@ class AgentForegroundService : Service() {
             !WeChatIsolationController.isPrepareFlowActive() &&
             !operatorActionInFlight.get()
         ) {
-            val visibleMetas = svc.getVisibleAppWindowMetas()
-            val canDriveForegroundForReconcile = soleMeta != null || (
-                visibleMetas.size <= 1 && visibleMetas.all { m ->
-                    m.pkg == packageName || m.pkg.contains("launcher", ignoreCase = true)
-                }
-            )
-            if (canDriveForegroundForReconcile) {
+            if (soleMeta != null || PatrolRecovery.idleForeground(
+                    PrimaryWeChatLaunch.idlePackages(svc), packageName, homePackage,
+                )
+            ) {
                 val currentCustomer = WeChatIsolationController.engine.getActiveVerifiedContact()?.takeIf { contact ->
                     contact.role == ContactVerificationRole.CUSTOMER && contact.windowId == soleMeta?.first?.windowId &&
                         contact.matchesBindingSnapshot(patrolSnapshot) && contact.primaryWechatId == boundWechatId &&
@@ -4913,8 +4940,9 @@ class AgentForegroundService : Service() {
                 if (nextSeed != null) {
                     var activeSole = soleMeta
                     if (activeSole == null) {
-                        WeChatOcrChatNavigator.launchPrimaryWeChatHome(this)
-                        delay(850L)
+                        if (PrimaryWeChatLaunch.open(svc, homePackage, ::mayLaunchPrimary) !=
+                            PrimaryWeChatLaunch.Result.HOME
+                        ) return
                         activeSole = WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)
                         if (activeSole != null) {
                             WeChatIsolationController.engine.restorePermanentPrimaryOnSoleWindow(
@@ -4982,17 +5010,14 @@ class AgentForegroundService : Service() {
                 boundWechatId.isNotBlank() && boundWechatId == profile.wechatId &&
                 WeChatIsolationController.isNotificationListenerEnabled(this)
             ) {
-                val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-                    .resolveActivity(packageManager)?.packageName
-                val windows = svc.getVisibleAppWindowMetas().map { it.pkg }
-                if (PatrolRecovery.canStartIdleScan(windows, packageName, home, idleMs,
-                        WeChatIsolationController.getActiveManagedProfile() == profile) &&
-                    svc.isDeviceInteractiveAndUnlocked() && !AgentRuntime.devicePaused.value &&
-                    !operatorActionInFlight.get() && !rpcDispatcher.isBusyOrRecentlyActive(5_500L) &&
-                    !WeChatIsolationController.isPrepareFlowActive()
+                if (PatrolRecovery.canStartIdleScan(
+                        PrimaryWeChatLaunch.idlePackages(svc), packageName, homePackage, idleMs, mayLaunchPrimary(),
+                    )
                 ) {
                     lastIdleScanAttemptMs = elapsed
-                    pendingIdleLaunchMs = if (WeChatOcrChatNavigator.launchPrimaryWeChatHome(this)) elapsed else 0L
+                    pendingIdleLaunchMs = if (PrimaryWeChatLaunch.open(svc, homePackage, ::mayLaunchPrimary) ==
+                        PrimaryWeChatLaunch.Result.HOME
+                    ) elapsed else 0L
                 }
             }
             return

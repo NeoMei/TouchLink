@@ -134,10 +134,10 @@ class InPlaceReplyTest {
         actions.clear()
         assertFalse(run(false))
         assertEquals(listOf("chat","home"), actions)
-        for (windows in listOf(listOf("other"), emptyList(), listOf("launcher","other"))) {
+        for (windows in listOf(listOf("other"), listOf("com.oplus.multiapp"), emptyList(), listOf("launcher","other"))) {
             actions.clear()
             assertFalse(run(true, windows))
-            assertFalse("chat" in actions)
+            assertTrue(actions.isEmpty())
         }
         actions.clear()
         assertFalse(run(true, eligible = false))
