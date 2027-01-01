@@ -548,14 +548,26 @@ class WeChatPrivateChatPreparer internal constructor(
                     controller.getActiveManagedProfile(), req, saved.serverVerificationId,
                 )
                 val digest = currentDigest()
+                fun matchesArrival(hint: InPlaceReply): Boolean =
+                    hint === WeChatOcrChatNavigator.recentArrival &&
+                        hint.matches(controller.engine.getActiveVerifiedContact(), controller.currentSessionEpoch(),
+                            android.os.SystemClock.elapsedRealtime(), currentDigest()) &&
+                        WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId == current.windowId
+                val arrival = WeChatOcrChatNavigator.recentArrival?.takeIf {
+                    !req.resumeOnly && !svc.inspectImeVisibleForReconcile() &&
+                        controller.engine.countPermanentContactsByDisplayTitle(req.displayName) == 1 &&
+                        matchesArrival(it)
+                }
                 navRes = WeChatOcrChatNavigator.ensureInTargetPrivateChat(
                     svc = svc,
                     targetDisplayName = req.displayName,
                     targetStableContactId = req.stableContactId,
                     expectedLiveDigest = digest,
+                    inPlace = arrival,
                     checkStop = {
                         checkIdentityAndStopFlags(req, startStopSeq)
-                            ?: if (digest != null && currentDigest() != digest) "WINDOW_CONTEXT_CHANGED" else null
+                            ?: if ((digest != null && currentDigest() != digest) ||
+                                (arrival != null && !matchesArrival(arrival))) "WINDOW_CONTEXT_CHANGED" else null
                     },
                 )
             } finally {
@@ -564,7 +576,7 @@ class WeChatPrivateChatPreparer internal constructor(
             }
             if (!navRes.ok || navRes.windowId <= 0) {
                 AgentRuntime.log("PREP", "OCR 自动定位目标私聊未通过 target=${req.displayName} code=${navRes.errorCode}")
-                return fail("CONTROLLED_CHAT_REQUIRED")
+                return fail(if (navRes.errorCode == "WINDOW_CONTEXT_CHANGED") navRes.errorCode else "CONTROLLED_CHAT_REQUIRED")
             }
             winId = navRes.windowId
             val freshMetas = svc.getVisibleAppWindowMetas()

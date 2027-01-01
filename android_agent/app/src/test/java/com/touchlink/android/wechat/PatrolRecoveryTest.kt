@@ -4,6 +4,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PatrolRecoveryTest {
+    @Test fun noRoundMeansNoHomeDetourEvenWhenLocalCleanFlagWasReset() {
+        assertFalse(PatrolRecovery.mayReturnHome(true, false, 1, 1))
+        assertFalse(PatrolRecovery.mayReturnHomeAfterReconcile(true, 1, 1, pending = false))
+        assertFalse(PatrolRecovery.mayReturnHomeAfterReconcile(true, 0, 0, pending = false))
+        assertTrue(PatrolRecovery.mayReturnHomeAfterReconcile(true, 1, 1, pending = true))
+    }
+
+    @Test fun replyWaitDoesNotConsumeAnIdleTimeoutOrBlockReconciliation() {
+        assertFalse(PatrolRecovery.idleExitDue(19_000, waitingForReply = true))
+        assertFalse(PatrolRecovery.idleExitDue(44_999, waitingForReply = true))
+        assertTrue(PatrolRecovery.idleExitDue(45_000, waitingForReply = true))
+        assertTrue(PatrolRecovery.idleExitDue(18_000, waitingForReply = false))
+        assertFalse(PatrolRecovery.idleExitDue(17_999, waitingForReply = false))
+    }
+
     @Test fun aLiveRoundReservesTimeForSixReadsWithoutAddingAttempts() {
         val tracker = ManagedContactReconcileTracker()
         val ids = listOf("a", "b")
@@ -283,10 +298,10 @@ class PatrolRecoveryTest {
     }
 
     @Test fun reconcileReturnHomeAllowsZeroCandidatesOnlyForReconcileVisit() {
-        assertFalse(PatrolRecovery.mayReturnHomeAfterReconcile(false, 0, 0))
-        assertTrue(PatrolRecovery.mayReturnHomeAfterReconcile(true, 0, 0))
-        assertFalse(PatrolRecovery.mayReturnHomeAfterReconcile(true, 2, 1))
-        assertTrue(PatrolRecovery.mayReturnHomeAfterReconcile(true, 2, 2))
+        assertFalse(PatrolRecovery.mayReturnHomeAfterReconcile(false, 0, 0, true))
+        assertTrue(PatrolRecovery.mayReturnHomeAfterReconcile(true, 0, 0, true))
+        assertFalse(PatrolRecovery.mayReturnHomeAfterReconcile(true, 2, 1, true))
+        assertTrue(PatrolRecovery.mayReturnHomeAfterReconcile(true, 2, 2, true))
     }
 
     @Test fun managedContactReconcileTrackerEnforcesEpochCompletenessAndRetries() {

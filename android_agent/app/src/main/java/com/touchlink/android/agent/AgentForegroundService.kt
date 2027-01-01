@@ -76,6 +76,7 @@ import com.touchlink.android.wechat.WeChatUiGuidance
 import com.touchlink.android.wechat.WECHAT_PACKAGE
 import android.provider.Settings
 import com.touchlink.android.wechat.PatrolRecovery
+import com.touchlink.android.wechat.VerifiedSendOcrPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -4003,6 +4004,7 @@ class AgentForegroundService : Service() {
     private var lastRpcBusyAtMs: Long = 0L
     @Volatile
     private var nonHomeIdleSinceAtMs: Long = 0L
+    private var waitingForReplyIn: Pair<String, Int>? = null
 
     private fun openSystemPermissionSettings(action: String) {
         runCatching {
@@ -4337,6 +4339,9 @@ class AgentForegroundService : Service() {
     }
 
     private fun resetPatrolState() {
+        WeChatOcrChatNavigator.recentArrival = null
+        waitingForReplyIn = null
+        nonHomeIdleSinceAtMs = 0L
         synchronized(pendingOpenContactQueue) { pendingOpenContactQueue.clear() }
         pendingOpenRetryCountByContact.clear()
         recentNotifTextByContact.clear()
@@ -4581,6 +4586,7 @@ class AgentForegroundService : Service() {
         }
 
         if (AgentRuntime.wsState.value != WsConnState.REGISTERED) {
+            WeChatOcrChatNavigator.recentArrival = null
             hasReportedCleanSinceConnect.set(false)
             managedReconcileTracker.reset()
             lastObservedHomeTopUnread = null
@@ -4741,6 +4747,8 @@ class AgentForegroundService : Service() {
             } else {
                 null
             }
+        var notificationFrame: WeChatOcrChatNavigator.WindowOcrFrame? = null
+        val arrivalEpoch = WeChatIsolationController.currentSessionEpoch()
         var autoEnteredFromPatrol = false
         var autoEnteredForReconcile = false
         var directVisitId: String? = null
@@ -4768,6 +4776,8 @@ class AgentForegroundService : Service() {
                         svc = svc,
                         targetDisplayName = targetToOpen.displayTitle,
                         targetStableContactId = targetToOpen.stableContactId,
+                        readCurrentChat = !needsReconcile && targetToOpen.role == ContactVerificationRole.CUSTOMER &&
+                            VerifiedSendOcrPolicy.sameSession(targetToOpen, WeChatIsolationController.engine.getActiveVerifiedContact()),
                         checkStop = {
                             if (rpcDispatcher.isBusy() || AgentRuntime.devicePaused.value) "BUSY" else null
                         },
@@ -4777,6 +4787,7 @@ class AgentForegroundService : Service() {
                     }
                     AgentRuntime.log("AUTO_DUTY", "patrol_navigation ok=${nav.ok}")
                     autoEnteredFromPatrol = nav.ok
+                    notificationFrame = nav.frame?.takeIf { nav.ok && nav.readCurrentChat }
                     val retries = pendingOpenRetryCountByContact[sid] ?: 0
                     if (nav.ok || retries >= 2) {
                         pendingOpenRetryCountByContact.remove(sid)
@@ -4915,14 +4926,19 @@ class AgentForegroundService : Service() {
         // 4. Silent single-window OCR on current primary WeChat screen (both HomeList unread patrol & PrivateChat!)
         suspend fun capturePatrolWindow(window: Int): WeChatOcrChatNavigator.WindowOcrFrame? {
             if (window <= 0) return null
-            val scan = WeChatOcrChatNavigator.captureSilentPrimaryWindowOcr(
+            // Consume the just-read notification frame once, never on a later tick.
+            val current = notificationFrame
+            notificationFrame = null
+            val scan = current ?: WeChatOcrChatNavigator.captureSilentPrimaryWindowOcr(
                 svc, ocrTimeoutMs = PatrolRecovery.PATROL_OCR_MS,
+                recordReplyScreen = !needsReconcile,
             ) ?: return null
             return scan.takeIf {
                 PatrolRecovery.usableScan(
                     window, scan.windowId, WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId,
                     WeChatIsolationController.isBindingSnapshotStillCurrent(patrolSnapshot) &&
-                        (!autoEnteredForReconcile || sameRound()),
+                        (!autoEnteredForReconcile || sameRound()) &&
+                        (current == null || arrivalEpoch == WeChatIsolationController.currentSessionEpoch()),
                     AgentRuntime.devicePaused.value || rpcDispatcher.isBusy() || !svc.isDeviceInteractiveAndUnlocked() ||
                         operatorActionInFlight.get() || AgentRuntime.wsState.value != WsConnState.REGISTERED,
                 )
@@ -4970,6 +4986,8 @@ class AgentForegroundService : Service() {
         }
 
         if (screen is WeChatOcrChatNavigator.PrimaryScreenKind.HomeList) {
+            waitingForReplyIn = null
+            WeChatOcrChatNavigator.recentArrival = null
             nonHomeIdleSinceAtMs = 0L
             val serverTails = WeChatIsolationController.knownManagedContactTails()
             val allowClockAdvance = (System.currentTimeMillis() - lastRpcBusyAtMs) >= 35_000L
@@ -5431,6 +5449,8 @@ class AgentForegroundService : Service() {
 
             // Never promote passive history, including a common short reply, into a live cursor.
             if (richMediaHint.isEmpty() && trailingSelf && rawCandidates.isEmpty()) {
+                waitingForReplyIn = null
+                WeChatOcrChatNavigator.recentArrival = null
                 if (hasExplicitTrigger) AgentRuntime.log("AUTO_DUTY", "patrol_trailing_self verified=$confirmedTail")
                 if (confirmedTail) {
                     val selfTail = visibleBubbles.last().text.trim()
@@ -5472,7 +5492,9 @@ class AgentForegroundService : Service() {
                 val cur = System.currentTimeMillis()
                 if (idleAt <= 0L) {
                     nonHomeIdleSinceAtMs = cur
-                } else if (cur - idleAt >= 18_000L && !rpcDispatcher.isBusyOrRecentlyActive(5_500L) && !WeChatIsolationController.isPrepareFlowActive() && !svc.inspectImeVisibleForReconcile()) {
+                } else if (PatrolRecovery.idleExitDue(cur - idleAt, waitingForReply = false) &&
+                    stillCurrent() && !svc.inspectImeVisibleForReconcile()
+                ) {
                     nonHomeIdleSinceAtMs = 0L
                     WeChatIsolationController.engine.authorizePrepareWindowTransition(frame.windowId)
                     try {
@@ -5560,6 +5582,7 @@ class AgentForegroundService : Service() {
             if (hasExplicitTrigger) {
                 AgentRuntime.log("AUTO_DUTY", "patrol_candidates count=${candidates.size} bubbles=${visibleBubbles.size}")
             }
+            var freshLastAck = false
             var newlyDeliveredCount = 0
             for (cand in candidates) {
                 val occSuffix = if (cand.rightSelfAnchorKey.isNotEmpty()) {
@@ -5604,6 +5627,11 @@ class AgentForegroundService : Service() {
                 val accepted = ack != null && (ack.optBoolean("ok", false) || ack.optBoolean("accepted", false))
                 if (accepted) {
                     newlyDeliveredCount++
+                    freshLastAck = ack != null && ack.opt("deduplicated") == false &&
+                        ack.opt("auto_reply_allowed") == true && ack.opt("human_takeover") == false &&
+                        ack.opt("role") == "customer" && ack.opt("customer_ref") == "stable:$sid" &&
+                        ack.opt("subscription_id") == activeContact.subscriptionId &&
+                        ack.optInt("binding_version", -1) == activeContact.bindingVersion
                     synchronized(deliveredSet) {
                         deliveredSet.add(cand.normKey)
                         for (ek in extraNormKeysToMark) {
@@ -5676,12 +5704,20 @@ class AgentForegroundService : Service() {
                     "unc=${parsedBubbles.uncertainDetail} n=${visibleBubbles.size} " +
                     "end=${tail?.bounds?.getOrNull(3)}")
             }
-            val needMoreReconcileVisits = managedReconcileTracker.isActive() &&
+            val pendingRound = sameRound() && !hasReportedCleanSinceConnect.get()
+            val needMoreReconcileVisits = pendingRound && managedReconcileTracker.isActive() &&
                 !managedReconcileTracker.isComplete(expectedReconcileIds)
+            if (newlyDeliveredCount > 0) WeChatOcrChatNavigator.recentArrival = null
+            if (freshLastAck && !needsReconcile && !autoEnteredForReconcile && stillCurrent() &&
+                arrivalEpoch == WeChatIsolationController.currentSessionEpoch()
+            ) {
+                WeChatOcrChatNavigator.rememberArrival(frame, activeContact, arrivalEpoch,
+                    candidates.last().text, parsedBubbles.items.lastOrNull())
+            }
             val shouldReturnForClean = PatrolRecovery.mayReturnHome(
-                autoEnteredFromPatrol, !hasReportedCleanSinceConnect.get(), candidates.size, newlyDeliveredCount,
+                autoEnteredFromPatrol, pendingRound, candidates.size, newlyDeliveredCount,
             ) || (PatrolRecovery.mayReturnHomeAfterReconcile(
-                autoEnteredForReconcile, candidates.size, newlyDeliveredCount,
+                autoEnteredForReconcile, candidates.size, newlyDeliveredCount, pendingRound,
             ) && (newlyDeliveredCount == 0 || needMoreReconcileVisits))
             // Home clearance protects outbound replies. Never leave a verified chat before LIVE ACK.
             if (shouldReturnForClean && stillCurrent() && !svc.inspectImeVisibleForReconcile()) {
@@ -5697,14 +5733,18 @@ class AgentForegroundService : Service() {
                 lastObservedPrivateChatScreen = false
                 autoDutyWakeChannel.trySend(Unit)
             } else if (newlyDeliveredCount > 0) {
-                // Keep PrivateChat open during active back-and-forth so AI auto-reply sends in-place within seconds!
+                waitingForReplyIn = if (freshLastAck && !needsReconcile && !trailingSelf) sid to frame.windowId else null
+                AgentRuntime.log("AUTO_DUTY", "patrol_stay_in_chat ready=${WeChatOcrChatNavigator.recentArrival != null}")
                 nonHomeIdleSinceAtMs = System.currentTimeMillis()
             } else {
                 val idleAt = nonHomeIdleSinceAtMs
                 val cur = System.currentTimeMillis()
                 if (idleAt <= 0L) {
                     nonHomeIdleSinceAtMs = cur
-                } else if (cur - idleAt >= 18_000L && !rpcDispatcher.isBusyOrRecentlyActive(5_500L) && !WeChatIsolationController.isPrepareFlowActive() && !svc.inspectImeVisibleForReconcile()) {
+                } else if (PatrolRecovery.idleExitDue(cur - idleAt,
+                        waitingForReply = !needsReconcile && waitingForReplyIn == (sid to frame.windowId)) &&
+                    stillCurrent() && !svc.inspectImeVisibleForReconcile()
+                ) {
                     nonHomeIdleSinceAtMs = 0L
                     WeChatIsolationController.engine.authorizePrepareWindowTransition(frame.windowId)
                     try {
