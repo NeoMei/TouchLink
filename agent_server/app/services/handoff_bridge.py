@@ -146,8 +146,10 @@ async def _control(session, scope, cmd: Step, customer):
     sub = scope.sub
     # The workbench increments on request, then on successful return. TL increments at
     # take and at return. A manager cannot release a different handoff or a v14 takeover.
-    owner = digest([scope.grant.id, cmd.accountId, cmd.conversationId, cmd.handoffId, cmd.managerId,
-                    cmd.channel, cmd.operatorRef, cmd.relayBindingVersion, cmd.guard.epoch])
+    # Session epochs rotate on reconnect. _target checks the live inventory on
+    # each command, while the persisted owner pins the durable device credential.
+    owner = digest([scope.grant.id, _device(scope), cmd.accountId, cmd.legacyAccountId, cmd.conversationId,
+                    cmd.handoffId, cmd.managerId, cmd.channel, cmd.operatorRef, cmd.relayBindingVersion])
     expected = cmd.guard.takeoverVersion - int(take)
     if take and cmd.channel == "workspace" and cmd.channelTakeoverVersion is not None:
         # Never derive this prior version from a fresh read on the worker. It must

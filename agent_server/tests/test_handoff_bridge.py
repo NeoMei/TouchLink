@@ -11,7 +11,7 @@ from app.services.handoff_bridge import HandoffReceipt
 from app.services.superbots_events import EventStream
 from app.services.wechat_cs_channel import append_channel_event
 from test_dispatch import (
-    ROOT, SECRET, STABLE, ServiceSubscription, WeChatCsCustomer, WeChatCsOutboundMessage, answer, hash_secret,
+    ROOT, SECRET, STABLE, ServiceSubscription, WeChatCsCustomer, WeChatCsOutboundMessage, answer, bind, connect, contact, hash_secret,
     isolated_pg_url, live_pg_server, receive, select, settings, setup,
 )
 
@@ -27,7 +27,7 @@ async def checkpoint(c, auth, stream):
     assert ack.is_success
 
 
-async def fixture(db, c, auth, cmd):
+async def fixture(db, c, auth, cmd, *, duplicate_names=True):
     async with db.session_factory.begin() as s:
         sub = await s.get(ServiceSubscription, cmd["subscriptionId"], with_for_update=True)
         stream = await s.scalar(select(EventStream))
@@ -37,7 +37,8 @@ async def fixture(db, c, auth, cmd):
             operator_display_name="同名", operator_wechat_id="wxid_operator",
         )}
         customer = await s.scalar(select(WeChatCsCustomer).where(WeChatCsCustomer.subscription_id == sub.id))
-        customer.customer_name = "同名"
+        if duplicate_names:
+            customer.customer_name = "同名"
         other = WeChatCsCustomer(subscription_id=sub.id, user_id=sub.user_id, customer_name="同名",
                                  customer_key="wxid:wxid_other", stable_contact_id="wxid_other",
                                  stable_contact_verified=True, stable_contact_binding_version=sub.binding_version)
@@ -123,6 +124,33 @@ async def test_escalation_pins_original_channel_version_and_returns_only_to_same
             cust = await s.scalar(select(WeChatCsCustomer).where(WeChatCsCustomer.stable_contact_id == STABLE))
             assert not cust.human_takeover and cust.takeover_version == 3
             assert not (await s.scalar(select(WeChatCsOperatorMessage)))
+
+
+async def test_reverified_reconnect_keeps_original_manager_and_rejects_old_epoch(live_pg_server, monkeypatch):
+    monkeypatch.setattr(settings, "superbots_handoff_enabled", True)
+    async with setup(live_pg_server, monkeypatch) as (c, auth, ws, base, db, token):
+        _, take = await fixture(db, c, auth, base, duplicate_names=False)
+        assert (await post(c, auth, take)).json()["controller"] == "human"
+        await ws.close()
+        ws2 = await connect(live_pg_server, token)
+        try:
+            await contact(ws2)
+            async with db.session_factory.begin() as s:
+                sub = await s.get(ServiceSubscription, base["subscriptionId"], with_for_update=True)
+                sub.needs_unread_reconcile = False
+            await bind(c, auth, ws2, base)
+            epoch = base["delivery"]["epoch"]
+            assert epoch > take["guard"]["epoch"]
+            async with db.session_factory.begin() as s:
+                stream = await s.scalar(select(EventStream).where(EventStream.epoch == epoch))
+            await checkpoint(c, auth, stream.id)
+            release = {**take, "stepId": uuid4().hex, "direction": "return", "guard": {**take["guard"], "ownerRev": 5}}
+            assert (await post(c, auth, release)).json()["detail"] == "HANDOFF_STALE"
+            release["guard"]["epoch"] = epoch
+            assert (await post(c, auth, {**release, "managerId": "other"})).status_code == 409
+            assert (await post(c, auth, release)).json()["controller"] == "ai"
+        finally:
+            await ws2.close()
 
 
 async def test_release_blocked_by_pending_or_newer_question(live_pg_server, monkeypatch):
