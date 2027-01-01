@@ -29,6 +29,22 @@ class OwnerObservationTest {
     private val first = before.copy(uptime = 800, outgoing = listOf("same", "same"), draft = "")
     private val second = first.copy(uptime = 1100)
 
+    @Test fun interruptedFramesReleaseOnlyTheirProvisionalHold() {
+        val holds = OwnerHolds()
+        val interrupted = holds.begin("server")
+        assertTrue(holds.holds("server"))
+        holds.finish(interrupted)
+        assertFalse(holds.holds("server"))
+        val confirmed = holds.begin("server")
+        val rejected = holds.begin("server")
+        holds.finish(confirmed, "native")
+        holds.finish(rejected)
+        holds.acknowledge("other", "native")
+        assertTrue(holds.holds("server"))
+        holds.acknowledge("server", "native")
+        assertFalse(holds.holds("server"))
+    }
+
     @Test fun lostAckRetriesOnlyTheOriginalReport() = kotlinx.coroutines.runBlocking {
         val report = OwnerObservation.produce(before, 300, first, second, now)!!
         val attempts = mutableListOf<String>()

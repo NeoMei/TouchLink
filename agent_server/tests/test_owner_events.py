@@ -128,3 +128,74 @@ async def test_manual_evidence_and_original_echo(live_pg_server, monkeypatch):
             assert not (await resolve(c, auth, own))["proof"]["fresh"]
     finally:
         CAPS.remove(CAP)
+
+
+async def test_sqlite_session_queue_precedes_manual_validation(tmp_path, monkeypatch):
+    """Hold the real session queue until its first inbound has been committed."""
+    import socket
+    import httpx
+    import uvicorn
+    from app.main import create_app
+    from test_dispatch import (
+        _create_cs_instance, _create_device, _grant_superbots, _login_user,
+        bind, command, connect, options,
+    )
+    monkeypatch.setattr(settings, "superbots_owner_events", True)
+    monkeypatch.setattr(settings, "superbots_login_verification", True)
+    monkeypatch.setattr(options, "superbots_ordered_events", True)
+    app = create_app(database_url="sqlite+aiosqlite:///" + str(tmp_path / "owner.db"),
+                     redis_url="", bootstrap_demo=True, start_background_loops=False)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        host = f"127.0.0.1:{sock.getsockname()[1]}"
+        service = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
+        task = asyncio.create_task(service.serve(sockets=[sock]))
+        release = asyncio.Event()
+        try:
+            async with asyncio.timeout(15):
+                while not service.started:
+                    if task.done():
+                        await task
+                        raise AssertionError("loopback start failed")
+                    await asyncio.sleep(.01)
+            async with httpx.AsyncClient(base_url="http://" + host, trust_env=False) as c:
+                db, hub = app.state.db, app.state.ws_hub
+                user, uid = await _login_user(c, "owner_queue")
+                token = await _create_device(db, "phone", owner_user_id=uid)
+                sid = (await _create_cs_instance(c, user, wechat_id=LOGIN, bound_device_id="phone"))["id"]
+                auth = {"Authorization": "Bearer " + await _grant_superbots(c, user, sid)}
+                ws = await connect({"ws_url": "ws://" + host + "/ws/v1/device"}, token, caps=[*CAPS, CAP])
+                try:
+                    cv = await contact(ws)
+                    cmd = command(sid, cv["binding_version"])
+                    await bind(c, auth, ws, cmd)
+                    cv = await contact(ws)
+                    session = hub.get_session("phone")
+                    started = asyncio.Event()
+
+                    async def first_inbound():
+                        started.set()
+                        await release.wait()
+                        await source(db, cmd)
+                    assert hub.enqueue_session_job("phone", session, first_inbound)
+                    await asyncio.wait_for(started.wait(), 3)
+                    report = dict(contact=cv["contact_verification_id"], stable=STABLE, subscriptionId=sid,
+                                  bindingVersion=cmd["bindingVersion"], loginDigest=hash_secret(LOGIN), text="synthetic",
+                                  basis="touch_send_new_right_bubble", nativeRef=uuid4().hex,
+                                  occurredMs=int(time.time()*1000)+2000)
+                    pending = asyncio.create_task(rpc(ws, "event.push", type=EVENT, payload=report))
+                    async with asyncio.timeout(3):
+                        while session.event_queue.empty() and not pending.done():
+                            await asyncio.sleep(.01)
+                    assert not pending.done()
+                    release.set()
+                    first = await pending
+                    assert first["ok"] and first["takeoverVersion"] == 1
+                    assert (await rpc(ws, "event.push", type=EVENT, payload=report))["seq"] == first["seq"]
+                finally:
+                    release.set()
+                    await ws.close()
+        finally:
+            release.set()
+            service.should_exit = True
+            await task

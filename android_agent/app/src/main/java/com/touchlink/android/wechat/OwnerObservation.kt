@@ -68,3 +68,23 @@ internal object OwnerObservation {
             .put("basis", "touch_send_new_right_bubble")
     }
 }
+
+/** A provisional frame check must finish even when it never yields a report.
+ * Only a confirmed report survives its frame check and requires a matching ACK. */
+internal class OwnerHolds {
+    private val pending = java.util.concurrent.ConcurrentHashMap<String, String>()
+    fun holds(contact: String) = contact.isNotBlank() && pending.containsValue(contact)
+
+    fun begin(contact: String): String =
+        UUID.randomUUID().toString().also { pending[it] = contact }
+
+    fun finish(attempt: String, native: String? = null) {
+        val contact = pending[attempt] ?: return
+        if (native != null) pending[native] = contact
+        pending.remove(attempt, contact)
+    }
+
+    fun acknowledge(contact: String, native: String) {
+        pending.remove(native, contact)
+    }
+}

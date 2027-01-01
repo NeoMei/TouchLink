@@ -384,11 +384,12 @@ async def device_ws_endpoint(
                         break
                     evt = DeviceEventPush.model_validate(params)
                     if evt.type == owner_events.EVENT:
-                        outcome = await owner_events.manual(db, ws_hub, session_obj, device_id, evt.payload)
-                        if req_id and not await ws_hub.send_session_raw(
-                            session_obj, {"jsonrpc": "2.0", "id": req_id, "result": outcome},
+                        # Never overtake an earlier WECHAT_CHAT_LIVE on this connection.
+                        if not _enqueue_rpc_event(
+                            ws_hub=ws_hub, dispatcher=dispatcher, device_id=device_id, session_obj=session_obj,
+                            req_id=req_id, event_type=evt.type, payload=evt.payload, owner_db=db,
                         ):
-                            break
+                            await _safe_send_error(ws_hub, session_obj, req_id, -32010, "Session disconnected")
                     elif evt.type == "WECHAT_CHAT_LIVE":
                         if not _enqueue_live_chat_event(
                             ws_hub=ws_hub,
@@ -536,6 +537,7 @@ def _enqueue_rpc_event(
     event_type: str,
     payload: dict[str, Any],
     enqueue_fn=None,
+    owner_db=None,
 ) -> bool:
     async def _send_res(res_payload: dict[str, Any]) -> None:
         if req_id and not session_obj.closed and ws_hub.get_session(device_id) is session_obj:
@@ -552,7 +554,10 @@ def _enqueue_rpc_event(
         if session_obj.closed or ws_hub.get_session(device_id) is not session_obj:
             return
         try:
-            evt_res = await dispatcher.handle_device_event(device_id, event_type, payload)
+            if owner_db is not None and event_type == owner_events.EVENT:
+                evt_res = await owner_events.manual(owner_db, ws_hub, session_obj, device_id, payload)
+            else:
+                evt_res = await dispatcher.handle_device_event(device_id, event_type, payload)
             await _send_res(evt_res if isinstance(evt_res, dict) else {"ok": True})
         except Exception as exc:
             logger.warning(

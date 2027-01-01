@@ -15,6 +15,7 @@ from app.db.models import (
     DispatchReceipt, WeChatCsChannelGrant, WeChatCsCustomer, WeChatCsInboundEvent, utcnow,
 )
 from app.services.superbots_events import _capture, _ref, lock_source, lock_stream
+from app.services.wechat_cs_superbots import _as_utc
 from app.services.wechat_cs_channel import (
     append_channel_event, cancel_pending_outbound_for_customer, is_simulated_device,
 )
@@ -111,7 +112,7 @@ async def manual(db, hub, peer, device_id, payload):
                     or cv.get("verified_wechat_id") != sub.wechat_id or cv.get("wechat_clone_slot") != "primary"
                     or not hub.get_wechat_login_verification(device_id, sub.id, binding_version=sub.binding_version,
                                                             wechat_id=sub.wechat_id, clone_slot="primary")
-                    or not -5 <= (utcnow() - occurred).total_seconds() <= 30 or occurred < stream.opened_at):
+                    or not -5 <= (utcnow() - occurred).total_seconds() <= 30 or occurred < _as_utc(stream.opened_at)):
                 return denied
             rows = (await session.scalars(select(WeChatCsCustomer).where(
                 WeChatCsCustomer.subscription_id == sub.id, WeChatCsCustomer.user_id == source.grant.user_id,
@@ -130,7 +131,7 @@ async def manual(db, hub, peer, device_id, payload):
             ))
             if existing:
                 if (existing.customer_id == customer.id and existing.meta_json.get("owner_stream") == stream.id
-                        and existing.content_text == m.text and existing.occurred_at == occurred
+                        and existing.content_text == m.text and _as_utc(existing.occurred_at) == occurred
                         and existing.meta_json.get("source_proof") == "verified_manual_outbound"):
                     return {"ok": True, "seq": existing.seq}
                 return denied
