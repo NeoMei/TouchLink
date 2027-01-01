@@ -13,6 +13,23 @@ class InPlaceReplyTest {
     private val digest = VerifiedOperatorCommand.digest(text)
     private val proof = InPlaceReply(contact, 4L, 10_000L, digest, "pixels")
 
+    @Test fun vaultRecordRequiresAnActiveContactInTheFocusedWindow() {
+        val stored = contact.copy(windowId = -1)
+        fun canRead(active: VerifiedContactSession?, focused: Int? = 101) =
+            InPlaceReply.canReadOpenContact(stored, active, focused)
+        assertTrue(canRead(contact))
+        assertFalse(canRead(null))
+        assertFalse(canRead(stored))
+        assertFalse(canRead(contact, null))
+        assertFalse(canRead(contact, 102))
+        assertFalse(canRead(contact.copy(primaryWechatId = "other")))
+        assertFalse(canRead(contact.copy(stableContactId = "other")))
+        assertFalse(canRead(contact.copy(androidUserId = 999)))
+        assertFalse(canRead(contact.copy(bindingVersion = 4)))
+        assertFalse(canRead(contact.copy(role = ContactVerificationRole.MANAGER)))
+        assertFalse(canRead(contact.copy(serverVerificationId = "other")))
+    }
+
     @Test fun onlyFreshConfirmedAutoReplyBatchesRequestTheNewTail() {
         val ack = org.json.JSONObject().apply {
             put("ok", true); put("accepted", true); put("deduplicated", false)

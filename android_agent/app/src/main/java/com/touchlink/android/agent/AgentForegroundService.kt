@@ -77,7 +77,6 @@ import com.touchlink.android.wechat.WECHAT_PACKAGE
 import android.provider.Settings
 import com.touchlink.android.wechat.PatrolRecovery
 import com.touchlink.android.wechat.InPlaceReply
-import com.touchlink.android.wechat.VerifiedSendOcrPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -4777,8 +4776,10 @@ class AgentForegroundService : Service() {
                         svc = svc,
                         targetDisplayName = targetToOpen.displayTitle,
                         targetStableContactId = targetToOpen.stableContactId,
-                        readCurrentChat = !needsReconcile && targetToOpen.role == ContactVerificationRole.CUSTOMER &&
-                            VerifiedSendOcrPolicy.sameSession(targetToOpen, WeChatIsolationController.engine.getActiveVerifiedContact()),
+                        readCurrentChat = !needsReconcile && InPlaceReply.canReadOpenContact(
+                            targetToOpen, WeChatIsolationController.engine.getActiveVerifiedContact(),
+                            soleMeta?.first?.windowId,
+                        ),
                         checkStop = {
                             if (rpcDispatcher.isBusy() || AgentRuntime.devicePaused.value) "BUSY" else null
                         },

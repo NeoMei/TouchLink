@@ -27,6 +27,17 @@ internal class InPlaceReply(
     fun unchanged(digest: String?) = screenDigest.isNotBlank() && screenDigest == digest
 
     companion object {
+        // A vault record deliberately has no live window. Only an already
+        // active session observed in the focused window permits a single read.
+        fun canReadOpenContact(
+            stored: VerifiedContactSession, active: VerifiedContactSession?, focusedId: Int?,
+        ): Boolean = active != null && focusedId != null && focusedId > 0 && active.windowId == focusedId &&
+            stored.role == ContactVerificationRole.CUSTOMER && stored.displayTitle == active.displayTitle &&
+            stored.cloneSlot == "primary" && active.cloneSlot == "primary" &&
+            stored.androidUserId == 0 && active.androidUserId == 0 &&
+            (stored.windowId == -1 || stored.windowId == focusedId) &&
+            VerifiedSendOcrPolicy.sameSession(stored.copy(windowId = focusedId), active)
+
         fun isFreshCustomerAck(ack: JSONObject?, contact: VerifiedContactSession): Boolean =
             ack != null && ack.opt("ok") == true && ack.opt("accepted") == true &&
                 ack.opt("deduplicated") == false && ack.opt("auto_reply_allowed") == true &&
