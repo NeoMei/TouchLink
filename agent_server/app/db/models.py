@@ -64,6 +64,14 @@ class AppGroup(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class PendingPhone(Base):
+    """Short-lived installation receipt. Not a Device; never eligible for WS, jobs or leases."""
+    __tablename__ = "pending_phones"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class Device(Base):
     __tablename__ = "devices"
 

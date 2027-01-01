@@ -2,20 +2,21 @@ from __future__ import annotations
 
 import secrets
 import time
+from datetime import timedelta
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.auth import get_current_user, get_db_session
 from app.core.security import create_session_token, generate_token, hash_secret
-from app.db.models import Device, Tenant, User, resolve_device_type
+from app.db.models import Device, PendingPhone, Tenant, User, resolve_device_type, utcnow
 from app.services.unihub_client import (
     UniHubClient,
     UniHubError,
@@ -113,11 +114,51 @@ async def _upsert_unihub_user(
     return user
 
 
+class PhoneEnrollmentRequest(BaseModel, extra="forbid"):
+    # A per-install random value generated locally. It never appears in a printed code or URL.
+    installation_key: str = Field(pattern=r"^[a-f0-9]{64}$", repr=False)
+
+
+def _enrollment_id(key: str) -> str:
+    return "tl-qr-" + hash_secret("touchlink-installation:" + key)[:32]
+
+
+@router.post("/phone-enrollment")
+async def enroll_phone(
+    req: PhoneEnrollmentRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+):
+    from app.services.wechat_cs_superbots import enforce_rate_limit, extract_client_ip
+
+    enforce_rate_limit(request, scope="phone_enroll", subject=extract_client_ip(request), limit=30)
+    enforce_rate_limit(request, scope="phone_enroll_total", subject="all", limit=600)
+    device_id = _enrollment_id(req.installation_key)
+    now = utcnow()
+    # Keep anonymous installations outside the scheduler. No MAC address or Wi-Fi data is needed.
+    await session.execute(delete(PendingPhone).where(PendingPhone.expires_at <= now))
+    if await session.get(Device, device_id) is not None:
+        await session.commit()
+        return {"device_id": device_id, "state": "registered", "online": request.app.state.ws_hub.is_connected(device_id)}
+    if await session.get(PendingPhone, device_id) is None:
+        session.add(PendingPhone(id=device_id, expires_at=now + timedelta(days=1)))
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            if await session.get(PendingPhone, device_id) is None:
+                raise HTTPException(status_code=409, detail="请重新确认手机注册") from None
+    else:
+        await session.commit()
+    return {"device_id": device_id, "state": "pending_owner", "online": False}
+
+
 async def _ensure_user_device(
     session: AsyncSession,
     *,
     user: User,
     preferred_device_id: str = "",
+    installation_key: str = "",
     model_name: str = "",
     pool_name: str = "standard",
 ) -> dict[str, Any]:
@@ -126,6 +167,9 @@ async def _ensure_user_device(
     preferred_id = preferred_device_id.strip()
     if len(preferred_id) > 64:
         raise HTTPException(status_code=422, detail="Device ID exceeds 64 characters")
+    enrolled = preferred_id.startswith("tl-qr-")
+    if enrolled and (not installation_key or _enrollment_id(installation_key) != preferred_id):
+        raise HTTPException(status_code=403, detail="请使用登记时的手机确认归属")
     preferred_taken_by_other = False
     if preferred_id:
         candidate = await session.get(Device, preferred_id)
@@ -134,11 +178,22 @@ async def _ensure_user_device(
             # already allocated. Only reuse a device belonging to this account.
             if candidate.owner_user_id == user.id:
                 dev = candidate
+            elif enrolled:
+                raise HTTPException(status_code=409, detail="这台手机已有归属，请使用原账号登录")
             else:
                 preferred_taken_by_other = True
+        elif enrolled:
+            # Consume this receipt in the same transaction as creating the owned phone.
+            result = await session.execute(delete(PendingPhone).where(
+                PendingPhone.id == preferred_id, PendingPhone.expires_at > utcnow(),
+            ))
+            if result.rowcount != 1:
+                raise HTTPException(status_code=409, detail="登记已过期或已确认，请刷新后重试")
     if dev is None and (not preferred_id or preferred_taken_by_other):
         res = await session.execute(
-            select(Device).where(Device.owner_user_id == user.id).order_by(Device.created_at.asc()).limit(1)
+            select(Device)
+            .where(Device.owner_user_id == user.id, ~Device.id.startswith("tl-qr-"))
+            .order_by(Device.created_at.asc()).limit(1)
         )
         dev = res.scalar_one_or_none()
 
@@ -160,7 +215,8 @@ async def _ensure_user_device(
                         id=dev_id,
                         tenant_id=None,
                         owner_user_id=user.id,
-                        pool_name=pool_name or "standard",
+                        pool_name="standard" if enrolled else pool_name or "standard",
+                        device_type="phone" if enrolled else "",
                         token_hash=hash_secret(fresh_token),
                         model_name=model_name,
                         status="offline",
@@ -169,6 +225,8 @@ async def _ensure_user_device(
                     await session.flush()
                 break
             except IntegrityError:
+                if enrolled:
+                    raise HTTPException(status_code=409, detail="设备归属已更新，请重新登录") from None
                 if attempt == 2 or await session.get(Device, dev_id) is None:
                     raise
                 dev_id = f"tl-{user.id[-8:]}-{secrets.token_hex(4)}"
@@ -304,6 +362,7 @@ async def unihub_web_callback(
 
 
 class UniHubDeviceExchangeRequest(BaseModel):
+    installation_key: str = Field(default="", pattern=r"^([a-f0-9]{64})?$", repr=False)
     unihub_access_token: str = Field(..., min_length=8)
     device_id: str = ""
     model_name: str = ""
@@ -345,6 +404,7 @@ async def exchange_unihub_device_token(
             session,
             user=user,
             preferred_device_id=req.device_id,
+            installation_key=req.installation_key,
             model_name=req.model_name,
             pool_name=req.pool_name,
         )
