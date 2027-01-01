@@ -224,6 +224,8 @@ async def test_notice_cutover_fence_survives_pause_and_disabled_switch(live_pg_s
         async def blocked(**kw):
             response = await post(c, auth, {**notice, **kw}, "notices")
             assert response.status_code == 409 and response.json()["detail"] == "CUTOVER_BLOCKED"
+            control = await post(c, auth, {**step, **kw})
+            assert control.status_code == 409 and control.json()["detail"] == "CUTOVER_BLOCKED"
 
         await blocked()
         draining = await switch(c, auth, "draining", await get(c, auth))

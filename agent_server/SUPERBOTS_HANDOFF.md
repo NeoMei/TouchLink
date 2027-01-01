@@ -10,10 +10,12 @@
 
 ## 工作进程
 
+启用 B35 或已登记的账号，控制和通知均须携带预约时固定的 `executionEpoch`，与 B04 共用按账号放行和回退检查。暂停或只起草期间仅核查原单。
+
 1. 由 SB 在原授权事务中读取 `readHandoffStep`，保留七字段 `guard` 与原始 `stepId`、`handoffId`、`managerId` 和 `channel`。仅 `lookupOnly=false` 可首次提交。`deviceId` 对应绑定的设备 ID。追加 TL 经理 `operatorRef`、`relayBindingVersion` 和同一快照的 `channelSeq`（`conversations.channel_inbound_seq`，与逻辑 `lastInboundSeq` 分开）。
 2. `take` 使用 SB 请求转交后递增的 `takeoverVersion`。工作台替补多次升级时，额外传 `channelTakeoverVersion`，取首次转交前固定的 TL 版本。禁止读取最新版本后改写旧指令。`return` 要求同一个接管人、同一接管单、无未决外发且有序流已连续确认。TL 交还后再次递增版本。
 3. 核对 `stepId` 及 `contextDigest`，将原始步骤、`controller` 和 `proofRef` 提交给 `recordHandoffEvidence`。SB 再次检查问题、控制权和追问水位。控制单只改变接管状态，不授予新的出站权限。
-4. 经理通知使用独立 `noticeId`，从上述请求移除 `stepId`、`direction`、`lookupOnly` 和 `channelTakeoverVersion`，仅 `channel=operator`。已启用 B35 或已登记的账号还须携带预约时固定的 `executionEpoch`，与 B04 共用按账号放行和回退检查。暂停或只起草期间仅核查旧通知。SB 先用 `recordHandoffNotice` 将通知从 queued 置为 submitted。TL 仅可向已核验的原经理发送固定通用提醒，禁止传正文和客户身份信息作为通知内容。核对通知原单及摘要后回写 `state`、`proofRef`。未知状态只查单，失败不改变接管结果。替补仅使用工作台队列。
+4. 经理通知使用独立 `noticeId`，从上述请求移除 `stepId`、`direction`、`lookupOnly` 和 `channelTakeoverVersion`，仅 `channel=operator`。SB 先用 `recordHandoffNotice` 将通知从 queued 置为 submitted。TL 仅可向已核验的原经理发送固定通用提醒，禁止传正文和客户身份信息作为通知内容。核对通知原单及摘要后回写 `state`、`proofRef`。未知状态只查单，失败不改变接管结果。替补仅使用工作台队列。
 
 ## 隔离验证与停用
 

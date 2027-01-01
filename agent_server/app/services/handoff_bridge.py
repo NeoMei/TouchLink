@@ -47,6 +47,8 @@ class Target(BaseModel):
     guard: Guard
     # Private adapter supplies the current TL watermark and verified operator binding.
     # The workbench's logical lastInboundSeq is not a TL sequence number.
+    # A registered cutover requires the original epoch, including after rollback.
+    executionEpoch: VERSION | None = None
     channelSeq: VERSION
     operatorRef: REF
     relayBindingVersion: VERSION
@@ -62,8 +64,6 @@ class Step(Target):
 
 
 class Notice(Target):
-    # A registered cutover requires the original epoch, including after rollback.
-    executionEpoch: VERSION | None = None
     noticeId: REF
     channel: Literal["operator"]
 
@@ -112,8 +112,7 @@ async def lookup(db, token, kind, key):
 async def _target(session, scope, hub, cmd):
     source = await lock_source(session, hub, scope.grant.token_hash)
     stream = await lock_stream(session, source, source.stream_id())
-    if isinstance(cmd, Notice):
-        await check_dispatch(session, hub, scope, stream, cmd.executionEpoch)
+    await check_dispatch(session, hub, scope, stream, cmd.executionEpoch)
     sub, dev, g = scope.sub, scope.dev, cmd.guard
     peer = hub.get_session(dev.id)
     if (not peer or peer.paused or peer.login_cancel_params or not peer.reception.get("login_capable")
