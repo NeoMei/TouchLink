@@ -3978,14 +3978,9 @@ class AgentForegroundService : Service() {
     private val pendingOpenContactQueue = LinkedHashMap<String, com.touchlink.android.wechat.VerifiedContactSession>()
     private val pendingOpenRetryCountByContact = ConcurrentHashMap<String, Int>()
     private val lastCustomerTailAnchor = ConcurrentHashMap<String, String>()
-    @Volatile
-    private var lastObservedHomeTopUnread: Int? = null
+    private val homeUnreadJumps = WeChatOcrChatNavigator.HomeUnreadJumps()
     @Volatile
     private var lastHomeFoldCollapseAtMs: Long = 0L
-    @Volatile
-    private var lastHomeUnreadJumpAtMs: Long = 0L
-    @Volatile
-    private var homeUnreadJumpHopsRemaining: Int = 0
     private var expandedByPatrolWindow: Int? = null
     private var pinnedExpansionAttempted = false
     private var pinnedScanSwipesRemaining = 0
@@ -4624,8 +4619,7 @@ class AgentForegroundService : Service() {
             WeChatOcrChatNavigator.recentArrival = null
             hasReportedCleanSinceConnect.set(false)
             managedReconcileTracker.reset()
-            lastObservedHomeTopUnread = null
-            homeUnreadJumpHopsRemaining = 0
+            homeUnreadJumps.reset()
             pinnedExpansionAttempted = false
             lastHomeCleanReportAtMs = 0L
             return
@@ -5101,7 +5095,7 @@ class AgentForegroundService : Service() {
                 WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId != frame.windowId
             ) return
             if (hit != null) {
-                homeUnreadJumpHopsRemaining = 0
+                homeUnreadJumps.cancel()
                 if (sameRound() && hit.contact.stableContactId in expectedReconcileIds) {
                     managedReconcileTracker.beginVisit(hit.contact.stableContactId)
                     managedReconcileTracker.resetAttemptsForContact(hit.contact.stableContactId)
@@ -5151,13 +5145,8 @@ class AgentForegroundService : Service() {
                 ) return
                 val patrolNow = System.currentTimeMillis()
                 val topUnread = WeChatOcrChatNavigator.parseTopWeChatUnreadCount(frame.blocks)
-                val prevTopUnread = lastObservedHomeTopUnread
-                if (topUnread != null) {
-                    lastObservedHomeTopUnread = topUnread
-                    homeUnreadJumpHopsRemaining = WeChatOcrChatNavigator.unreadJumpBudget(
-                        prevTopUnread, topUnread, homeUnreadJumpHopsRemaining,
-                    )
-                    if (topUnread == 0 || topUnread != prevTopUnread) pinnedExpansionAttempted = false
+                if (topUnread != null && homeUnreadJumps.observe(frame.windowId, topUnread)) {
+                    pinnedExpansionAttempted = false
                 }
                 if (!rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
                     // Scan the expanded list on a fresh frame before restoring it. If a contact
@@ -5167,7 +5156,6 @@ class AgentForegroundService : Service() {
                     val restore = expandedByPatrolWindow == frame.windowId
                     val expandedFoldBounds = if (restore) WeChatOcrChatNavigator.pinnedControl(frame.blocks, expand = false)
                         else WeChatOcrChatNavigator.findExpandedPinnedFoldRow(frame.blocks)
-                    val unreadTab = WeChatOcrChatNavigator.homeUnreadTab(frame.blocks)
                     when {
                         collapsed != null && (topUnread ?: 0) > 0 && !pinnedExpansionAttempted -> {
                             if (svc.dispatchNormTap((collapsed[0] + collapsed[2]) / 2, (collapsed[1] + collapsed[3]) / 2, durationMs = 75L)) {
@@ -5198,20 +5186,17 @@ class AgentForegroundService : Service() {
                             // Yield to normal unread navigation on the next fresh frame.
                             expandedByPatrolWindow = null
                         }
-                        // 2. When unread count increased and no visible row matched, double-tap bottom-left 微信(N)
-                        // to cycle WeChat natively to the next off-screen unread row (never opens unrelated chats).
-                        unreadTab != null && homeUnreadJumpHopsRemaining > 0 && patrolNow - lastHomeUnreadJumpAtMs >= 4_000L -> {
-                            homeUnreadJumpHopsRemaining--
-                            lastHomeUnreadJumpAtMs = patrolNow
-                            AgentRuntime.log("AUTO_DUTY", "顶部未读上涨且当前屏无匹配联系人，双击微信页签跳下一条未读(剩余=$homeUnreadJumpHopsRemaining)")
-                            val tabX = (unreadTab.boundsNorm[0] + unreadTab.boundsNorm[2]) / 2
-                            val tabY = (unreadTab.boundsNorm[1] + unreadTab.boundsNorm[3]) / 2
-                            if (!svc.dispatchNormTap(tabX, tabY, durationMs = 60L)) return
+                        else -> {
+                            val target = homeUnreadJumps.takeTarget(frame, android.os.SystemClock.elapsedRealtime()) ?: return
+                            val x = (target.boundsNorm[0] + target.boundsNorm[2]) / 2
+                            val y = (target.boundsNorm[1] + target.boundsNorm[3]) / 2
+                            AgentRuntime.log("AUTO_DUTY", if (y < 120) "patrol_home_recent" else "patrol_home_next_unread")
+                            if (!svc.dispatchNormTap(x, y, durationMs = 60L)) return
                             delay(120L)
                             if (AgentRuntime.devicePaused.value || rpcDispatcher.isBusy() || WeChatIsolationController.isPrepareFlowActive() ||
                                 WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId != frame.windowId
                             ) return
-                            svc.dispatchNormTap(tabX, tabY, durationMs = 60L)
+                            svc.dispatchNormTap(x, y, durationMs = 60L)
                             lastPrivateChatAutoOcrAtMs = 0L
                         }
                     }

@@ -65,6 +65,83 @@ class WeChatOcrChatNavigatorTest {
     }
 
 
+    private fun oldList(title: String = "微信（3）") = frameOf(
+        blk(title, 440, 66, 560, 94),
+        blk("服务通知", 180, 122, 352, 148),
+        blk("22:38", 840, 120, 939, 145),
+        blk("微信", 92, 951, 159, 977), blk("通讯录", 325, 951, 418, 977),
+        blk("发现", 594, 951, 654, 977), blk("我", 856, 951, 891, 977),
+    ).copy(activity = "com.tencent.mm.ui.LauncherUI")
+
+    @Test fun offscreenUnreadChecksRecentRowsBeforeCyclingAndReturnsAtEnd() {
+        val f = oldList()
+        val jumps = WeChatOcrChatNavigator.HomeUnreadJumps()
+        fun step(ms: Long): String? {
+            jumps.observe(f.windowId, 3)
+            return jumps.takeTarget(f, ms)?.text
+        }
+        assertEquals("微信（3）", step(10_000))
+        assertEquals(null, step(10_500))
+        repeat(4) { assertEquals("微信", step(14_000L + it * 4000)) }
+        assertEquals("微信（3）", step(30_000))
+        assertEquals(null, step(35_000))
+        assertEquals(null, step(100_000))
+        jumps.observe(f.windowId, 4)
+        assertEquals("微信(4)", jumps.takeTarget(oldList("微信(4)"), 101_000)?.text)
+        jumps.cancel()
+        assertEquals(null, jumps.takeTarget(f, 106_000))
+    }
+
+    @Test fun recentRowsTitleRejectsUncertainOrNonHomeTargets() {
+        val f = oldList()
+        val b = f.blocks
+        val nav = WeChatOcrChatNavigator
+        fun title(rows: List<OcrLineBlock>) = nav.recentRowsTitle(f.copy(blocks = rows))
+        assertEquals(b.first(), title(b))
+        val split = listOf(blk("微信", 410, 66, 495, 94), blk("（3）", 497, 66, 566, 94)) + b.drop(1)
+        assertEquals(3, nav.parseTopWeChatUnreadCount(split))
+        assertEquals(split.first(), title(split))
+        assertEquals(null, title(b + b.first()))
+        assertEquals(null, title(b + blk("16个置顶聊天", 146, 175, 430, 204)))
+        assertEquals(null, title(b.take(5) + b.first().copy(text = "最近使用的小程序")))
+        assertEquals(null, title(b.filterNot { it.text == "微信" }))
+        assertEquals(null, title(b + blk("朋友圈", 340, 300, 450, 328)))
+        assertEquals(null, nav.recentRowsTitle(f.copy(osWindowUserMatchPrimary = false)))
+        assertEquals(null, nav.recentRowsTitle(f.copy(activity = "com.tencent.mm.plugin.fts.ui.FTSMainUI")))
+        for (bad in listOf(
+            b.first().copy(confidence = .2f),
+            b.first().copy(secondaryText = "联系人", secondaryConfidence = .99f),
+            b.first().copy(hasBubbleContainerProof = true),
+            blk("微信(3)", 10, 60, 126, 86), blk("微信(3)", 429, 113, 561, 144),
+            blk("微信(3)", 438, 0, 566, 24), blk("微信消息", 440, 66, 560, 92),
+        )) assertEquals(null, title(listOf(bad) + b.drop(1)))
+    }
+
+    @Test fun alreadyRecentListKeepsNativeUnreadNavigationBounded() {
+        val f = oldList()
+        val anchored = f.copy(blocks = f.blocks + blk("16个置顶聊天", 146, 175, 430, 204))
+        val jumps = WeChatOcrChatNavigator.HomeUnreadJumps()
+        jumps.observe(f.windowId, 3)
+        repeat(4) { assertEquals("微信", jumps.takeTarget(anchored, 10_000L + it * 4_000)?.text) }
+        assertEquals(null, jumps.takeTarget(anchored, 30_000))
+        jumps.reset()
+        jumps.observe(f.windowId, 3)
+        assertEquals("微信（3）", jumps.takeTarget(f, 35_000)?.text)
+    }
+
+    @Test fun jumpNeverCarriesOverToAnotherWindowOrAnEmptyUnreadList() {
+        val f = oldList()
+        val jumps = WeChatOcrChatNavigator.HomeUnreadJumps()
+        jumps.observe(f.windowId, 3)
+        assertEquals(null, jumps.takeTarget(f.copy(windowId = 77), 12_000))
+        jumps.observe(f.windowId, 0)
+        assertEquals(null, jumps.takeTarget(oldList("微信"), 18_000))
+        jumps.observe(f.windowId, 3)
+        jumps.cancel()
+        jumps.observe(f.windowId, 3)
+        assertEquals(null, jumps.takeTarget(f, 25_000))
+    }
+
     private fun blk(text: String, left: Int, top: Int, right: Int, bottom: Int): OcrLineBlock {
         return OcrLineBlock(
             text = text,
