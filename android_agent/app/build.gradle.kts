@@ -22,7 +22,20 @@ val requestedAbiFilters = providers.gradleProperty("touchlink.abiFilters")
     ?.filter { it.isNotEmpty() }
     .orEmpty()
 
+// Only the opt-in, locally scoped test build contains the social runner or its target.
+val socialTestDir = providers.gradleProperty("touchlink.socialTestDir").orNull?.let { file(it) }
+if (socialTestDir != null) {
+    require(socialTestDir.listFiles()?.singleOrNull()?.let {
+        it.name == "social-test.json" && it.isFile && it.length() in 1..2048
+    } == true) { "Use a separate directory containing only social-test.json" }
+}
+
 android {
+    sourceSets.getByName("main") {
+        java.srcDir(if (socialTestDir == null) "src/noSocialTest/java" else "src/socialTest/java")
+        if (socialTestDir != null) assets.srcDir(socialTestDir)
+    }
+    if (socialTestDir != null) sourceSets.getByName("test").java.srcDir("src/socialCheck/java")
     namespace = "com.touchlink.android"
     compileSdk = 35
 
@@ -57,6 +70,7 @@ android {
     }
 
     buildTypes {
+        if (socialTestDir != null) configureEach { versionNameSuffix = "-social" }
         release {
             isMinifyEnabled = false
         }

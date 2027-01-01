@@ -3092,6 +3092,7 @@ object WeChatIsolationController {
             return
         }
         val payload = res.eventPayload ?: return
+        SocialTrial.posted(signal)
         eventForwarder?.invoke("NOTIFICATION_RECEIVED", payload)
         primaryNotificationWakeListener?.invoke(signal)
     }
