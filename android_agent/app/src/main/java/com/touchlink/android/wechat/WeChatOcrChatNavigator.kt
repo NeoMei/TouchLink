@@ -125,6 +125,14 @@ internal object WeChatOcrChatNavigator {
         return single to metas
     }
 
+    // A launched chat has no live contact at navigation start. Require a second,
+    // independent primary window capture even when its OCR can be reused.
+    internal fun canReuseNotificationRead(
+        prior: WindowOcrFrame, window: Int, now: Long, newDigest: String?,
+    ): Boolean = window > 0 && window == prior.windowId && prior.osWindowUserMatchPrimary != false &&
+        prior.readAtElapsed > 0L && now - prior.readAtElapsed in 0L..PatrolRecovery.PATROL_OCR_MS &&
+        !newDigest.isNullOrBlank() && prior.replyScreenDigest == newDigest
+
     suspend fun captureSilentPrimaryWindowOcr(
         svc: AgentAccessibilityService,
         recheckMeId: Boolean = false,
@@ -133,6 +141,7 @@ internal object WeChatOcrChatNavigator {
         contrastConflictRecheck: Boolean = !recheckMeId,
         recordReplyScreen: Boolean = false,
         compareArrival: InPlaceReply? = null,
+        compareNotification: WindowOcrFrame? = null,
     ): WindowOcrFrame? {
         if (!canUseSilentWindowOcr(svc)) return null
         val (single, metas) = findSolePrimaryWeChatMeta(svc) ?: return null
@@ -181,6 +190,17 @@ internal object WeChatOcrChatNavigator {
                             )
                         }
                     }
+                    if (compareNotification != null && requirePrimaryVerified && contrastConflictRecheck &&
+                        !recheckMeId && compareArrival == null && recordReplyScreen
+                    ) {
+                        screenDigest = InPlaceReply.fingerprint(bmp)
+                        if (canReuseNotificationRead(compareNotification, expectedWinId, readAt, screenDigest)) {
+                            AgentRuntime.log("AUTO_DUTY", "patrol_notification_ocr_reused")
+                            return@withSingleWeChatWindowBitmap Pair(
+                                compareNotification.blocks, HomeUnreadSignals(emptySet(), emptyMap(), emptyMap(), false),
+                            )
+                        }
+                    }
                     val ocrBlocks = withTimeoutOrNull(ocrTimeoutMs) {
                         LocalScreenOcrCapture.recognizeOnDevice(
                             bitmap = bmp,
@@ -200,7 +220,7 @@ internal object WeChatOcrChatNavigator {
                         } else {
                             HomeUnreadSignals(emptySet(), emptyMap(), emptyMap(), false)
                         }
-                        if (recordReplyScreen && !bmp.isRecycled && ocrBlocks.any { it.provenBubbleSide == 1 }) {
+                        if (recordReplyScreen && screenDigest == null && !bmp.isRecycled && ocrBlocks.any { it.provenBubbleSide == 1 }) {
                             screenDigest = InPlaceReply.fingerprint(bmp)
                         }
                         Pair(ocrBlocks, signals)
@@ -1306,6 +1326,8 @@ internal object WeChatOcrChatNavigator {
         expectedLiveDigest: String? = null,
         inPlace: InPlaceReply? = null,
         readCurrentChat: Boolean = false,
+        notificationPost: Long? = null,
+        openedFromNotification: Boolean = false,
         checkStop: suspend () -> String? = { null },
     ): NavigationOutcome {
         val cleanName = targetDisplayName.trim()
@@ -1316,7 +1338,8 @@ internal object WeChatOcrChatNavigator {
         val engine = WeChatIsolationController.engine
         checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
         if (svc.inspectImeVisibleForReconcile()) {
-            if (inPlace != null) return NavigationOutcome(false, errorCode = "WINDOW_CONTEXT_CHANGED")
+            if (inPlace != null || openedFromNotification)
+                return NavigationOutcome(false, errorCode = "WINDOW_CONTEXT_CHANGED")
             svc.performGlobalNamedAction("back")
             delay(650L)
         }
@@ -1324,11 +1347,13 @@ internal object WeChatOcrChatNavigator {
 
         // Re-read the actual foreground window. If it changed, the same bitmap
         // goes through normal OCR without an extra screenshot or tap.
-        val first = captureSilentPrimaryWindowOcr(
-            svc, contrastConflictRecheck = readCurrentChat || inPlace != null, recordReplyScreen = readCurrentChat,
-            ocrTimeoutMs = if (readCurrentChat || inPlace != null) PatrolRecovery.PATROL_OCR_MS else 5_500L,
-            compareArrival = inPlace,
+        val readForPatrol = readCurrentChat || notificationPost != null
+        suspend fun readForNavigation(compare: InPlaceReply? = null) = captureSilentPrimaryWindowOcr(
+            svc, contrastConflictRecheck = readForPatrol || compare != null, recordReplyScreen = readForPatrol,
+            ocrTimeoutMs = if (readForPatrol || compare != null) PatrolRecovery.PATROL_OCR_MS else 5_500L,
+            compareArrival = compare,
         )
+        val first = readForNavigation(inPlace)
         checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
         if (first != null) {
             if (findSolePrimaryWeChatMeta(svc)?.first?.windowId != first.windowId)
@@ -1340,27 +1365,28 @@ internal object WeChatOcrChatNavigator {
             val kind = classifyScreen(first, expectedTitleHint = cleanName)
             if (kind is PrimaryScreenKind.PrivateChat && kind.chatTitle == cleanName &&
                 (trustedTitle(first, kind.chatTitle, cleanName) ||
-                    ((readCurrentChat || inPlace != null) && confirmedArrivalTitle(first, cleanName)))
+                    ((readForPatrol || inPlace != null) && confirmedArrivalTitle(first, cleanName)))
             ) {
                 if (inPlace != null && !matchesLatestIncoming(first, cleanName, expectedLiveDigest))
                     return NavigationOutcome(false, errorCode = "WINDOW_CONTEXT_CHANGED")
                 return NavigationOutcome(true, windowId = first.windowId, frame = first, readCurrentChat = readCurrentChat)
             }
         }
-        if (inPlace != null) {
+        if (inPlace != null || openedFromNotification) {
             // A changed or unreadable window is not permission to press Back or reopen a conversation.
             return NavigationOutcome(false, errorCode = "WINDOW_CONTEXT_CHANGED")
         }
 
         // 1. If a fresh primary StatusBarNotification PendingIntent exists for this contact, fire it!
-        if (WeChatNotificationListenerService.tryOpenRecentPrimaryChatIntent(cleanName, maxAgeMs = 45_000L)) {
+        if (WeChatNotificationListenerService.tryOpenRecentPrimaryChatIntent(cleanName, expectedPost = notificationPost)) {
             findSolePrimaryWeChatMeta(svc)?.first?.windowId?.let { engine.authorizePrepareWindowTransition(it) }
             delay(750L)
             checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
-            captureSilentPrimaryWindowOcr(svc, contrastConflictRecheck = false)?.let { afterIntentFrame ->
+            readForNavigation()?.let { afterIntentFrame ->
                 val kind = classifyScreen(afterIntentFrame)
                 if (kind is PrimaryScreenKind.PrivateChat &&
-                    trustedTitle(afterIntentFrame, kind.chatTitle, cleanName)
+                    kind.chatTitle == cleanName && (trustedTitle(afterIntentFrame, kind.chatTitle, cleanName) ||
+                        (readForPatrol && confirmedArrivalTitle(afterIntentFrame, cleanName)))
                 ) {
                     return NavigationOutcome(true, windowId = afterIntentFrame.windowId, frame = afterIntentFrame)
                 }
@@ -1422,7 +1448,7 @@ internal object WeChatOcrChatNavigator {
                 if (svc.dispatchNormTap(tapX, tapY, durationMs = 75L)) {
                     delay(750L)
                     checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
-                    captureSilentPrimaryWindowOcr(svc, contrastConflictRecheck = false)?.let { opened ->
+                    readForNavigation()?.let { opened ->
                         val kind = classifyScreen(opened, expectedTitleHint = cleanName)
                         if (kind is PrimaryScreenKind.PrivateChat &&
                             trustedTitle(opened, kind.chatTitle, cleanName)

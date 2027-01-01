@@ -105,7 +105,9 @@ class WeChatNotificationListenerService : NotificationListenerService() {
             }
         }
 
-        fun tryOpenRecentPrimaryChatIntent(title: String, maxAgeMs: Long = 45_000L): Boolean {
+        fun tryOpenRecentPrimaryChatIntent(
+            title: String, maxAgeMs: Long = 45_000L, expectedPost: Long? = null,
+        ): Boolean {
             val cleanTitle = normalizeTitleKey(title)
             if (cleanTitle.isEmpty()) return false
             val now = System.currentTimeMillis()
@@ -114,6 +116,12 @@ class WeChatNotificationListenerService : NotificationListenerService() {
                 recentPrimaryChatIntents.remove(cleanTitle, entry)
                 return false
             }
+            if (!PatrolRecovery.matchesNotificationIntent(
+                    now, entry.postTimeMs, expectedPost ?: entry.postTimeMs, entry.pendingIntent.creatorPackage,
+                    entry.pendingIntent.creatorUserHandle == Process.myUserHandle(),
+                )
+            ) return false
+            if (expectedPost != null && !recentPrimaryChatIntents.remove(cleanTitle, entry)) return false
             return runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     val opts = ActivityOptions.makeBasic().apply {
@@ -228,7 +236,9 @@ class WeChatNotificationListenerService : NotificationListenerService() {
 
         val contentIntent = notif?.contentIntent
         val normalizedKey = normalizeTitleKey(title)
-        if (cacheContentIntent && normalizedKey.isNotEmpty() && isGroup != true && contentIntent != null) {
+        if (cacheContentIntent && androidUserId == 0 && normalizedKey.isNotEmpty() &&
+            isGroup != true && contentIntent != null
+        ) {
             val now = System.currentTimeMillis()
             recentPrimaryChatIntents[normalizedKey] = CachedChatIntent(
                 pendingIntent = contentIntent,
