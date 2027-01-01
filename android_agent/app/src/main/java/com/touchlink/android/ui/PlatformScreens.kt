@@ -742,7 +742,26 @@ fun WalletAndAccountCard(
     onClaimRewards: () -> Unit,
     onOpenStore: (category: String) -> Unit,
 ) {
-    // Sleek dark-jewel card floating on porcelain light page (high-contrast executive finish)
+    var confirmLogout by remember(isSignedIn, userDisplayName) { mutableStateOf(false) }
+    if (isSignedIn && confirmLogout) {
+        AlertDialog(
+            onDismissRequest = { confirmLogout = false },
+            containerColor = TouchLinkColors.CardBg,
+            title = { Text("退出灵指个人账号？") },
+            text = { Text("将清除本机的个人登录和个人微信核验信息。受管客服微信的绑定单独保留。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (confirmLogout) {
+                        confirmLogout = false
+                        onLogout()
+                    }
+                }) { Text("确认退出", color = TouchLinkColors.RoseSolid) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmLogout = false }) { Text("取消") }
+            },
+        )
+    }
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -756,7 +775,7 @@ fun WalletAndAccountCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Image(
                         painter = painterResource(R.drawable.touchlink_logo),
                         contentDescription = "TouchLink",
@@ -769,6 +788,8 @@ fun WalletAndAccountCard(
                             text = if (isSignedIn) userDisplayName else "未登录灵指账号",
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                             color = Color.White,
                         )
                         Text(
@@ -795,7 +816,7 @@ fun WalletAndAccountCard(
                                 Text("重新登录", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                             }
                         }
-                        TextButton(onClick = onLogout) {
+                        TextButton(onClick = { confirmLogout = true }) {
                             Text("退出", fontSize = 12.sp, color = Color.White.copy(alpha = 0.75f))
                         }
                     }
