@@ -87,7 +87,12 @@ class SettingsStore(context: Context) {
     }
 
     fun save(settings: AgentSettings) {
+        val resetResume = settings.runMode != RunMode.REMOTE_SERVER ||
+            settings.deviceId.trim() != prefs.getString("device_id", "") ||
+            settings.deviceToken.trim() != prefs.getString("device_token", "") ||
+            settings.serverWsUrl.trim() != prefs.getString("server_ws_url", "")
         prefs.edit()
+            .apply { if (resetResume) remove("resume_after_boot") }
             .putString("run_mode", settings.runMode.name)
             .putString("server_ws_url", settings.serverWsUrl.trim())
             .putString("device_id", settings.deviceId.trim())
@@ -138,7 +143,14 @@ class SettingsStore(context: Context) {
     fun isRemoteHostingEnabled(): Boolean = prefs.getBoolean("remote_hosting_enabled", false)
 
     fun setRemoteHostingEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean("remote_hosting_enabled", enabled).apply()
+        prefs.edit().putBoolean("remote_hosting_enabled", enabled)
+            .apply { if (!enabled) remove("resume_after_boot") }.apply()
+    }
+
+    fun isBootResumeEnabled(): Boolean = prefs.getBoolean("resume_after_boot", false)
+
+    fun setBootResumeEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("resume_after_boot", enabled && isRemoteHostingEnabled()).apply()
     }
 
     fun loadPermanentVerificationVault(): PermanentVerificationVaultSnapshot? {

@@ -103,6 +103,7 @@ import kotlin.coroutines.resume
 class AgentForegroundService : Service() {
     companion object {
         // Remote multi-tenant Server mode
+        internal const val ACTION_RESUME_AFTER_BOOT = "com.touchlink.android.RESUME_AFTER_BOOT"
         const val ACTION_START_REMOTE = "com.touchlink.android.ACTION_START_REMOTE"
         const val ACTION_TEST_A11Y_IME_INPUT = "com.touchlink.android.ACTION_TEST_A11Y_IME_INPUT"
         const val ACTION_DIAG_OCR_STATE = "com.touchlink.android.ACTION_DIAG_OCR_STATE"
@@ -1444,6 +1445,15 @@ class AgentForegroundService : Service() {
         }
         when (intent.action) {
             ACTION_START_REMOTE -> startRemoteHosting()
+            ACTION_RESUME_AFTER_BOOT -> {
+                if (AgentRuntime.remoteActive.value || AgentRuntime.sessionActive.value) return START_STICKY
+                if (!SettingsStore(this).bootResumeAllowed()) {
+                    stopSelfResult(startId)
+                    return START_NOT_STICKY
+                }
+                startRemoteHosting()
+                restorePairedHardware()
+            }
             ACTION_TEST_A11Y_IME_INPUT -> {
                 val txt = intent.getStringExtra("text").orEmpty()
                 val clr = intent.getBooleanExtra("clear", false)
@@ -1585,6 +1595,23 @@ class AgentForegroundService : Service() {
             }
         }
         return START_STICKY
+    }
+
+    private fun restorePairedHardware() {
+        val ble = AgentRuntime.ble(this)
+        val target = ble.lastPairedAddress() ?: return
+        scope.launch(Dispatchers.Main) {
+            repeat(12) {
+                if (!AgentRuntime.remoteActive.value || AgentRuntime.devicePaused.value ||
+                    ble.state.value != BleConnState.DISCONNECTED || ble.lastPairedAddress() != target
+                ) return@launch
+                if (ble.bluetoothEnabled() && hasBluetoothConnectPermission()) {
+                    ble.reconnectBonded(target)
+                    return@launch
+                }
+                delay(1500)
+            }
+        }
     }
 
     private fun startRemoteHosting() {
@@ -6106,6 +6133,7 @@ class AgentForegroundService : Service() {
     }
 
     private fun handleEmergencyStop(reason: String) {
+        SettingsStore(this).setRemoteHostingEnabled(false)
         clearAllOperatorStagedState()
         liveBottomConfirmSlot.clear()
         loopJob?.cancel()

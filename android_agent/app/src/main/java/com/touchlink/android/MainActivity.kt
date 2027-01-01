@@ -1190,6 +1190,30 @@ private fun MainScreen(
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
+                    val paused by AgentRuntime.devicePaused.collectAsState()
+                    if (currentSettings.runMode == RunMode.REMOTE_SERVER && remoteActive &&
+                        !paused && currentSettings.deviceToken.isNotBlank()
+                    ) {
+                        var resume by remember(currentSettings.deviceId, currentSettings.deviceToken, currentSettings.serverWsUrl) {
+                            mutableStateOf(settingsStore.isBootResumeEnabled())
+                        }
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("开机解锁后恢复托管", fontWeight = FontWeight.SemiBold)
+                                Text("急停或停止托管后自动关闭", fontSize = 12.sp, color = TouchLinkColors.InkSecondary)
+                            }
+                            androidx.compose.material3.Switch(
+                                checked = resume,
+                                onCheckedChange = {
+                                    settingsStore.setBootResumeEnabled(it)
+                                    resume = settingsStore.isBootResumeEnabled()
+                                },
+                            )
+                        }
+                    }
                     WalletAndAccountCard(
                         isSignedIn = currentSettings.sessionJwt.isNotBlank(),
                         userDisplayName = currentSettings.userDisplayName,

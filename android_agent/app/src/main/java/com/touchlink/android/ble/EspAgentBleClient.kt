@@ -149,6 +149,18 @@ class EspAgentBleClient(private val context: Context) {
     fun lastPairedAddress(): String? =
         config.getString("paired_mac", null)?.takeIf { BluetoothAdapter.checkBluetoothAddress(it) }
 
+    // Recovery must never pair a new peripheral or select another one by advertised name.
+    @SuppressLint("MissingPermission")
+    internal fun reconnectBonded(mac: String) {
+        if (mac != lastPairedAddress() || _state.value != BleConnState.DISCONNECTED) return
+        try {
+            val device = adapter?.getRemoteDevice(mac) ?: return
+            if (device.bondState == BluetoothDevice.BOND_BONDED) connectToDevice(device)
+        } catch (_: SecurityException) {
+            AgentRuntime.log("BLE", "请在设备页确认蓝牙权限")
+        }
+    }
+
     fun rememberPaired(mac: String) {
         if (pairedWith(mac)) config.edit().putString("paired_mac", mac).apply()
     }
