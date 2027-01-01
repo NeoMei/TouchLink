@@ -2,8 +2,56 @@ package com.touchlink.android.wechat
 
 /** No payload or contact identity is retained in the recovery policy. */
 internal object PatrolRecovery {
+    enum class NotificationRebindStrategy {
+        NONE,
+        REQUEST_REBIND,
+        TOGGLE_COMPONENT_AND_REBIND,
+    }
+
     fun shouldRebind(enabled: Boolean, connected: Boolean, elapsedMs: Long, sinceAttemptMs: Long): Boolean =
         enabled && !connected && elapsedMs >= 4_500L && sinceAttemptMs >= 30_000L
+
+    /**
+     * Staged notification-listener recovery:
+     * 1. After the 4.5s startup grace window, try lightweight requestRebind() first.
+     * 2. If still unbound 6s later (common when the process was killed/upgraded while not in AOSP's
+     *    mSnoozing set, where requestRebind() is a no-op), escalate to a PackageManager component
+     *    toggle to trigger ManagedServices.onPackagesChanged() -> rebindServices().
+     * 3. Subsequent retries stay on a 30s cadence, with component toggles rate-limited to 60s.
+     */
+    fun nextRebindStrategy(
+        enabled: Boolean,
+        connected: Boolean,
+        elapsedMs: Long,
+        sinceAttemptMs: Long,
+        sinceToggleMs: Long,
+        consecutiveAttempts: Int,
+    ): NotificationRebindStrategy {
+        if (!enabled || connected || elapsedMs < 4_500L) return NotificationRebindStrategy.NONE
+        if (consecutiveAttempts <= 0) {
+            return if (sinceAttemptMs >= 30_000L) {
+                NotificationRebindStrategy.REQUEST_REBIND
+            } else {
+                NotificationRebindStrategy.NONE
+            }
+        }
+        if (consecutiveAttempts == 1) {
+            return if (sinceAttemptMs >= 6_000L && sinceToggleMs >= 60_000L) {
+                NotificationRebindStrategy.TOGGLE_COMPONENT_AND_REBIND
+            } else {
+                NotificationRebindStrategy.NONE
+            }
+        }
+        if (sinceAttemptMs < 30_000L) return NotificationRebindStrategy.NONE
+        return if (sinceToggleMs >= 60_000L) {
+            NotificationRebindStrategy.TOGGLE_COMPONENT_AND_REBIND
+        } else {
+            NotificationRebindStrategy.REQUEST_REBIND
+        }
+    }
+
+    fun hasRebindFailed(enabled: Boolean, connected: Boolean, consecutiveAttempts: Int): Boolean =
+        enabled && !connected && consecutiveAttempts >= 3
 
     fun mayReturnHome(autoEntered: Boolean, needClean: Boolean, candidates: Int, accepted: Int): Boolean =
         autoEntered && needClean && candidates > 0 && accepted == candidates

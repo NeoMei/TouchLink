@@ -69,6 +69,60 @@ class PatrolRecoveryTest {
         assertTrue(PatrolRecovery.shouldRebind(true, false, 4_500, 30_000))
     }
 
+    @Test fun notificationRebindEscalatesToComponentToggleAfterLightweightAttempt() {
+        // Unauthorized or already connected never triggers recovery.
+        assertEquals(
+            PatrolRecovery.NotificationRebindStrategy.NONE,
+            PatrolRecovery.nextRebindStrategy(false, false, 60_000, 60_000, 60_000, 0),
+        )
+        assertEquals(
+            PatrolRecovery.NotificationRebindStrategy.NONE,
+            PatrolRecovery.nextRebindStrategy(true, true, 60_000, 60_000, 60_000, 0),
+        )
+        // Wait for startup grace period before first attempt.
+        assertEquals(
+            PatrolRecovery.NotificationRebindStrategy.NONE,
+            PatrolRecovery.nextRebindStrategy(true, false, 4_499, 60_000, 60_000, 0),
+        )
+        // Attempt 1: lightweight requestRebind().
+        assertEquals(
+            PatrolRecovery.NotificationRebindStrategy.REQUEST_REBIND,
+            PatrolRecovery.nextRebindStrategy(true, false, 4_500, 60_000, 60_000, 0),
+        )
+        // Wait 6s after lightweight attempt before escalating to component toggle.
+        assertEquals(
+            PatrolRecovery.NotificationRebindStrategy.NONE,
+            PatrolRecovery.nextRebindStrategy(true, false, 10_499, 5_999, 60_000, 1),
+        )
+        // Attempt 2: escalate to component toggle when requestRebind() did not connect.
+        assertEquals(
+            PatrolRecovery.NotificationRebindStrategy.TOGGLE_COMPONENT_AND_REBIND,
+            PatrolRecovery.nextRebindStrategy(true, false, 10_500, 6_000, 60_000, 1),
+        )
+        // Attempt 3 within 30s of attempt 2 waits for cooldown.
+        assertEquals(
+            PatrolRecovery.NotificationRebindStrategy.NONE,
+            PatrolRecovery.nextRebindStrategy(true, false, 40_499, 29_999, 29_999, 2),
+        )
+        // Attempt 3 after 30s (but <60s since toggle) uses lightweight requestRebind().
+        assertEquals(
+            PatrolRecovery.NotificationRebindStrategy.REQUEST_REBIND,
+            PatrolRecovery.nextRebindStrategy(true, false, 40_500, 30_000, 30_000, 2),
+        )
+        // Attempt 4 after 60s since toggle can toggle component again.
+        assertEquals(
+            PatrolRecovery.NotificationRebindStrategy.TOGGLE_COMPONENT_AND_REBIND,
+            PatrolRecovery.nextRebindStrategy(true, false, 70_500, 30_000, 60_000, 3),
+        )
+        // Failure banner/alert waits until component-toggle fallback has also failed (attempt >= 3).
+        assertFalse(PatrolRecovery.hasRebindFailed(true, false, 0))
+        assertFalse(PatrolRecovery.hasRebindFailed(true, false, 1))
+        assertFalse(PatrolRecovery.hasRebindFailed(true, false, 2))
+        assertTrue(PatrolRecovery.hasRebindFailed(true, false, 3))
+        assertFalse(PatrolRecovery.hasRebindFailed(true, true, 3))
+        assertFalse(PatrolRecovery.hasRebindFailed(false, false, 3))
+    }
+
     @Test fun reconcileReturnHomeAllowsZeroCandidatesOnlyForReconcileVisit() {
         assertFalse(PatrolRecovery.mayReturnHomeAfterReconcile(false, 0, 0))
         assertTrue(PatrolRecovery.mayReturnHomeAfterReconcile(true, 0, 0))

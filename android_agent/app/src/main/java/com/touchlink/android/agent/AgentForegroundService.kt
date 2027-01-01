@@ -3956,6 +3956,8 @@ class AgentForegroundService : Service() {
     @Volatile
     private var notifRebindConsecutiveAttempts: Int = 0
     @Volatile
+    private var lastNotifComponentToggleAtMs: Long = 0L
+    @Volatile
     private var notifUnboundAlertLogged: Boolean = false
     @Volatile
     private var lastAutoVerifyFlowId: String = ""
@@ -4252,6 +4254,7 @@ class AgentForegroundService : Service() {
     private fun startAutoDutyWatcher() {
         if (autoDutyLoopJob?.isActive == true) return
         autoDutyStartedAtMs = System.currentTimeMillis()
+        WeChatNotificationListenerService.ensureComponentEnabled(this)
         listenerWatchJob?.cancel()
         listenerWatchJob = scope.launch {
             while (isActive && AgentRuntime.remoteActive.value) {
@@ -4280,6 +4283,10 @@ class AgentForegroundService : Service() {
         autoDutyLoopJob?.cancel()
         autoDutyLoopJob = null
         showingPermissionGuidanceBanner = false
+        notifRebindConsecutiveAttempts = 0
+        notifUnboundAlertLogged = false
+        lastNotifRebindAttemptAtMs = 0L
+        lastNotifComponentToggleAtMs = 0L
         pendingPrimaryNotifications.clear()
         resetPatrolState()
         patrolBinding = null
@@ -4292,18 +4299,33 @@ class AgentForegroundService : Service() {
             notifRebindConsecutiveAttempts = 0
             notifUnboundAlertLogged = false
             lastNotifRebindAttemptAtMs = 0L
+            lastNotifComponentToggleAtMs = 0L
             return
         }
         val now = System.currentTimeMillis()
-        if (!PatrolRecovery.shouldRebind(
-                WeChatIsolationController.isNotificationListenerEnabled(this), false,
-                now - autoDutyStartedAtMs, now - lastNotifRebindAttemptAtMs,
-            )
-        ) return
+        val listenerEnabled = WeChatIsolationController.isNotificationListenerEnabled(this)
+        val strategy = PatrolRecovery.nextRebindStrategy(
+            enabled = listenerEnabled,
+            connected = false,
+            elapsedMs = now - autoDutyStartedAtMs,
+            sinceAttemptMs = now - lastNotifRebindAttemptAtMs,
+            sinceToggleMs = now - lastNotifComponentToggleAtMs,
+            consecutiveAttempts = notifRebindConsecutiveAttempts,
+        )
+        if (strategy == PatrolRecovery.NotificationRebindStrategy.NONE) return
         lastNotifRebindAttemptAtMs = now
+        val useToggle = strategy == PatrolRecovery.NotificationRebindStrategy.TOGGLE_COMPONENT_AND_REBIND
+        if (useToggle) {
+            lastNotifComponentToggleAtMs = now
+        }
         notifRebindConsecutiveAttempts++
-        WeChatNotificationListenerService.requestRebindIfEnabled(this)
-        if (notifRebindConsecutiveAttempts >= 2 && !notifUnboundAlertLogged) {
+        WeChatNotificationListenerService.requestRebindIfEnabled(
+            context = this,
+            toggleComponentFallback = useToggle,
+        )
+        if (PatrolRecovery.hasRebindFailed(listenerEnabled, false, notifRebindConsecutiveAttempts) &&
+            !notifUnboundAlertLogged
+        ) {
             notifUnboundAlertLogged = true
             AgentRuntime.log("ISO", "[ALERT] 微信通知监听已授权但系统未绑定，后台通知唤醒暂不可用")
             updateNotif("通知监听未连接，请检查通知读取权限")
@@ -4368,7 +4390,13 @@ class AgentForegroundService : Service() {
                 onTap = { openSystemPermissionSettings(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS) },
             )
             val render = overlayCoordinator.onReceptionUpdate(
-                title = if (listenerEnabled && notifRebindConsecutiveAttempts >= 2) "通知监听重连失败" else if (listenerEnabled) "通知监听正在重连" else "需开启通知读取权限",
+                title = if (PatrolRecovery.hasRebindFailed(listenerEnabled, false, notifRebindConsecutiveAttempts)) {
+                    "通知监听重连失败"
+                } else if (listenerEnabled) {
+                    "通知监听正在重连"
+                } else {
+                    "需开启通知读取权限"
+                },
                 subtitle = if (listenerEnabled) {
                     "已授权但系统未绑定，后台通知将漏接；请点「去开启」重开开关"
                 } else {

@@ -7,6 +7,7 @@ import android.content.BroadcastReceiver
 import android.content.Intent
 import android.content.ComponentName
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Process
 import android.service.notification.NotificationListenerService
@@ -31,6 +32,7 @@ class WeChatNotificationListenerService : NotificationListenerService() {
     )
 
     companion object {
+        private val rebindLock = Any()
         private var owner: WeChatNotificationListenerService? = null
         private val _connected = MutableStateFlow(false)
         val connected: StateFlow<Boolean> = _connected.asStateFlow()
@@ -41,16 +43,65 @@ class WeChatNotificationListenerService : NotificationListenerService() {
         private fun normalizeTitleKey(raw: String): String =
             raw.trim().replace(TITLE_COUNT_PREFIX_RE, "").trim()
 
-        fun requestRebindIfEnabled(context: Context): Boolean {
+        fun ensureComponentEnabled(context: Context) {
+            runCatching {
+                val appContext = context.applicationContext ?: context
+                val component = ComponentName(appContext, WeChatNotificationListenerService::class.java)
+                val pm = appContext.packageManager
+                if (pm.getComponentEnabledSetting(component) == PackageManager.COMPONENT_ENABLED_STATE_DISABLED) {
+                    pm.setComponentEnabledSetting(
+                        component,
+                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                        PackageManager.DONT_KILL_APP,
+                    )
+                    AgentRuntime.log("ISO", "检测到微信通知监听组件处于禁用态，已自动恢复启用")
+                }
+            }
+        }
+
+        fun requestRebindIfEnabled(
+            context: Context,
+            toggleComponentFallback: Boolean = false,
+        ): Boolean {
             if (_connected.value) return false
-            if (!WeChatIsolationController.isNotificationListenerEnabled(context)) return false
-            return runCatching {
-                requestRebind(ComponentName(context, WeChatNotificationListenerService::class.java))
-                AgentRuntime.log("ISO", "已请求系统重新绑定微信通知监听服务")
-                true
-            }.onFailure { err ->
-                AgentRuntime.log("ISO", "请求重新绑定微信通知监听失败: ${err::class.simpleName}")
-            }.getOrDefault(false)
+            val appContext = context.applicationContext ?: context
+            if (!WeChatIsolationController.isNotificationListenerEnabled(appContext)) return false
+            return synchronized(rebindLock) {
+                if (_connected.value) return@synchronized false
+                val component = ComponentName(appContext, WeChatNotificationListenerService::class.java)
+                if (toggleComponentFallback) {
+                    runCatching {
+                        val pm = appContext.packageManager
+                        try {
+                            pm.setComponentEnabledSetting(
+                                component,
+                                PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                                PackageManager.DONT_KILL_APP,
+                            )
+                        } finally {
+                            pm.setComponentEnabledSetting(
+                                component,
+                                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                                PackageManager.DONT_KILL_APP,
+                            )
+                        }
+                        runCatching { requestRebind(component) }
+                        AgentRuntime.log("ISO", "已通过组件状态翻转请求系统强制重绑微信通知监听服务")
+                        true
+                    }.onFailure { err ->
+                        AgentRuntime.log("ISO", "强制翻转组件重绑微信通知监听失败: ${err::class.simpleName}")
+                    }.getOrDefault(false)
+                } else {
+                    ensureComponentEnabled(appContext)
+                    runCatching {
+                        requestRebind(component)
+                        AgentRuntime.log("ISO", "已请求系统重新绑定微信通知监听服务")
+                        true
+                    }.onFailure { err ->
+                        AgentRuntime.log("ISO", "请求重新绑定微信通知监听失败: ${err::class.simpleName}")
+                    }.getOrDefault(false)
+                }
+            }
         }
 
         fun tryOpenRecentPrimaryChatIntent(title: String, maxAgeMs: Long = 45_000L): Boolean {
