@@ -4890,8 +4890,15 @@ class AgentForegroundService : Service() {
                 }
             )
             if (canDriveForegroundForReconcile) {
+                val currentCustomer = WeChatIsolationController.engine.getActiveVerifiedContact()?.takeIf { contact ->
+                    contact.role == ContactVerificationRole.CUSTOMER && contact.windowId == soleMeta?.first?.windowId &&
+                        contact.matchesBindingSnapshot(patrolSnapshot) && contact.primaryWechatId == boundWechatId &&
+                        managedSeeds.any { seed -> seed.liveRole == "customer" &&
+                            seed.contactVerificationId == contact.serverVerificationId && seed.stableContactId == contact.stableContactId }
+                }
                 val nextReconcileId = managedReconcileTracker.nextPendingContactId(
                     expectedReconcileIds, System.currentTimeMillis(),
+                    currentCustomerId = currentCustomer?.stableContactId,
                     // All managed visits must finish before an incoming turn can resume.
                     hasLiveInbound = managedSeeds.any { seed ->
                         seed.liveRole == "customer" &&
@@ -5792,11 +5799,21 @@ class AgentForegroundService : Service() {
                     candidates.last().text, parsedBubbles.items.lastOrNull())
                 if (WeChatOcrChatNavigator.recentArrival != null) wsClient.refreshAfterLiveArrival()
             }
-            val shouldReturnForClean = PatrolRecovery.mayReturnHome(
+            val keepForRead = PatrolRecovery.keepForReconcileRead(
+                pendingRound && needMoreReconcileVisits,
+                tail?.side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND &&
+                    tail.msgType == "text" && tail.hasCorroboratedConfidence && tail.hasBubbleContainerProof,
+                candidates.size, newlyDeliveredCount,
+            )
+            if (keepForRead && stillCurrent()) {
+                wsClient.refreshAfterLiveArrival()
+                AgentRuntime.log("AUTO_DUTY", "patrol_reconcile_stay_for_read")
+            }
+            val shouldReturnForClean = !keepForRead && (PatrolRecovery.mayReturnHome(
                 autoEnteredFromPatrol, pendingRound, candidates.size, newlyDeliveredCount,
             ) || (PatrolRecovery.mayReturnHomeAfterReconcile(
                 autoEnteredForReconcile, candidates.size, newlyDeliveredCount, pendingRound,
-            ) && (newlyDeliveredCount == 0 || needMoreReconcileVisits))
+            ) && (newlyDeliveredCount == 0 || needMoreReconcileVisits)))
             // Home clearance protects outbound replies. Never leave a verified chat before LIVE ACK.
             if (shouldReturnForClean && stillCurrent() && !svc.inspectImeVisibleForReconcile()) {
                 nonHomeIdleSinceAtMs = 0L

@@ -4,6 +4,37 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PatrolRecoveryTest {
+    @Test fun liveChatGetsFirstReadWithoutCarryingProofIntoAnotherRound() {
+        val visits = ManagedContactReconcileTracker()
+        val ids = listOf("operator", "customer")
+        visits.syncEpoch("s", 1, "before", true)
+        visits.markReconciled("customer")
+        visits.syncEpoch("s", 1, "after-live", true)
+        fun next(id: String?) = visits.nextPendingContactId(ids, 1000L, currentCustomerId = id)
+        assertEquals("customer", next("customer"))
+        assertFalse(visits.isComplete(ids))
+        assertEquals("operator", next("unknown"))
+        assertEquals("operator", next(null))
+        visits.recordAttempt("customer", 900L)
+        assertEquals("operator", next("customer"))
+        visits.markReconciled("customer")
+        assertEquals("operator", visits.nextPendingContactId(ids, 60_000L, currentCustomerId = "customer"))
+        assertFalse(visits.isComplete(ids))
+        visits.markReconciled("operator")
+        assertTrue(visits.isComplete(ids))
+        assertNull(next("customer"))
+    }
+
+    @Test fun keepOnlyAcknowledgedIncomingTextForAnotherRead() {
+        fun keep(count: Int = 1, accepted: Int = 1, text: Boolean = true, pending: Boolean = true) =
+            PatrolRecovery.keepForReconcileRead(pending, text, count, accepted)
+        assertTrue(keep())
+        assertFalse(keep(2, 1))
+        assertFalse(keep(0, 0))
+        assertFalse(keep(text = false))
+        assertFalse(keep(pending = false))
+    }
+
     @Test fun noRoundMeansNoHomeDetourEvenWhenLocalCleanFlagWasReset() {
         assertFalse(PatrolRecovery.mayReturnHome(true, false, 1, 1))
         assertFalse(PatrolRecovery.mayReturnHomeAfterReconcile(true, 1, 1, pending = false))
