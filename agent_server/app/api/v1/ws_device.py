@@ -16,7 +16,7 @@ from app.db.models import Device, infer_device_type, utcnow
 from app.gateway.ws_hub import RpcCallError
 from app.services.dispatch import CAP as DISPATCH_CAP
 from app.services import owner_events
-from app.services.login_verification import CAPABILITY, REPORT, Evidence, accept_evidence, check_pending_prompt
+from app.services.login_verification import CAPABILITY, OWNER_CAPABILITY, REPORT, Evidence, accept_evidence, check_pending_prompt
 from app.services.wechat_cs_device_assignment import (
     MANAGED_PROFILE_CAPABILITY,
     SHARED_POOL_NAMES,
@@ -120,6 +120,11 @@ async def device_ws_endpoint(
                         and dev.pool_name.strip().lower() not in SHARED_POOL_NAMES | {"clean_hw"}
                         and dev.device_type not in ("esp32", "esp", "hardware")
                     )
+                    session_obj.owner_registration_valid = (
+                        session_obj.login_registration_valid and reg.device_type == "phone"
+                        and OWNER_CAPABILITY in reg.capabilities
+                    )
+                    session_obj.reception.pop("owner_capable", None)
                     session_obj.dispatch_registration_valid = (
                         session_obj.login_registration_valid and DISPATCH_CAP in reg.capabilities
                     )
@@ -266,6 +271,7 @@ async def device_ws_endpoint(
                     }
                     if settings.superbots_login_verification:
                         session_obj.reception["login_capable"] = CAPABILITY in hb.capabilities
+                        session_obj.reception["owner_capable"] = OWNER_CAPABILITY in hb.capabilities
                     session_obj.paused = hb.paused
                     session_obj.uptime_s = hb.uptime_s
                     session_obj.min_free_heap = hb.min_free_heap

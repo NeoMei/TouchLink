@@ -143,6 +143,14 @@ cd agent_server
 python -m pytest -q tests/test_login_verification.py
 ```
 
+### B11 本人回复独立确认
+
+默认关闭。在 B06 两个开关基础上，服务端另需 `SUPERBOTS_OWNER_CONFIRMATION=true`，Android 需 `-Ptouchlink.ownerConfirmation=true`。重启服务并让客户端重新注册和上报心跳。主微信的原登录核验结束后，才能发起新的本人确认。旧版手机、共享设备、无统一身份的账号或不匹配的登录人均不能确认。
+
+- 仅受管服务端使用同一订阅的设备授权向 `/api/v1/services/wechat-cs/superbots/owner-verifications` 发起 POST。`Idempotency-Key` 等于随机的 32 位十六进制 `requestId`。请求按 `OwnerRequest` 传原账号、设备、实例、代次、版本和会话关联摘要。`principalRef` 取 UTF-8 字符串 `sb-owner-v1:<requestId>:<统一登录用户 ID>` 的 SHA-256，由两端各自按登录记录计算。两端须使用同一身份源。不得传递原始身份、会话 Cookie 或浏览器自报凭据。
+- `ownerContext` 为请求字段按键排序后紧凑 JSON 的 SHA-256，手机和电脑显示前八位供人核对。仅独立提示“授权本人回复”可以产生带该上下文和 `ownerConsent=true` 的确认。主微信「我」页身份变化、锁屏、连接变化、取消及 120 秒到期均会阻断未完成的确认。
+- 对 `/{verificationId}` 进行 GET 时，已确认的原单须再次通过当前手机随机挑战才会给出 `subjectRef` 和独立 `proofRef`。普通绑定核验和开流拒绝本人单号。SB 在同一事务内消费授权。回读已完成的结果只查原单。`POST /{verificationId}/cancel` 结束提示，已生效的本人权限由 SB 的 `/owners` 撤销。不会调用消息发送、接待或计费接口。
+
 ## SuperBots B04 微信单聊分件提交与原单查证
 
 执行默认关闭。配置生效需要重启服务，Android 开关只在构建时读取。
