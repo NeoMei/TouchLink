@@ -1118,14 +1118,14 @@ class AgentForegroundService : Service() {
             wsClient.pushEvent(eventType, payload)
         }
         WeChatIsolationController.setPrimaryNotificationWakeListener { signal ->
-            if (signal.matchesPrimaryUserHandle == true &&
-                signal.isGroupConversation != true &&
+            if (PatrolRecovery.acceptWake(System.currentTimeMillis(), signal.postTimeMs,
+                    signal.matchesPrimaryUserHandle, signal.androidUserId, signal.isGroupConversation) &&
                 (signal.title.isNotBlank() || signal.fullText.isNotBlank() || signal.text.isNotBlank())
             ) {
                 pendingPrimaryNotifications.offer(
                     PendingNotificationWake(
                         signal = signal,
-                        receivedAtMs = System.currentTimeMillis(),
+                        receivedAtMs = signal.postTimeMs,
                     )
                 )
                 while (pendingPrimaryNotifications.size > 16) {
@@ -3992,6 +3992,7 @@ class AgentForegroundService : Service() {
     @Volatile
     private var lastAutoMeTabAttemptAtMs: Long = 0L
     @Volatile
+    private var lastIdleScanAttemptMs = 0L
     private var lastPrivateChatAutoOcrAtMs: Long = 0L
     @Volatile
     private var lastObservedPrivateChatScreen: Boolean = false
@@ -4870,6 +4871,29 @@ class AgentForegroundService : Service() {
         }
         val curWinId = WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId ?: -1
         if (curWinId <= 0) {
+            // Allow a managed, unattended phone to resume the normal unread-list scan.
+            // This is never a live message trigger, nor proof that reconciliation finished.
+            val elapsed = android.os.SystemClock.elapsedRealtime()
+            val idleMs = elapsed - maxOf(autoDutyStartedAtMs, lastIdleScanAttemptMs, AgentRuntime.lastWeChatScanElapsedMs)
+            if (targetToOpen == null && !autoEnteredForReconcile && idleMs >= 60_000L &&
+                profile.active && profile.cloneSlot == "primary" && managedSeeds.isNotEmpty() &&
+                profile.subscriptionId == patrolSnapshot.subscriptionId && profile.bindingVersion == patrolSnapshot.bindingVersion &&
+                boundWechatId.isNotBlank() && boundWechatId == profile.wechatId &&
+                WeChatIsolationController.isNotificationListenerEnabled(this)
+            ) {
+                val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                    .resolveActivity(packageManager)?.packageName
+                val windows = svc.getVisibleAppWindowMetas().map { it.pkg }
+                if (PatrolRecovery.canStartIdleScan(windows, packageName, home, idleMs,
+                        WeChatIsolationController.getActiveManagedProfile() == profile) &&
+                    svc.isDeviceInteractiveAndUnlocked() && !AgentRuntime.devicePaused.value &&
+                    !operatorActionInFlight.get() && !rpcDispatcher.isBusyOrRecentlyActive(5_500L) &&
+                    !WeChatIsolationController.isPrepareFlowActive()
+                ) {
+                    lastIdleScanAttemptMs = elapsed
+                    WeChatOcrChatNavigator.launchPrimaryWeChatHome(this)
+                }
+            }
             return
         }
         val minOcrIntervalMs = if (lastObservedPrivateChatScreen) 1_000L else 3_200L

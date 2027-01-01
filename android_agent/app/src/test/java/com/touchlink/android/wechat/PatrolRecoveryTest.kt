@@ -4,6 +4,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PatrolRecoveryTest {
+    @Test fun fallbackRequiresIdleVerifiedSurfaceAndDoesNotRefreshOldNotifications() {
+        fun allowed(pkgs: List<String>, age: Long = 61_000L, bound: Boolean = true) =
+            PatrolRecovery.canStartIdleScan(pkgs, "own", "home", age, bound)
+        assertTrue(allowed(listOf("own")))
+        assertTrue(allowed(listOf("home")))
+        assertFalse(allowed(emptyList()))
+        assertFalse(allowed(listOf("home", "other")))
+        assertFalse(allowed(listOf("fake.launcher")))
+        assertFalse(allowed(listOf("own"), 40_000L))
+        assertFalse(allowed(listOf("own"), bound = false))
+        assertTrue(PatrolRecovery.acceptWake(100_000, 79_000, true, 0, false))
+        assertFalse(PatrolRecovery.acceptWake(100_000, 39_000, true, 0, false))
+        assertFalse(PatrolRecovery.acceptWake(100_000, 100_001, true, 0, false))
+        assertFalse(PatrolRecovery.acceptWake(100_000, 99_000, true, 999, false))
+        assertFalse(PatrolRecovery.acceptWake(100_000, 99_000, false, 0, false))
+        assertFalse(PatrolRecovery.acceptWake(100_000, 99_000, true, 0, true))
+    }
+
     private fun manualAfter(observed: String, expected: String, preview: String = expected): Boolean {
         val anchor = WeChatChatBackfillVerifier.ParsedChatItem(
             observed, WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF, "text", "",

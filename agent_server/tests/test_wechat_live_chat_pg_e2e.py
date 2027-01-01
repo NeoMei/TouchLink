@@ -2425,6 +2425,27 @@ async def test_reception_health_is_session_scoped_and_distinct_from_send_and_unr
             assert status["reception"]["code"] == code
             assert status["reception"]["ready"] == (not code)
             assert (await read("events"))["reception"]["code"] == code
+        async with env["db"].session_factory() as db:
+            sub = await db.get(ServiceSubscription, env["sub_id"])
+            customer = WeChatCsCustomer(subscription_id=sub.id, user_id=sub.user_id, customer_name="hint test",
+                                       stable_contact_id="verified_hint", stable_contact_verified=True,
+                                       stable_contact_binding_version=version)
+            db.add(customer)
+            await db.flush()
+            def event(seq, kind, binding=version):
+                return WeChatCsInboundEvent(
+                    subscription_id=sub.id, user_id=sub.user_id, seq=seq,
+                    event_type=kind, device_id="dev-pg-real-01", customer_id=customer.id,
+                    binding_version=binding, created_at=datetime.now(timezone.utc) - timedelta(minutes=3),
+                )
+            db.add(event(8001, "notification_hint"))
+            db.add(event(8002, "inbound_message", version + 1))
+            await db.commit()
+            assert (await read("events"))["reception"]["code"] == "HINT_UNRESOLVED"
+            assert (await read())["reception"]["pending_hints"] == 1
+            db.add(event(8003, "inbound_message"))
+            await db.commit()
+            assert (await read())["reception"]["ready"]
         session = env["ws_hub"].get_session("dev-pg-real-01")
         session.reception_mono -= 90
         assert (await read())["reception"]["code"] == "HEARTBEAT_STALE"

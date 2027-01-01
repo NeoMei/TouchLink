@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from datetime import timedelta
 import csv
 import io
 import json
@@ -2388,8 +2389,32 @@ async def _authenticate_channel_sub(
         return sub, user.username or user.id
 
 
-def _reception_snapshot(hub, device_id: str) -> dict[str, Any]:
-    """Current WS session only. A prior registration or an open socket is not a patrol."""
+async def _reception_snapshot(session, hub, sub: ServiceSubscription) -> dict[str, Any]:
+    """Combine the current socket with a bounded, read-only check for unconfirmed notifications."""
+    device_id = (sub.bound_device_id or "").strip()
+    ev, customer = WeChatCsInboundEvent, WeChatCsCustomer
+    now = utcnow()
+    # Never promote a hint into a customer message. Group by verified contact, never nickname.
+    from sqlalchemy.orm import aliased
+    later = aliased(ev)
+    pending = select(func.count(func.distinct(ev.customer_id))).select_from(ev).join(
+        customer, customer.id == ev.customer_id
+    ).where(
+        ev.subscription_id == sub.id, ev.binding_version == sub.binding_version,
+        ev.device_id == device_id, ev.wechat_clone_slot == sub.wechat_clone_slot,
+        ev.event_type == "notification_hint", ev.direction == "inbound", ev.is_group.is_(False),
+        ev.created_at.between(now - timedelta(days=1), now - timedelta(seconds=90)),
+        customer.subscription_id == sub.id, customer.stable_contact_verified.is_(True),
+        customer.stable_contact_binding_version == sub.binding_version,
+        customer.stable_contact_id != "", customer.is_group.is_(False),
+        ~select(later.id).where(
+            later.subscription_id == ev.subscription_id, later.customer_id == ev.customer_id,
+            later.binding_version == ev.binding_version, later.device_id == ev.device_id,
+            later.wechat_clone_slot == ev.wechat_clone_slot, later.seq > ev.seq,
+            later.event_type == "inbound_message", later.direction == "inbound", later.is_group.is_(False),
+        ).exists(),
+    )
+    pending_hints = int(await session.scalar(pending) or 0)
     sess = hub.get_session(device_id) if device_id else None
     info = dict(getattr(sess, "reception", {}) or {})
     elapsed_ms = int(1000 * (time.monotonic() - getattr(sess, "reception_mono", 0.0)))
@@ -2417,9 +2442,11 @@ def _reception_snapshot(hub, device_id: str) -> dict[str, Any]:
         code = "NOTIFICATION_DISCONNECTED"
     elif patrol_age is None or patrol_age > 60_000:
         code = "PATROL_STALLED"
+    elif pending_hints:
+        code = "HINT_UNRESOLVED"
     else:
         code = ""
-    return {**info, "ready": not code, "code": code}
+    return {**info, "pending_hints": pending_hints, "ready": not code, "code": code}
 
 
 @router.get("/api/v1/services/wechat-cs/channel/status")
@@ -2442,11 +2469,11 @@ async def get_wechat_cs_channel_status(
         valid_dev, err_code, err_detail = await validate_bound_device_for_sub(session, ws_hub, fresh, require_identity=True)
         dev_cap = evaluate_device_verification_capability(dev, ws_hub, fresh)
         login_snap = evaluate_subscription_wechat_login_state(dev, ws_hub, fresh)
+        reception = await _reception_snapshot(session, ws_hub, fresh)
     dev_id = (fresh.bound_device_id or "").strip()
     sess = ws_hub.get_session(dev_id) if dev_id else None
     online = bool(dev_id and ws_hub.is_connected(dev_id))
     op_cfg = get_operator_relay_config(fresh)
-    reception = _reception_snapshot(ws_hub, dev_id)
     if valid_dev and login_snap["wechat_login_state"] != "logged_in":
         valid_dev, err_code, err_detail = False, "WECHAT_LOGIN_UNVERIFIED", "尚未核实主微信登录状态"
     if valid_dev and reception["code"] in {"DEVICE_PAUSED", "SCREEN_LOCKED", "ACCESSIBILITY_UNAVAILABLE", "HEARTBEAT_STALE"}:
@@ -2538,7 +2565,7 @@ async def pull_wechat_cs_channel_events(
             "subscription_id": fresh.id,
             "binding_version": int(fresh.binding_version or 1),
             "cursor_seq": effective_cursor,
-            "reception": _reception_snapshot(request.app.state.ws_hub, fresh.bound_device_id or ""),
+            "reception": await _reception_snapshot(session, request.app.state.ws_hub, fresh),
             "acknowledged_cursor_seq": int(fresh.consumer_cursor_seq or 0),
             "next_cursor_seq": next_cursor,
             "latest_seq": int(fresh.event_seq or 0),
