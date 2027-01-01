@@ -471,7 +471,8 @@ internal object PatrolRecovery {
         windows: List<String>, ownPackage: String, homePackage: String?, eligible: Boolean,
         openNotification: () -> Boolean, launchHome: () -> Unit,
     ): Boolean {
-        if (eligible && idleForeground(windows, ownPackage, homePackage) && openNotification()) return true
+        if (!idleForeground(windows, ownPackage, homePackage)) return false
+        if (eligible && openNotification()) return true
         launchHome()
         return false
     }
@@ -481,7 +482,7 @@ internal object PatrolRecovery {
     ) = posted > 0L && posted == expectedPost && now - posted in 0L..45_000L &&
         primaryCreator && creator == WECHAT_PACKAGE
 
-    private fun idleForeground(windows: List<String>, ownPackage: String, homePackage: String?) =
+    fun idleForeground(windows: List<String>, ownPackage: String, homePackage: String?) =
         windows.size == 1 &&
             (windows.single() == ownPackage || (!homePackage.isNullOrBlank() && windows.single() == homePackage))
 
