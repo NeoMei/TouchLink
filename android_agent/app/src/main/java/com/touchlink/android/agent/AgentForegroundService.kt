@@ -5573,8 +5573,33 @@ class AgentForegroundService : Service() {
                     "SKIPPED"
                 }
                 val manualSelf = manualReason.isEmpty()
-                if ((confirmedTail || knownSelf || wrapped || manualSelf || terminalReceipt) && !hasExplicitTrigger && visibleBubbles.last().hasCorroboratedConfidence) {
-                    markCustomerReconciledIfApplicable(wrappedReceipt = wrapped || manualSelf || terminalReceipt)
+                val normalReceipt = (confirmedTail || knownSelf || wrapped || manualSelf || terminalReceipt) &&
+                    !hasExplicitTrigger && visibleBubbles.last().hasCorroboratedConfidence
+                suspend fun repeatOutgoingReceipt(): Boolean {
+                    val proof = profile.reconcileTailProofs[sid] ?: return false
+                    fun ready() = autoEnteredForReconcile && directVisitId == sid && !hasExplicitTrigger &&
+                        !hasFreshNotif && pendingPrimaryNotifications.isEmpty() && sameRound() && stillCurrent() &&
+                        !svc.inspectImeVisibleForReconcile() &&
+                        WeChatIsolationController.getActiveManagedProfile().knownContactTailDigests[sid] == tailDigest
+                    if (!ready() || serverTail.length !in 32..160 || proof != tailDigest) return false
+                    val next = capturePatrolWindow(frame.windowId) ?: return false
+                    if (!ready() || (WeChatOcrChatNavigator.classifyScreen(next) as?
+                            WeChatOcrChatNavigator.PrimaryScreenKind.PrivateChat)?.chatTitle != activeContact.displayTitle
+                    ) return false
+                    val after = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+                        blocks = next.blocks, requiredTargetName = activeContact.displayTitle,
+                    )
+                    val ok = PatrolRecovery.confirmedRepeatedReceipt(
+                        frame, next, parsedBubbles, after, activeContact.displayTitle, serverTail, proof,
+                    )
+                    val last = visibleBubbles.last()
+                    AgentRuntime.log("AUTO_DUTY", "patrol_receipt_recheck ok=$ok " +
+                        "same=${last.text == after.items.lastOrNull()?.text} " +
+                        "match=${PatrolRecovery.sameReceiptText(last.text, serverTail)}")
+                    return ok && ready()
+                }
+                if (normalReceipt || repeatOutgoingReceipt()) {
+                    markCustomerReconciledIfApplicable(wrappedReceipt = !normalReceipt || wrapped || manualSelf || terminalReceipt)
                 }
                 if (autoEnteredForReconcile && managedReconcileTracker.hasUnresolvedVisitFor(sid)) {
                     val end = visibleBubbles.last()
