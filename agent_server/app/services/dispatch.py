@@ -53,6 +53,13 @@ class Delivery(BaseModel):
     snapshotDigest: HEX
 
 
+class ManagerReply(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+    handoffId: REF
+    managerId: REF
+    proofRef: Annotated[str, Field(pattern=r"^[a-f0-9]{48}$")]
+
+
 class ClaimedPart(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
     delivery: Delivery
@@ -72,9 +79,12 @@ class ClaimedPart(BaseModel):
     text: str | None = Field(default=None, min_length=1, max_length=239, repr=False)
     assetId: REF | None = None
     attachment: AttachmentInput | None = Field(default=None, repr=False)
+    manager: ManagerReply | None = Field(default=None, repr=False)
 
     @model_validator(mode="after")
     def validate_snapshot(self):
+        if self.manager and (self.partCount != 1 or not self.text or not self.lastInboundSeq):
+            raise ValueError("invalid manager reply")
         if self.part >= self.partCount:
             raise ValueError("invalid batch")
         if self.attachment is None:
@@ -96,7 +106,9 @@ class ClaimedPart(BaseModel):
         return media
 
     def batch(self) -> str:
+        # Keep previously issued part and batch digests byte-for-byte stable.
         return digest(self.model_dump(mode="json", exclude={
+            **({"manager": True} if self.manager is None else {}),
             "delivery": {"snapshotDigest", "snapshotRef"}, "text": True, "attachment": True, "assetId": True,
             "part": True, "requestId": True, "sendId": True, "challengeRef": True,
         }))
@@ -194,10 +206,14 @@ async def eligible(session, hub, scope: Scope, cmd: ClaimedPart):
     if len(customers) != 1:
         raise HTTPException(409, "TARGET_UNVERIFIED")
     cust = customers[0]
-    if (cust.user_id != sub.user_id or cust.is_group or cust.human_takeover or not cust.stable_contact_verified
+    if (cust.user_id != sub.user_id or cust.is_group or not cust.stable_contact_verified
+            or cust.human_takeover != (cmd.manager is not None)
             or cust.stable_contact_binding_version != sub.binding_version
             or cust.takeover_version != cmd.takeoverVersion or cust.last_inbound_seq != cmd.lastInboundSeq):
         raise HTTPException(409, "TARGET_STALE")
+    if cmd.manager is not None:
+        from app.services.handoff_bridge import check_manager_reply
+        await check_manager_reply(session, scope, cmd, cust)
     login = hub.get_wechat_login_verification(
         dev.id, sub.id, binding_version=cmd.bindingVersion, wechat_id=sub.wechat_id, clone_slot="primary",
     )
@@ -260,7 +276,8 @@ async def reserve(db, hub, token_hash: str, cmd: ClaimedPart):
             subscription_id=sub.id, user_id=sub.user_id, client_request_id=cmd.requestId,
             customer_id=cust.id, customer_name="", device_id=scope.dev.id,
             expected_binding_version=sub.binding_version, expected_takeover_version=cmd.takeoverVersion,
-            expected_last_inbound_seq=cmd.lastInboundSeq, actor="external_agent", status="unknown",
+            expected_last_inbound_seq=cmd.lastInboundSeq,
+            actor="human_operator" if cmd.manager else "external_agent", status="unknown",
             delivery_confidence="unknown", verification_json={"dispatch": key},
         )
         session.add(outbound)

@@ -20,3 +20,9 @@
 ## 隔离验证与停用
 
 设置 `SUPERBOTS_SOURCE` 指向带 B12 与 issuesSchema 的 SB 检出目录，使用临时 PostgreSQL、回环 HTTP 与合成 WS 对端运行 `python -m pytest -q tests/test_handoff_bridge.py`。跨仓用例丢弃首次 HTTP 响应并按原单查验。停用时先关闭提醒和新控制指令，保留原单查验与未决暂停，确认人工控制状态后再处理交还。
+
+## B12 经理对客户的原号文字回复
+
+- 私有 B04 `POST /api/v1/services/wechat-cs/superbots/deliveries` 使用原签名，额外携带 `manager: {handoffId, managerId, proofRef}`。三个字段取自已确认的同一接管，proofRef 取 TL 返回 human 的接管凭据。禁止使用通知凭据或从 sendId 推断权限。仅单件文字。状态、丢回执恢复和冲突处理沿用 B04 原单 GET。
+- `SUPERBOTS_MANAGER_REPLIES` 默认关闭。只有在开启该项、接管、B04 和 B35 自动白名单之后新确认的接管才保存回复凭据。启动建表沿用现有元数据，`superbots_manager_controls` 仅保存原控制凭据引用与授权摘要。旧接管、v14 人工控制、工作台未接手的账号不会自动获得权限。
+- 预约和设备串行队列出队时都检查执行代次、原设备、登录、经理绑定、当前负责人、接管版本、稳定联系人及最后来信。执行期间保持人工控制。关闭经理回复仍可查原单，已交付结果未知时继续阻止交还。经理通知、实际客户回复和控制单独立对账。
