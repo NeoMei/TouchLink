@@ -9,11 +9,22 @@ import com.touchlink.android.model.WsConnState
 import com.touchlink.android.net.RpcDispatcher
 import com.touchlink.android.wechat.WeChatOcrChatNavigator.WindowOcrFrame
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
+
+internal suspend fun cleanupTrialDraft(
+    inserted: Boolean, attempted: Boolean, clearOwnedText: suspend () -> Boolean,
+): Boolean? {
+    if (!inserted || attempted) return null
+    return withContext(NonCancellable) { withTimeoutOrNull(8_000) { clearOwnedText() } ?: false }
+}
 
 /** Opt-in local test build. No RPC, broadcast or message text can set its scope or its replies. */
 internal object SocialTrial {
@@ -296,9 +307,17 @@ internal object SocialTrial {
             var inserted = false
             try {
                 stage = "input"
-                val edit = svc.commitTextToFocusedInput(text, requireEmpty = true, stillOwned = { owned(id) })
-                inserted = edit.optBoolean("commitInvoked")
-                check(edit.optBoolean("verifiedBySurrounding"))
+                val parent = currentCoroutineContext()
+                parent.ensureActive()
+                // Record whether we wrote to the editor even when a timeout lands during IME readback.
+                withContext(NonCancellable) {
+                    val edit = svc.commitTextToFocusedInput(text, requireEmpty = true, stillOwned = {
+                        parent[kotlinx.coroutines.Job]?.isActive == true && owned(id)
+                    })
+                    inserted = edit.optBoolean("commitInvoked")
+                    check(edit.optBoolean("verifiedBySurrounding"))
+                }
+                parent.ensureActive()
                 stage = "button"
                 val a = editorFrame()
                 check(target(a))
@@ -316,22 +335,24 @@ internal object SocialTrial {
                 }
                 check(green == true && svc.focusedInputExactlyMatches(text) && owned(id))
                 stage = "reserve"
-                check(reserve())
+                parent.ensureActive()
+                check(SystemClock.elapsedRealtime() - b.readAtElapsed in 0..5_500L && reserve())
+                parent.ensureActive()
+                check(owned(id) && svc.focusedInputExactlyMatches(text) && owned(id))
                 stage = "dispatch_unknown"
                 attempted = true
-                tap(b, button.cx, button.cy)
+                check(svc.dispatchNormTap(button.cx, button.cy, durationMs = 72))
                 log("tap_dispatched")
+                delay(760)
             } finally {
                 // A newer notification invalidates dispatch, not the editor we
                 // already wrote. Only clear our exact text on the same verified target.
-                if (inserted && !attempted && owned(id, cleanup = true)) {
+                cleanupTrialDraft(inserted, attempted) {
+                    if (!owned(id, cleanup = true)) return@cleanupTrialDraft false
                     val stillTarget = if (group) p.isGroup(groupFrame(id, cleanup = true).blocks)
                         else target(frame(id, cleanup = true))
-                    if (stillTarget) {
-                        val cleared = svc.clearFocusedInputAndVerify(text) { owned(id, cleanup = true) }
-                        log(if (cleared) "draft_removed" else "draft_unverified")
-                    }
-                }
+                    stillTarget && svc.clearFocusedInputAndVerify(text) { owned(id, cleanup = true) }
+                }?.let { log(if (it) "draft_removed" else "draft_unverified") }
             }
         }
     }

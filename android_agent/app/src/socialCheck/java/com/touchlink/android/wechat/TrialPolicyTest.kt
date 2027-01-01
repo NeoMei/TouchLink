@@ -2,6 +2,10 @@ package com.touchlink.android.wechat
 
 import org.junit.Assert.*
 import org.junit.Test
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 
 class TrialPolicyTest {
     private val now = 3_000_000L
@@ -88,5 +92,26 @@ class TrialPolicyTest {
         assertSame(send,p.send(listOf(edit,send),"测试文字"))
         assertNull(p.send(listOf(edit,send),"测试"))
         assertNull(p.send(listOf(edit,send,send),"测试文字"))
+    }
+
+    @Test fun timeoutCanStillCleanUpAnOwnedDraftButNeverAfterDispatch() = runBlocking {
+        var cleared = 0
+        val child = launch {
+            try {
+                cancel()
+                yield()
+            } finally {
+                cleanupTrialDraft(true, false) {
+                    yield()
+                    cleared++
+                    true
+                }
+            }
+        }
+        child.join()
+        assertEquals(1, cleared)
+        assertNull(cleanupTrialDraft(false, false) { error("not ours") })
+        assertNull(cleanupTrialDraft(true, true) { error("send already attempted") })
+        assertEquals(false, cleanupTrialDraft(true, false) { false })
     }
 }
