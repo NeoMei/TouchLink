@@ -70,6 +70,7 @@ async def test_manual_evidence_and_original_echo(live_pg_server, monkeypatch):
             if cp:
                 report = await peer(os.path.join(os.environ["JAVA_HOME"], "bin", "java"), "-cp", cp,
                                     "com.touchlink.android.wechat.OwnerObservationTest", data={**report, "login": LOGIN})
+                assert report["basis"] == "edit_send_new_right_bubble"
             else:
                 report["occurredMs"] += 1
 
@@ -79,7 +80,8 @@ async def test_manual_evidence_and_original_echo(live_pg_server, monkeypatch):
             assert not (await push())["ok"]
             monkeypatch.setattr(settings, "superbots_owner_events", True)
             for wrong in (dict(loginDigest="0"*64), dict(contact="old"), dict(stable="same_name"),
-                          dict(nativeRef=""), dict(occurredMs=1), dict(origin="system"), dict(bindingVersion=99)):
+                          dict(nativeRef=""), dict(occurredMs=1), dict(origin="system"), dict(basis="bubble"),
+                          dict(bindingVersion=99)):
                 assert not (await push(**wrong))["ok"]
             # A newer inbound overtook the report between tap and confirmation.
             await asyncio.sleep(0.01)

@@ -35,7 +35,7 @@ class Manual(BaseModel):
     nativeRef: str = Field(pattern="^[a-f0-9]{32}$")
     occurredMs: int = Field(gt=0, le=253402300799000)
     text: str = Field(min_length=1, max_length=4096, repr=False)
-    basis: Literal["touch_send_new_right_bubble"]
+    basis: Literal["touch_send_new_right_bubble", "edit_send_new_right_bubble"]
 
 
 def enabled():

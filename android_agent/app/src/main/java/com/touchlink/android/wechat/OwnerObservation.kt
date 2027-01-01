@@ -43,7 +43,23 @@ internal object OwnerObservation {
         val draft: String,
         val outgoing: List<String>,
         val uptime: Long,
+        val edited: Boolean = false,
     )
+
+    // Ordinary taps do not emit TYPE_TOUCH_INTERACTION_START. An actual
+    // focused editor change arms a short-lived snapshot, never a bubble alone.
+    fun edit(frame: Frame?, window: Int, value: String, focused: Boolean, action: Int): Frame? =
+        frame?.takeIf {
+            action == 0 && focused && window == it.window && value.isNotBlank() &&
+                value.length <= 4096 && it.draft == value
+        }?.copy(edited = true)
+
+    fun sendClick(before: Frame, clicked: Long, window: Int, label: String?, action: Int): Boolean =
+        action == 0 && before.window == window && label in listOf("发送", "Send") &&
+            currentDraft(before, clicked)
+
+    private fun currentDraft(before: Frame, clicked: Long) =
+        clicked - before.uptime in 0L..(if (before.edited) 15_000L else 1_200L)
 
     fun produce(before: Frame, clicked: Long, first: Frame, second: Frame, wall: Long): JSONObject? {
         val c = before.session
@@ -52,7 +68,7 @@ internal object OwnerObservation {
             c.primaryWechatId == c.stableContactId || c.subscriptionId.isBlank() || (c.bindingVersion ?: 0) <= 0 ||
             c.isLocalExpired(wall) || c.isServerReceiptExpired(wall) ||
             before.window < 0 || c.windowId != before.window ||
-            clicked - before.uptime !in 0..1200 || first.uptime - clicked !in 100..2000 ||
+            !currentDraft(before, clicked) || first.uptime - clicked !in 100..2000 ||
             second.uptime - first.uptime !in 100..1500 ||
             before.draft.isBlank() || before.draft.length > 4096 ||
             listOf(first, second).any {
@@ -65,7 +81,7 @@ internal object OwnerObservation {
             .put("loginDigest", DispatchJournal.sha(c.primaryWechatId))
             .put("nativeRef", UUID.randomUUID().toString().replace("-", ""))
             .put("text", before.draft).put("occurredMs", wall - (second.uptime - clicked))
-            .put("basis", "touch_send_new_right_bubble")
+            .put("basis", if (before.edited) "edit_send_new_right_bubble" else "touch_send_new_right_bubble")
     }
 }
 

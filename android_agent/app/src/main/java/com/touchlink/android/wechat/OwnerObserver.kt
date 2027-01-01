@@ -18,7 +18,7 @@ internal class OwnerObserver(
         @Volatile var active: OwnerObserver? = null
     }
     private val handler = Handler(Looper.getMainLooper())
-    private var touch: OwnerObservation.Frame? = null
+    private var draft: OwnerObservation.Frame? = null
     private var generation = 0L
     private val pending = OwnerHolds()
     fun holds(contact: String) = pending.holds(contact)
@@ -26,25 +26,59 @@ internal class OwnerObserver(
 
     fun event(svc: AgentAccessibilityService, ev: AccessibilityEvent) {
         when (ev.eventType) {
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                if (ev.packageName?.toString() != WECHAT_PACKAGE) return
+                val value = ev.text.singleOrNull()?.toString()
+                // WeChat may clear the composer just before delivering the
+                // correlated click. Do not invalidate an already-running check.
+                if (value.isNullOrEmpty() && ev.addedCount == 0) {
+                    val previous = draft ?: return
+                    val version = generation
+                    if (ev.windowId != previous.window || ev.beforeText?.toString() != previous.draft ||
+                        ev.action != 0 || ev.isPassword) {
+                        draft = null
+                    } else {
+                        handler.postDelayed({ if (generation == version) draft = null }, 350L)
+                    }
+                    return
+                }
+                draft = null
+                val version = ++generation
+                if (value == null || ev.isPassword || ev.action != 0 || !available()) return
+                val focused = runCatching {
+                    val source = ev.source ?: return@runCatching false
+                    try {
+                        source.isEditable && source.isFocused && !source.isPassword &&
+                            source.windowId == ev.windowId && source.packageName?.toString() == WECHAT_PACKAGE
+                    } finally {
+                        @Suppress("DEPRECATION")
+                        source.recycle()
+                    }
+                }.getOrDefault(false)
+                if (!focused) return
+                draft = OwnerObservation.edit(runCatching { frame(svc) }.getOrNull(),
+                    ev.windowId, value, focused, ev.action) ?: return
+                handler.postDelayed({ if (generation == version) draft = null }, 15_000L)
+            }
             AccessibilityEvent.TYPE_TOUCH_INTERACTION_START -> {
                 generation++
-                touch = null
+                draft = null
                 val next = runCatching { frame(svc) }.getOrNull() ?: return
-                if (next.draft.isNotBlank()) touch = next
+                if (next.draft.isNotBlank()) draft = next
                 val version = generation
-                handler.postDelayed({ if (generation == version) touch = null }, 1300L)
+                handler.postDelayed({ if (generation == version) draft = null }, 1300L)
             }
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED, AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
                 generation++
-                touch = null
+                draft = null
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
-                val before = touch ?: return
-                touch = null
+                val before = draft ?: return
+                draft = null
                 val clicked = ev.eventTime
-                if (ev.packageName?.toString() != WECHAT_PACKAGE || ev.windowId != before.window ||
-                    ev.text.singleOrNull()?.toString() !in listOf("发送", "Send") ||
-                    clicked - before.uptime !in 0..1200 || !available()) return
+                val label = ev.text.singleOrNull()?.toString() ?: ev.contentDescription?.toString()
+                if (ev.packageName?.toString() != WECHAT_PACKAGE || !available() ||
+                    !OwnerObservation.sendClick(before, clicked, ev.windowId, label, ev.action)) return
                 val version = ++generation
                 val attempt = pending.begin(before.session.serverVerificationId)
                 fun currentFrame() = if (active === this && generation == version) {

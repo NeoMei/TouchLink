@@ -14,7 +14,9 @@ class OwnerObservationTest {
                 subscriptionId = input.getString("subscriptionId"), bindingVersion = input.getInt("bindingVersion"))
             val body = input.getString("text")
             val first = fixture.first.copy(session = c, outgoing = listOf("same", body))
-            println(OwnerObservation.produce(fixture.before.copy(session = c, draft = body), 300,
+            val edited = OwnerObservation.edit(fixture.before.copy(session = c, draft = body), 4, body, true, 0)!!
+            check(OwnerObservation.sendClick(edited, 300, 4, "发送", 0))
+            println(OwnerObservation.produce(edited, 300,
                 first, first.copy(uptime = 1100), fixture.now))
         }
     }
@@ -28,6 +30,22 @@ class OwnerObservationTest {
     private val before = OwnerObservation.Frame(session, 4, "same", listOf("same"), 100)
     private val first = before.copy(uptime = 800, outgoing = listOf("same", "same"), draft = "")
     private val second = first.copy(uptime = 1100)
+
+    @Test fun normalTouchUsesFocusedEditThenClickWithoutExploration() {
+        val edited = OwnerObservation.edit(before, 4, "same", true, 0)!!
+        assertTrue(OwnerObservation.sendClick(edited, 5_000, 4, "发送", 0))
+        val report = OwnerObservation.produce(edited, 5_000, first.copy(uptime = 5_420),
+            second.copy(uptime = 5_740), now)!!
+        assertEquals("edit_send_new_right_bubble", report.getString("basis"))
+        assertNull(OwnerObservation.edit(before, 4, "same", false, 0))
+        assertNull(OwnerObservation.edit(before, 4, "same", true, 2097152))
+        assertNull(OwnerObservation.edit(before, 4, "changed", true, 0))
+        assertNull(OwnerObservation.edit(before, 5, "same", true, 0))
+        assertFalse(OwnerObservation.sendClick(edited, 5_000, 4, "发送", 16))
+        assertFalse(OwnerObservation.sendClick(edited, 5_000, 5, "发送", 0))
+        assertFalse(OwnerObservation.sendClick(edited, 5_000, 4, "转发", 0))
+        assertFalse(OwnerObservation.sendClick(edited, 16_000, 4, "发送", 0))
+    }
 
     @Test fun interruptedFramesReleaseOnlyTheirProvisionalHold() {
         val holds = OwnerHolds()
