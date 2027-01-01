@@ -15,6 +15,7 @@ from app.core.security import constant_time_equals, hash_secret
 from app.db.models import Device, infer_device_type, utcnow
 from app.gateway.ws_hub import RpcCallError
 from app.services.dispatch import CAP as DISPATCH_CAP
+from app.services import owner_events
 from app.services.login_verification import CAPABILITY, REPORT, Evidence, accept_evidence, check_pending_prompt
 from app.services.wechat_cs_device_assignment import (
     MANAGED_PROFILE_CAPABILITY,
@@ -388,7 +389,14 @@ async def device_ws_endpoint(
                     if ws_hub.get_session(device_id) is not session_obj:
                         break
                     evt = DeviceEventPush.model_validate(params)
-                    if evt.type == "WECHAT_CHAT_LIVE":
+                    if evt.type == owner_events.EVENT:
+                        # Never overtake an earlier WECHAT_CHAT_LIVE on this connection.
+                        if not _enqueue_rpc_event(
+                            ws_hub=ws_hub, dispatcher=dispatcher, device_id=device_id, session_obj=session_obj,
+                            req_id=req_id, event_type=evt.type, payload=evt.payload, owner_db=db,
+                        ):
+                            await _safe_send_error(ws_hub, session_obj, req_id, -32010, "Session disconnected")
+                    elif evt.type == "WECHAT_CHAT_LIVE":
                         if not _enqueue_live_chat_event(
                             ws_hub=ws_hub,
                             dispatcher=dispatcher,
@@ -535,6 +543,7 @@ def _enqueue_rpc_event(
     event_type: str,
     payload: dict[str, Any],
     enqueue_fn=None,
+    owner_db=None,
 ) -> bool:
     async def _send_res(res_payload: dict[str, Any]) -> None:
         if req_id and not session_obj.closed and ws_hub.get_session(device_id) is session_obj:
@@ -551,7 +560,10 @@ def _enqueue_rpc_event(
         if session_obj.closed or ws_hub.get_session(device_id) is not session_obj:
             return
         try:
-            evt_res = await dispatcher.handle_device_event(device_id, event_type, payload)
+            if owner_db is not None and event_type == owner_events.EVENT:
+                evt_res = await owner_events.manual(owner_db, ws_hub, session_obj, device_id, payload)
+            else:
+                evt_res = await dispatcher.handle_device_event(device_id, event_type, payload)
             await _send_res(evt_res if isinstance(evt_res, dict) else {"ok": True})
         except Exception as exc:
             logger.warning(

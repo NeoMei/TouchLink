@@ -330,6 +330,9 @@ async def apply(db, hub, token_hash, key, peer, result):
             outbound.status = "ui_displayed" if native else "failed"
             outbound.delivery_confidence = "ui_verified" if native else "failed"
             outbound.completed_at = outbound.updated_at = utcnow()
+            if native and settings.superbots_owner_events:
+                from app.services.owner_events import echo
+                await echo(session, scope, hub, row, outbound)
         return _view(row)
 
 

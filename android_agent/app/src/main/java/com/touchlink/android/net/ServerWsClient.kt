@@ -1102,6 +1102,7 @@ class ServerWsClient(
             put("screen_h", h)
             put("capabilities", JSONArray(caps).apply {
                 if (BuildConfig.SB_DISPATCH) put(DispatchJournal.CAPABILITY)
+                if (BuildConfig.SB_OWNER_EVENTS) put(com.touchlink.android.wechat.OwnerObservation.CAPABILITY)
             })
             put("installed_packages", JSONArray(installed))
             put("esp32_ready", ble.state.value == BleConnState.READY)
@@ -1225,6 +1226,7 @@ class ServerWsClient(
             put("a11y_enabled", AgentAccessibilityService.connected.value)
             put("capabilities", JSONArray(caps).apply {
                 if (BuildConfig.SB_DISPATCH) put(DispatchJournal.CAPABILITY)
+                if (BuildConfig.SB_OWNER_EVENTS) put(com.touchlink.android.wechat.OwnerObservation.CAPABILITY)
             })
             put("esp32_ready", ble.state.value == BleConnState.READY)
             put("esp32_touch_ready", ble.espTouchReady.value)

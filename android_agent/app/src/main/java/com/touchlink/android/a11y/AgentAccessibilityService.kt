@@ -1647,6 +1647,9 @@ class AgentAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        if (com.touchlink.android.BuildConfig.SB_OWNER_EVENTS) {
+            com.touchlink.android.wechat.OwnerObserver.active?.event(this, event)
+        }
         if (com.touchlink.android.wechat.PrimaryWeChatLaunch.interruptsSelection(event.eventType)) {
             selectionInputVersion++
         }
