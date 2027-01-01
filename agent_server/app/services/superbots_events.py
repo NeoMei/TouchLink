@@ -209,6 +209,17 @@ def _capture(ev: WeChatCsInboundEvent, source: Source, stream: EventStream) -> s
     return "capabilities"
 
 
+# Only original capture and authorization evidence belongs to the offer.
+# Operator forwarding status/retries can change after the event is delivered.
+_EVIDENCE_FIELDS = (
+    "capture_kind", "real_device", "verified_wechat_id", "android_user_id", "clone_slot",
+    "wechat_clone_slot", "binding_version", "source_mode", "source_proof", "capture_consent_mode",
+    "observed_header_title", "stable_contact_id", "stable_contact_id_verified", "identity_confidence",
+    "contact_verification_id", "customer_ref", "role", "live_chat", "history_backfill", "is_history",
+    "section_time", "takeover_version", "human_takeover", "collect_only", "auto_reply_allowed", "reply_allowed",
+)
+
+
 def _envelope(ev: WeChatCsInboundEvent, source: Source, stream: EventStream) -> dict:
     identity = source.identity()
     identity.pop("deviceRef")
@@ -219,7 +230,7 @@ def _envelope(ev: WeChatCsInboundEvent, source: Source, stream: EventStream) -> 
     version = _ref("evidence", stream.id, ev.id, ev.seq, ev.event_type, ev.direction, ev.customer_id,
                    ev.source_msg_id, ev.msg_type, ev.content_text, _as_utc(ev.occurred_at).isoformat(),
                    kind, ev.is_group, ev.reconcile_warning, ev.needs_read_confirm,
-                   json.dumps(m, sort_keys=True, separators=(",", ":")))
+                   {key: m[key] for key in _EVIDENCE_FIELDS if key in m})
     item = {
         **identity, "streamId": stream.id, "seq": ev.seq, "kind": kind,
         "eventId": _ref("event", source.sub.id, ev.id),

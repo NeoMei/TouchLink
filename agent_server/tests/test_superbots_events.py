@@ -346,3 +346,30 @@ async def test_parallel_open_page_and_ack_never_reset_the_cursor_or_cross_a_bind
         await post(client, auth, "pull", stream, 403)
         await post(client, auth, "resolve", refs(pages[0]["events"][0]), 403)
         await post(client, auth, "ack", {**stream, "ackSeq": last}, 403)
+
+
+async def test_forwarding_retries_do_not_change_an_offer_but_evidence_changes_do(server):
+    app, client, _, _ = server
+    db = app.state.db
+    async with authorized(server) as (auth, proof, sid, cid):
+        opened = await post(client, auth, "open", proof)
+        stream = {"streamId": opened["streamId"]}
+        seq = await append(db, sid, cid)
+        async with db.session_factory() as session, session.begin():
+            row = await session.scalar(select(WeChatCsInboundEvent).where(
+                WeChatCsInboundEvent.subscription_id == sid, WeChatCsInboundEvent.seq == seq))
+            row.meta_json = {**row.meta_json, "forward_status": "pending", "human_takeover": True,
+                             "collect_only": True, "auto_reply_allowed": False}
+        event, = (await post(client, auth, "pull", stream))["events"]
+        async with db.session_factory() as session, session.begin():
+            updated = await session.get(WeChatCsInboundEvent, row.id)
+            updated.meta_json = {**updated.meta_json, "forward_status": "sent", "forward_attempts": 2,
+                                 "forward_retry_at": 100}
+        assert (await post(client, auth, "pull", stream))["events"] == [event]
+        assert (await post(client, auth, "resolve", refs(event)))["readOnly"]
+        ack = {**stream, "ackSeq": seq}
+        assert await post(client, auth, "ack", ack) == ack
+        async with db.session_factory() as session, session.begin():
+            updated = await session.get(WeChatCsInboundEvent, row.id)
+            updated.meta_json = {**updated.meta_json, "contact_verification_id": "changed"}
+        await post(client, auth, "resolve", refs(event), 404)
