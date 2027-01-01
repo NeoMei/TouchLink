@@ -2410,7 +2410,8 @@ async def test_reception_health_is_session_scoped_and_distinct_from_send_and_unr
         assert status["account_snapshot"]["wechat_login_state"] == "logged_in"
         assert status["reception"]["code"] == "RECEPTION_UNKNOWN"
         baseline = dict(a11y_enabled=True, screen_on=True, capabilities=caps, wechat_listener_enabled=True,
-                        wechat_listener_connected=True, wechat_unlocked=True, wechat_window_ocr=True, wechat_patrol_age_ms=1000)
+                        wechat_listener_connected=True, wechat_unlocked=True, wechat_window_ocr=True,
+                        wechat_patrol_age_ms=1000, wechat_scan_age_ms=2500)
         for change, code in [
             ({"wechat_listener_connected": False}, "NOTIFICATION_DISCONNECTED"),
             ({"wechat_listener_enabled": False}, "NOTIFICATION_DISABLED"),
@@ -2419,6 +2420,11 @@ async def test_reception_health_is_session_scoped_and_distinct_from_send_and_unr
             ({"a11y_enabled": False}, "ACCESSIBILITY_UNAVAILABLE"),
             ({"wechat_window_ocr": False}, "WINDOW_OCR_UNAVAILABLE"),
             ({"wechat_patrol_age_ms": 65000}, "PATROL_STALLED"),
+            # An active loop can still be stuck behind a USB dialog or an app chooser.
+            ({"wechat_scan_age_ms": 169000}, "PATROL_STALLED"),
+            ({"wechat_scan_age_ms": 110000}, ""),
+            ({"wechat_scan_age_ms": -1}, "RECEPTION_UNKNOWN"),
+            ({"wechat_scan_age_ms": None}, "RECEPTION_UNKNOWN"),
             ({}, ""),
         ]:
             await phone._call("device.heartbeat", {**baseline, **change})

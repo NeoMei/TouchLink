@@ -2451,6 +2451,12 @@ async def _reception_snapshot(session, hub, sub: ServiceSubscription) -> dict[st
         code = "PATROL_STALLED"
     elif pending_hints:
         code = "HINT_UNRESOLVED"
+    elif info["scan_age_ms"] is None:
+        code = "RECEPTION_UNKNOWN"
+    # A ticking loop behind a system dialog cannot read WeChat. Allow two
+    # idle scan intervals for navigation and OCR before warning the operator.
+    elif info["scan_age_ms"] > 120_000:
+        code = "PATROL_STALLED"
     else:
         code = ""
     return {**info, "pending_hints": pending_hints, "ready": not code, "code": code}
