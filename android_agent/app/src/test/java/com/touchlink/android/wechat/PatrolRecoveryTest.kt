@@ -4,6 +4,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PatrolRecoveryTest {
+    @Test fun aLiveRoundReservesTimeForSixReadsWithoutAddingAttempts() {
+        val tracker = ManagedContactReconcileTracker()
+        val ids = listOf("a", "b")
+        tracker.syncEpoch("sub", 2, "live", true)
+        tracker.markReconciled("b")
+        val started = 10_000L
+        var now = started
+        fun next(at: Long) = tracker.nextPendingContactId(ids, at, hasLiveInbound = true)
+        assertEquals("a", next(now))
+        for (delay in listOf(15_000L, 15_000L, 60_000L, 120_000L, 180_000L)) {
+            now += 45_000L // navigation and slow OCR
+            tracker.recordAttempt("a", now)
+            now += delay
+            assertNull(next(now - 1))
+            assertEquals("a", next(now))
+        }
+        tracker.recordAttempt("a", now + 45_000L)
+        assertTrue(now + 45_000L - started < 12 * 60_000L)
+        assertNull(next(now + 1_000_000L))
+        assertFalse(tracker.isComplete(ids))
+        tracker.syncEpoch("sub", 2, "next", true)
+        assertEquals("a", next(now + 50_000L))
+    }
+
     @Test fun aSlowPatrolReadStillRequiresTheSameLiveWindow() {
         assertTrue(PatrolRecovery.PATROL_OCR_MS in 10_000L..15_000L)
         assertTrue(PatrolRecovery.usableScan(10,10,10,true,false))

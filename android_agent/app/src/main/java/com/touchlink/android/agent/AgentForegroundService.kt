@@ -4813,7 +4813,14 @@ class AgentForegroundService : Service() {
                 }
             )
             if (canDriveForegroundForReconcile) {
-                val nextReconcileId = managedReconcileTracker.nextPendingContactId(expectedReconcileIds, System.currentTimeMillis())
+                val nextReconcileId = managedReconcileTracker.nextPendingContactId(
+                    expectedReconcileIds, System.currentTimeMillis(),
+                    // All managed visits must finish before an incoming turn can resume.
+                    hasLiveInbound = managedSeeds.any { seed ->
+                        seed.liveRole == "customer" &&
+                            profile.reconcileTailProofs.containsKey("live:${seed.stableContactId}")
+                    },
+                )
                 val nextSeed = nextReconcileId?.let { sid ->
                     managedSeeds.firstOrNull { it.stableContactId == sid }
                 }

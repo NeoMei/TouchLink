@@ -547,6 +547,7 @@ internal class ManagedContactReconcileTracker {
         nowMs: Long,
         retryCooldownMs: Long = 15_000L,
         maxAttemptsPerEpoch: Int = 3,
+        hasLiveInbound: Boolean = false,
     ): String? {
         if (!active || expectedIds.isEmpty()) return null
         val hardCap = maxAttemptsPerEpoch + 3
@@ -558,6 +559,11 @@ internal class ManagedContactReconcileTracker {
             val lastAt = lastAttemptAtMsById[sid] ?: 0L
             val cooldown = when {
                 attempts < maxAttemptsPerEpoch -> retryCooldownMs
+                // A proven incoming turn has a 15-minute reply window. Leave
+                // room for navigation, OCR and generation within the same cap.
+                hasLiveInbound && attempts == maxAttemptsPerEpoch -> maxOf(60_000L, retryCooldownMs)
+                hasLiveInbound && attempts == maxAttemptsPerEpoch + 1 -> maxOf(120_000L, retryCooldownMs)
+                hasLiveInbound -> maxOf(180_000L, retryCooldownMs)
                 attempts == maxAttemptsPerEpoch -> maxOf(120_000L, retryCooldownMs)
                 attempts == maxAttemptsPerEpoch + 1 -> maxOf(300_000L, retryCooldownMs)
                 else -> maxOf(900_000L, retryCooldownMs)
