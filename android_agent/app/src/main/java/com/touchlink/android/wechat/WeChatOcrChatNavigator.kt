@@ -1377,8 +1377,8 @@ internal object WeChatOcrChatNavigator {
         // goes through normal OCR without an extra screenshot or tap.
         val readForPatrol = readCurrentChat || notificationPost != null
         suspend fun readForNavigation(compare: InPlaceReply? = null) = captureSilentPrimaryWindowOcr(
-            svc, contrastConflictRecheck = readForPatrol || reconcileRead || compare != null, recordReplyScreen = readForPatrol,
-            ocrTimeoutMs = if (readForPatrol || reconcileRead || compare != null) PatrolRecovery.PATROL_OCR_MS else 5_500L,
+            svc, contrastConflictRecheck = readForPatrol || compare != null, recordReplyScreen = readForPatrol,
+            ocrTimeoutMs = if (readForPatrol || compare != null) PatrolRecovery.PATROL_OCR_MS else 5_500L,
             compareArrival = compare,
         )
         val first = readForNavigation(inPlace)

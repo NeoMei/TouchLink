@@ -4779,7 +4779,6 @@ class AgentForegroundService : Service() {
         var autoEnteredFromPatrol = false
         var autoEnteredForReconcile = false
         var directVisitId: String? = null
-        var reconcileArrival: WeChatOcrChatNavigator.WindowOcrFrame? = null
         if (targetToOpen != null) {
             val sid = targetToOpen.stableContactId
             if (!PatrolRecovery.freshWake(nowMs, recentNotifTextByContact[sid]?.second ?: 0L)) {
@@ -4947,7 +4946,6 @@ class AgentForegroundService : Service() {
                             if (nav.ok) {
                                 autoEnteredFromPatrol = true
                                 directVisitId = nextSeed.stableContactId
-                                if (nextSeed.liveRole == "customer") reconcileArrival = nav.frame
                                 managedReconcileTracker.beginVisit(nextSeed.stableContactId)
                                 autoEnteredForReconcile = true
                             }
@@ -5770,22 +5768,37 @@ class AgentForegroundService : Service() {
                 !hasExplicitTrigger && !hasFreshNotif && sameRound() && PatrolRecovery.confirmedLiveText(
                     parsedBubbles, frame.blocks, serverTail, profile.reconcileTailProofs["live:$sid"],
                 )
-            val repeated = !confirmedSequence && !confirmedLive && matchesKnownTail && candidates.isEmpty() &&
-                !hasExplicitTrigger && !hasFreshNotif && autoEnteredForReconcile && directVisitId == sid &&
-                sameRound() && !inboundProof.isNullOrBlank() && reconcileArrival?.let { prior ->
-                    val first = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
-                        blocks = prior.blocks, requiredTargetName = activeContact.displayTitle,
-                    )
-                    PatrolRecovery.confirmedRepeatedInbound(
-                        prior, frame, first, parsedBubbles, activeContact.displayTitle, serverTail, tailDigest,
-                        currentInbound = profile.reconcileTailProofs["inbound:$sid"] == inboundProof,
-                    ).also { ok ->
-                        AgentRuntime.log("AUTO_DUTY", "patrol_repeated_read ok=$ok " +
-                            "boundary=${parsedBubbles.hasUncertainInboundBoundary} low=${parsedBubbles.hasLowConfidenceInbound} " +
-                            "first=${PatrolRecovery.confirmedLiveText(first, prior.blocks, serverTail, tailDigest)} " +
-                            "second=${PatrolRecovery.confirmedLiveText(parsedBubbles, frame.blocks, serverTail, tailDigest)}")
-                    }
-                } == true
+            // Keep navigation separate from contact proof. Read a second time only
+            // when a verified inbound tail is blocked solely by an older self row.
+            suspend fun repeatReadForOlderSelfWarning(): Boolean {
+                if (confirmedSequence || confirmedLive || !matchesKnownTail || candidates.isNotEmpty() ||
+                    hasExplicitTrigger || hasFreshNotif || !autoEnteredForReconcile || directVisitId != sid ||
+                    !sameRound() || inboundProof.isNullOrBlank() || !stillCurrent() ||
+                    parsedBubbles.uncertainDetail != WeChatChatBackfillVerifier.PrivateChatUncertainDetail.RIGHT_SELF_LOW_CONF ||
+                    pendingPrimaryNotifications.isNotEmpty() || svc.inspectImeVisibleForReconcile()
+                ) return false
+                val next = capturePatrolWindow(frame.windowId) ?: return false
+                if (!stillCurrent() || !sameRound() || pendingPrimaryNotifications.isNotEmpty() ||
+                    svc.inspectImeVisibleForReconcile() || next.windowId != frame.windowId ||
+                    (WeChatOcrChatNavigator.classifyScreen(next) as? WeChatOcrChatNavigator.PrimaryScreenKind.PrivateChat)
+                        ?.chatTitle != activeContact.displayTitle
+                ) return false
+                val after = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+                    blocks = next.blocks, requiredTargetName = activeContact.displayTitle,
+                )
+                val current = WeChatIsolationController.getActiveManagedProfile()
+                return PatrolRecovery.confirmedRepeatedInbound(
+                    frame, next, parsedBubbles, after, activeContact.displayTitle, serverTail, tailDigest,
+                    currentInbound = current.reconcileTailProofs["inbound:$sid"] == inboundProof &&
+                        current.knownContactTailDigests[sid] == tailDigest,
+                ).also { ok ->
+                    AgentRuntime.log("AUTO_DUTY", "patrol_repeated_read ok=$ok " +
+                        "boundary=${after.hasUncertainInboundBoundary} low=${after.hasLowConfidenceInbound} " +
+                        "first=${PatrolRecovery.confirmedLiveText(parsedBubbles, frame.blocks, serverTail, tailDigest)} " +
+                        "second=${PatrolRecovery.confirmedLiveText(after, next.blocks, serverTail, tailDigest)}")
+                }
+            }
+            val repeated = repeatReadForOlderSelfWarning()
             if (newlyDeliveredCount > 0 || matchesKnownTail) {
                 markCustomerReconciledIfApplicable(wrappedReceipt = confirmedSequence || confirmedLive || repeated)
             }
