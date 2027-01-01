@@ -11,7 +11,8 @@ from app.config import settings
 from app.core.security import hash_secret
 from app.db.models import LoginVerification, WeChatCsChannelGrant
 from app.services.login_verification import (
-    Identifier, Login, finish, get_check, load_target, read_confirmed, send_command, start, transaction,
+    OWNER_PREFIX, Identifier, Login, OwnerRequest, finish, get_check, load_target, read_confirmed,
+    send_command, start, start_owner, transaction,
 )
 from app.services.wechat_cs_superbots import enforce_rate_limit
 
@@ -52,7 +53,16 @@ async def list_candidates(
         return {"items": [item] if matches else [], "viewRev": item["inventoryRev"]}
 
 
-async def _write(request, scope, key, *, login: Login | None = None, verification_id: str = ""):
+def _purpose(verification_id: str, owner: bool):
+    if (owner and not settings.superbots_owner_confirmation) or (
+        verification_id and verification_id.startswith(OWNER_PREFIX) != owner
+    ):
+        raise HTTPException(404, "UNKNOWN_VERIFICATION")
+
+
+async def _write(request, scope, key, *, login: Login | OwnerRequest | None = None,
+                 verification_id: str = "", owner: bool = False):
+    _purpose(verification_id, owner)
     grant_id, token_hash, phone = scope
     db, hub = request.app.state.db, request.app.state.ws_hub
     digest = hash_secret(f"{grant_id}:{key}")
@@ -75,7 +85,10 @@ async def _write(request, scope, key, *, login: Login | None = None, verificatio
             if login:
                 if target.phone is not phone:
                     raise HTTPException(409, "STALE_INVENTORY")
-                check, dispatch = await start(session, target, login, digest)
+                if isinstance(login, OwnerRequest):
+                    check, dispatch = await start_owner(session, target, login, key)
+                else:
+                    check, dispatch = await start(session, target, login, digest)
             else:
                 check = await get_check(session, target, verification_id)
                 dispatch = bool(check.active_device_id)
@@ -103,6 +116,11 @@ async def start_verification(request: Request, login: Login, key: IdempotencyKey
 
 @router.get("/login-verifications/{verificationId}")
 async def get_verification(request: Request, verificationId: Identifier, scope=Depends(_scope)):
+    return await _read(request, verificationId, scope, False)
+
+
+async def _read(request, verificationId, scope, owner: bool):
+    _purpose(verificationId, owner)
     grant_id, token_hash, _ = scope
     db, hub = request.app.state.db, request.app.state.ws_hub
     async with transaction(db) as session:
@@ -118,3 +136,20 @@ async def cancel_verification(
     request: Request, verificationId: Identifier, key: IdempotencyKey, scope=Depends(_scope),
 ):
     return await _write(request, scope, key, verification_id=verificationId)
+
+
+@router.post("/owner-verifications", status_code=202)
+async def start_owner_verification(request: Request, body: OwnerRequest, key: IdempotencyKey, scope=Depends(_scope)):
+    return await _write(request, scope, key, login=body, owner=True)
+
+
+@router.get("/owner-verifications/{verificationId}")
+async def get_owner_verification(request: Request, verificationId: Identifier, scope=Depends(_scope)):
+    return await _read(request, verificationId, scope, True)
+
+
+@router.post("/owner-verifications/{verificationId}/cancel")
+async def cancel_owner_verification(
+    request: Request, verificationId: Identifier, key: IdempotencyKey, scope=Depends(_scope),
+):
+    return await _write(request, scope, key, verification_id=verificationId, owner=True)

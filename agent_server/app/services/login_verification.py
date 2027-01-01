@@ -7,7 +7,7 @@ import json
 import secrets
 import time
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Annotated, Literal
 
@@ -27,6 +27,9 @@ from app.services.wechat_cs_device_assignment import SHARED_POOL_NAMES
 from app.services.wechat_cs_superbots import _as_utc, _grant_matches_subscription
 
 CAPABILITY = "wechat_login_verification_v1"
+OWNER_CAPABILITY = "wechat_owner_confirmation_v1"
+OWNER_PREFIX = "own_"
+Hex = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 COMMAND = "wechat.loginVerification"
 REPORT = "wechat.loginVerificationEvent"
 TTL = 120
@@ -55,6 +58,25 @@ class Login(BaseModel):
         return self
 
 
+class OwnerRequest(BaseModel):
+    """Opaque refs only. No session cookie, WeChat ID or SSO user ID crosses this API."""
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+    requestId: Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
+    tenantId: Identifier
+    accountId: Identifier
+    memberId: Identifier
+    checkRef: Hex
+    principalRef: Hex
+    subjectRef: Hex
+    deviceRef: Hex
+    instanceRef: Hex
+    epoch: Revision
+    authRev: Revision
+    grantRev: Revision
+    expectedRev: int = Field(ge=0, le=2147483646)
+
+
 class Evidence(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -67,6 +89,8 @@ class Evidence(BaseModel):
     authRev: Revision
     seq: int = Field(ge=1, le=4)
     event: Literal["acknowledged", "returning", "confirmed", "rejected", "invalidated"]
+    ownerContext: Hex | None = None
+    ownerConsent: bool | None = None
     observedDigest: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
     reason: Literal[
         "USER_REJECTED", "LOCKED", "IDENTITY_CHANGED", "INSTANCE_UNCERTAIN",
@@ -87,6 +111,14 @@ class Target:
     inventory: LoginInventory
     tenant: str
     blockers: list[str]
+    principal: str = field(default="", repr=False)
+
+    def owner_key(self, verification_id: str) -> str:
+        return _ref("owner-principal", self.grant.id, verification_id, self.principal)
+
+    def can_confirm_owner(self) -> bool:
+        return bool(settings.superbots_owner_confirmation and self.principal and self.phone
+                    and self.phone.owner_registration_valid and self.phone.reception.get("owner_capable"))
 
     def candidate(self) -> dict:
         grant = self.grant
@@ -105,6 +137,7 @@ class Target:
     def identity(self, check: LoginVerification) -> dict:
         candidate = self.candidate()
         return {
+            **({"ownerContext": check.request_hash} if check.id.startswith(OWNER_PREFIX) else {}),
             "verificationId": check.id,
             "candidateId": candidate["candidateId"],
             "inventoryRev": check.inventory_rev,
@@ -124,7 +157,8 @@ class Target:
         if check.state == "confirmed":
             data.update(
                 subjectRef=_ref("subject", self.tenant or self.grant.user_id, "wechat", self.grant.wechat_id),
-                proofRef=_ref("proof", check.id, check.request_hash, check.session_id, check.inventory_rev),
+                proofRef=_ref("owner-proof" if check.id.startswith(OWNER_PREFIX) else "proof",
+                              check.id, check.request_hash, check.session_id, check.inventory_rev),
             )
         if check.reason:
             data["reason"] = check.reason
@@ -201,7 +235,7 @@ async def load_target(session: AsyncSession, hub, grant_id: str, token_hash: str
     elif inventory.fingerprint != fingerprint:
         inventory.fingerprint = fingerprint
         inventory.revision += 1
-    return Target(grant, device, phone, inventory, tenant, blockers)
+    return Target(grant, device, phone, inventory, tenant, blockers, (user.unihub_user_id or "").strip())
 
 
 def finish(check: LoginVerification, state: str, reason: str = "") -> None:
@@ -216,6 +250,10 @@ def refresh(check: LoginVerification, target: Target) -> None:
         return
     if _as_utc(check.expires_at) <= utcnow():
         finish(check, "expired", "TIMEOUT")
+    elif check.id.startswith(OWNER_PREFIX) and (
+        not target.can_confirm_owner() or check.start_key != target.owner_key(check.id)
+    ):
+        finish(check, "rejected", "OWNER_CHANGED")
     elif (check.grant_id != target.grant.id or check.inventory_rev != target.inventory.revision
           or target.blockers or not target.phone or check.session_id != target.phone.ws_session_id):
         finish(check, "rejected", target.blockers[0] if target.blockers else "IDENTITY_CHANGED")
@@ -234,6 +272,36 @@ async def start(session: AsyncSession, target: Target, body: Login, key: str):
         raise HTTPException(409, "STALE_INVENTORY")
     if target.blockers or not target.phone:
         raise HTTPException(409, target.blockers[0] if target.blockers else "OFFLINE")
+    return await _reserve(session, target, secrets.token_hex(16), request_hash, key)
+
+
+async def start_owner(session: AsyncSession, target: Target, body: OwnerRequest, key: str):
+    if key != body.requestId or not target.can_confirm_owner():
+        raise HTTPException(409, "OWNER_UNAVAILABLE")
+    # Only the native SB session of the TL device owner can request consent.
+    # Neither a channel grant alone nor a workspace administrator is an identity.
+    uid_ref = hash_secret("sb-owner-v1:" + body.requestId + ":" + target.principal)
+    identity = target.candidate()
+    subject = _ref("subject", target.tenant or target.grant.user_id, "wechat", target.grant.wechat_id)
+    account = "app_" + hash_secret(json.dumps([body.tenantId, "wechat", subject], separators=(",", ":")))
+    if (not constant_time_equals(body.principalRef, uid_ref) or body.accountId != account
+            or body.subjectRef != subject or body.epoch != target.inventory.revision
+            or body.authRev != target.grant.binding_version or body.deviceRef != identity["deviceRef"]
+            or body.instanceRef != identity["instanceRef"] or target.blockers):
+        raise HTTPException(409, "OWNER_UNAVAILABLE")
+    check_id = OWNER_PREFIX + body.requestId
+    fingerprint = hash_secret(json.dumps(body.model_dump(), sort_keys=True, separators=(",", ":")))
+    existing = await session.get(LoginVerification, check_id, with_for_update=True)
+    if existing:
+        if (existing.grant_id != target.grant.id or existing.request_hash != fingerprint
+                or existing.start_key != target.owner_key(check_id)):
+            raise HTTPException(409, "IDEMPOTENCY_CONFLICT")
+        refresh(existing, target)
+        return existing, False
+    return await _reserve(session, target, check_id, fingerprint, target.owner_key(check_id))
+
+
+async def _reserve(session, target, check_id: str, request_hash: str, key: str):
     active = await session.scalar(select(LoginVerification).where(
         LoginVerification.active_device_id == target.device.id,
     ).with_for_update())
@@ -244,7 +312,7 @@ async def start(session: AsyncSession, target: Target, body: Login, key: str):
             raise HTTPException(409, "VERIFICATION_IN_PROGRESS")
         await session.flush()
     check = LoginVerification(
-        id=secrets.token_hex(16), grant_id=target.grant.id, start_key=key, request_hash=request_hash,
+        id=check_id, grant_id=target.grant.id, start_key=key, request_hash=request_hash,
         active_device_id=target.device.id, session_id=target.phone.ws_session_id,
         inventory_rev=target.inventory.revision, expires_at=utcnow() + timedelta(seconds=TTL),
     )
@@ -268,6 +336,8 @@ def command(target: Target, check: LoginVerification, kind: str) -> dict:
         "expiresAt": _as_utc(check.expires_at).isoformat(),
     }
     if kind == "verify":
+        if check.id.startswith(OWNER_PREFIX):
+            params["kind"] = "verifyOwner"
         params["challenge"] = _ref("challenge", check.id, check.session_id)
         params["expectedDigest"] = hash_secret("match:" + params["challenge"] + ":" + target.grant.wechat_id)
     return params
@@ -319,6 +389,11 @@ async def check_pending_prompt(db, hub, phone: DeviceSession) -> None:
         )
 
 
+def _observed(check: LoginVerification, challenge: str, account: str) -> str:
+    purpose = "owner-proof:" + check.request_hash if check.id.startswith(OWNER_PREFIX) else "proof"
+    return hash_secret(f"{purpose}:{challenge}:{account}")
+
+
 async def accept_evidence(db, hub, phone: DeviceSession, event: Evidence) -> dict:
     denied = {"accepted": False}
     if (not settings.superbots_login_verification or not phone.registered
@@ -340,6 +415,10 @@ async def accept_evidence(db, hub, phone: DeviceSession, event: Evidence) -> dic
         if (not check.active_device_id or target.phone is not phone
                 or any(getattr(event, k) != v for k, v in target.identity(check).items())):
             return denied
+        owner = check.id.startswith(OWNER_PREFIX)
+        if (owner != (event.ownerContext is not None)
+                or (event.ownerConsent is True) != (owner and event.event == "confirmed")):
+            return denied
         if check.state == "acknowledged" and (event.seq, event.event) in (
             (1, "acknowledged"), (2, "returning"),
         ) and event.seq == check.seq:
@@ -353,7 +432,7 @@ async def accept_evidence(db, hub, phone: DeviceSession, event: Evidence) -> dic
             check.seq = 2
         elif event.event == "confirmed" and check.state == "acknowledged" and check.seq == 2:
             challenge = _ref("challenge", check.id, check.session_id)
-            if not constant_time_equals(event.observedDigest or "", hash_secret("proof:" + challenge + ":" + target.grant.wechat_id)):
+            if not constant_time_equals(event.observedDigest or "", _observed(check, challenge, target.grant.wechat_id)):
                 target.inventory.revision += 1
                 finish(check, "rejected", "IDENTITY_CHANGED")
             else:
@@ -388,7 +467,7 @@ async def read_confirmed(db, hub, target, check, token_hash: str) -> dict:
         fresh = await load_target(session, hub, target.grant.id, token_hash)
         current = await get_check(session, fresh, check.id)
         if current.state == "confirmed":
-            expected = hash_secret("proof:" + challenge + ":" + fresh.grant.wechat_id)
+            expected = _observed(current, challenge, fresh.grant.wechat_id)
             if (fresh.phone is not target.phone or not isinstance(reply, dict)
                     or reply.get("verificationId") != current.id
                     or not constant_time_equals(str(reply.get("observedDigest", "")), expected)):

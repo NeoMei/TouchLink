@@ -69,6 +69,7 @@ internal class LoginVerificationController(
         if (BuildConfig.LOGIN_VERIFICATION && primaryProfile() && AgentAccessibilityService.connected.value) {
             buildList {
                 add(LoginVerification.CAPABILITY)
+                if (BuildConfig.OWNER_CONFIRMATION) add(LoginVerification.OWNER_CAPABILITY)
                 if (BuildConfig.LISTENER_READY) add(ListenerReady.CAPABILITY)
             }
         } else emptyList()
@@ -163,9 +164,9 @@ internal class LoginVerificationController(
                     }
                     send(connection, JSONObject().put("jsonrpc", "2.0").put("id", rpcId).put("result", result))
                 }
-                "verify" -> {
+                "verify", "verifyOwner" -> {
                     val now = SystemClock.elapsedRealtime()
-                    val check = LoginVerification.parse(params, device, System.currentTimeMillis(), now) ?: return@launch
+                    val check = LoginVerification.parse(params, device, System.currentTimeMillis(), now, BuildConfig.OWNER_CONFIRMATION) ?: return@launch
                     seen.entries.removeAll { it.value <= now }
                     if (seen.putIfAbsent(check.id, now + 120_000) != null) return@launch
                     val p = Pending(connection, check)
@@ -244,9 +245,13 @@ internal class LoginVerificationController(
             setTextColor(Color.WHITE)
             panel.addView(this)
         }
-        val heading = "SuperBots 核验主微信 · ${p.check.maskedIdentity}"
+        val owner = p.check.ownerContext
+        val heading = if (owner != null) "授权本人回复 · ${p.check.maskedIdentity}" else "SuperBots 核验主微信 · ${p.check.maskedIdentity}"
         val title = label(heading, 17f)
-        val hint = label("请打开主微信「我」页，核对微信号后再确认。仅核验身份，不会发消息或开启接待。", 14f)
+        val instructions = if (owner != null)
+            "请核对电脑上的确认码 ${owner.take(8)}，打开主微信「我」页。仅在你本人发起时，允许同一登录人在 SuperBots 用此微信号直接回复客户。本次不会发送消息。"
+        else "请打开主微信「我」页，核对微信号后再确认。仅核验身份，不会发消息或开启接待。"
+        val hint = label(instructions, 14f)
         val controls = LinearLayout(service).also { panel.addView(it) }
         fun button(value: String, click: (Button) -> Unit) = Button(service).apply {
             text = value
@@ -267,10 +272,10 @@ internal class LoginVerificationController(
                 require(intent.component?.packageName == WECHAT_PACKAGE)
                 context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
-            hint.text = "请手动进入主微信「我」页。若未打开，请从桌面进入主微信。"
+            hint.text = if (owner != null) instructions else "请手动进入主微信「我」页。若未打开，请从桌面进入主微信。"
         }
         val deny = button("拒绝") { reject(p, "USER_REJECTED") }
-        button("确认核验") { confirm ->
+        button(if (owner != null) "授权本人回复" else "确认核验") { confirm ->
             if (p.confirming) return@button
             p.confirming = true
             confirm.isEnabled = false
@@ -298,10 +303,11 @@ internal class LoginVerificationController(
                     close(p)
                     return@launch
                 }
-                hint.text = "已回传，请留在「我」页并在电脑完成绑定。离开页面将使本次核验失效。"
+                hint.text = if (owner != null) "请停留在「我」页，在电脑完成本人授权。已生效的授权须在电脑撤销。"
+                else "已回传，请留在「我」页并在电脑完成绑定。离开页面将使本次核验失效。"
                 open.visibility = View.GONE
                 confirm.visibility = View.GONE
-                deny.text = "结束核验（不改变已有绑定）"
+                deny.text = if (owner != null) "结束本次确认" else "结束核验（不改变已有绑定）"
                 // The proof still requires this Me tab. Only close() may resume RPCs and patrol.
             }
         }

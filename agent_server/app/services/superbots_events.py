@@ -124,7 +124,7 @@ async def lock_source(session: AsyncSession, hub, token_hash: str) -> Source:
 
 async def open_stream(session: AsyncSession, source: Source, verification_id: str, proof: str) -> dict:
     checks = Base.metadata.tables.get("superbots_login_verifications")
-    if checks is None:
+    if checks is None or verification_id.startswith("own_"):
         raise HTTPException(409, "VERIFICATION_REQUIRED")
     check = (await session.execute(select(checks).where(
         checks.c.id == verification_id, checks.c.grant_id == source.grant.id,

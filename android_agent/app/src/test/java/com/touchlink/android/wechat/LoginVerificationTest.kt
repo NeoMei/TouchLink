@@ -23,15 +23,17 @@ class LoginVerificationTest {
         @JvmStatic fun main(args: Array<String>) {
             val fixture = LoginVerificationTest()
             val params = JSONObject(readln())
-            val check = requireNotNull(LoginVerification.parse(params, "target", System.currentTimeMillis(), 0))
+            val check = requireNotNull(LoginVerification.parse(params, "target", System.currentTimeMillis(), 0, allowOwner = true))
             val observed = requireNotNull(check.read(fixture.me(), check.challenge).digest)
             println(check.event("acknowledged"))
             println(check.event("returning"))
             println(check.event("confirmed", digest = observed))
-            val fresh = JSONObject(readln())
-            require(check.matches(fresh))
-            val proof = requireNotNull(check.read(fixture.me(), fresh.getString("challenge")).digest)
-            println(JSONObject().put("verificationId", check.id).put("observedDigest", proof))
+            do {
+                val fresh = JSONObject(readlnOrNull() ?: break)
+                require(check.matches(fresh))
+                val proof = requireNotNull(check.read(fixture.me(), fresh.getString("challenge")).digest)
+                println(JSONObject().put("verificationId", check.id).put("observedDigest", proof))
+            } while (check.ownerContext != null)
         }
     }
 
@@ -72,6 +74,24 @@ class LoginVerificationTest {
             node(3, "服务", 420), node(4, "收藏", 520), node(5, "设置", 820),
         ),
     )
+
+    @Test fun independentOwnerPurposeRequiresOptInAndPinsTheExactRequest() {
+        val context = "c".repeat(64)
+        val params = command().put("kind", "verifyOwner").put("ownerContext", context)
+            .put("verificationId", "own_" + "1".repeat(32))
+        assertNull(parse(params))
+        val owner = LoginVerification.parse(params, "phone1", wall, 0, allowOwner = true)!!
+        assertEquals(context, owner.ownerContext)
+        assertFalse(owner.matches(JSONObject(params.toString()).put("ownerContext", "f".repeat(64))))
+        assertNull(LoginVerification.parse(JSONObject(params.toString()).put("kind", "verify"), "phone1", wall, 0, true))
+        val proof = owner.read(me(), challenge).digest
+        assertEquals(hash("owner-proof:$context:$challenge:$account"), proof)
+        assertFalse(owner.event("acknowledged").getJSONObject("params").has("ownerConsent"))
+        owner.event("returning")
+        val confirmed = owner.event("confirmed", digest = proof).getJSONObject("params")
+        assertTrue(confirmed.getBoolean("ownerConsent"))
+        assertEquals(context, confirmed.getString("ownerContext"))
+    }
 
     @Test fun bindsDeviceAppSlotVersionsAndDeadline() {
         val check = parse(command())!!

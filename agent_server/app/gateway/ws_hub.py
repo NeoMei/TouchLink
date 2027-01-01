@@ -63,6 +63,7 @@ class DeviceSession:
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     registered_readers: tuple[str, ...] = ()
     login_registration_valid: bool = False
+    owner_registration_valid: bool = False
     dispatch_registration_valid: bool = False
     login_cancel_params: dict[str, Any] | None = None
     login_command_lock: asyncio.Lock = field(default_factory=asyncio.Lock)

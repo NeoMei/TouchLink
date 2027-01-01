@@ -43,10 +43,12 @@ android {
         applicationId = "com.touchlink.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 79
-        versionName = "0.6.65"
+        versionCode = 80
+        versionName = "0.6.66"
         buildConfigField("boolean", "LISTENER_READY",
             (enableLoginVerification && providers.gradleProperty("touchlink.listenerReady").orNull == "true").toString())
+        buildConfigField("boolean", "OWNER_CONFIRMATION",
+            (enableLoginVerification && providers.gradleProperty("touchlink.ownerConfirmation").orNull == "true").toString())
         buildConfigField("boolean", "LOGIN_VERIFICATION", enableLoginVerification.toString())
         buildConfigField("boolean", "PPOCR_ENABLED", enablePpOcrPilot.toString())
         buildConfigField("boolean", "SB_OWNER_EVENTS", (providers.gradleProperty("touchlink.ownerEvents").orNull == "true").toString())

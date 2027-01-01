@@ -17,7 +17,8 @@ internal class LoginVerification private constructor(
     val id = identity.getString("verificationId")
     var seq = 0
         private set
-    private val reader = PrimaryAccountReader("proof", ::matchesAccount)
+    val ownerContext: String? = identity.opt("ownerContext") as? String
+    private val reader = PrimaryAccountReader(ownerContext?.let { "owner-proof:$it" } ?: "proof", ::matchesAccount)
 
     fun remainingSeconds(elapsed: Long) = ((deadline - elapsed + 999) / 1000).coerceAtLeast(0)
 
@@ -25,7 +26,8 @@ internal class LoginVerification private constructor(
 
     fun matches(params: JSONObject): Boolean =
         params.optString("deviceId") == deviceId && params.optString("slot") == "primary" &&
-            params.optString("app") == "wechat" && keys.all { identity.get(it) == params.opt(it) }
+            params.optString("app") == "wechat" && keys.all { identity.get(it) == params.opt(it) } &&
+            params.opt("ownerContext") == ownerContext
 
     fun event(name: String, reason: String? = null, digest: String? = null): JSONObject {
         check(
@@ -39,6 +41,7 @@ internal class LoginVerification private constructor(
             }
         )
         val params = JSONObject(identity.toString()).put("seq", ++seq).put("event", name)
+        if (name == "confirmed" && ownerContext != null) params.put("ownerConsent", true)
         if (reason != null) params.put("reason", reason)
         if (digest != null) params.put("observedDigest", digest)
         return JSONObject().put("jsonrpc", "2.0").put("method", METHOD + "Event").put("params", params)
@@ -56,6 +59,7 @@ internal class LoginVerification private constructor(
     companion object {
         const val METHOD = "wechat.loginVerification"
         const val CAPABILITY = "wechat_login_verification_v1"
+        const val OWNER_CAPABILITY = "wechat_owner_confirmation_v1"
         private val hex = Regex("[0-9a-f]{64}")
         private val refs = listOf("verificationId", "candidateId", "deviceRef", "instanceRef")
         private val versions = listOf("inventoryRev", "epoch", "authRev")
@@ -63,9 +67,17 @@ internal class LoginVerification private constructor(
         internal fun sha256(value: String) = MessageDigest.getInstance("SHA-256")
             .digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 
-        fun parse(params: JSONObject, deviceId: String, wall: Long, elapsed: Long): LoginVerification? = runCatching {
+        fun parse(params: JSONObject, deviceId: String, wall: Long, elapsed: Long, allowOwner: Boolean = false): LoginVerification? = runCatching {
             require(deviceId.isNotBlank() && params.getString("deviceId") == deviceId)
-            require(params.getString("kind") == "verify" && params.getString("app") == "wechat")
+            val owner = params.getString("kind") == "verifyOwner"
+            require(params.getString("app") == "wechat")
+            if (owner) {
+                require(allowOwner && Regex("own_[a-f0-9]{32}").matches(params.getString("verificationId")))
+                require(hex.matches(params.getString("ownerContext")))
+            } else {
+                require(params.getString("kind") == "verify" && !params.has("ownerContext"))
+                require(!params.getString("verificationId").startsWith("own_"))
+            }
             require(params.getString("slot") == "primary")
             require(refs.all { Regex("[A-Za-z0-9_-]{1,128}").matches(params.getString(it)) })
             require(versions.all { (params.get(it) is Int || params.get(it) is Long) && params.getLong(it) > 0 })
@@ -77,7 +89,10 @@ internal class LoginVerification private constructor(
             require(hex.matches(challenge) && hex.matches(expected))
             require(Regex("""[A-Za-z0-9]\*{3}[A-Za-z0-9_-]{2}""").matches(mask))
             LoginVerification(
-                JSONObject().apply { keys.forEach { put(it, params.get(it)) } },
+                JSONObject().apply {
+                    keys.forEach { put(it, params.get(it)) }
+                    if (owner) put("ownerContext", params.getString("ownerContext"))
+                },
                 deviceId, mask, challenge, expected, expiry, elapsed + (expiry - wall),
             )
         }.getOrNull()
