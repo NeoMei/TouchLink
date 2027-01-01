@@ -62,6 +62,7 @@ class DeviceSession:
     pending_rpcs: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     login_registration_valid: bool = False
+    dispatch_registration_valid: bool = False
     login_cancel_params: dict[str, Any] | None = None
     login_command_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     ws_session_id: str = field(default_factory=lambda: uuid.uuid4().hex)

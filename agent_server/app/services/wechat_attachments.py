@@ -83,17 +83,22 @@ class Attachment:
                     size=len(self.raw), mime=self.mime, customer_ref=customer_ref)
 
 
-async def transfer(hub, device, media, stable, subscription, binding, check, on_commit, proof):
+async def transfer(hub, device, media, stable, subscription, binding, check, on_commit, proof, *,
+                   dispatch=None, expected_session=None):
     """Only commit may send. Keep every chunk and both UI phases on one socket."""
     sess = hub.get_session(device)
-    if not sess or METHOD not in (sess.supported_methods or ()):
+    method = "wechat.dispatchAttachment" if dispatch is not None else METHOD
+    if not sess or (expected_session is not None and sess is not expected_session) or method not in (sess.supported_methods or ()):
         return "failed", "ATTACHMENT_UNSUPPORTED", "手机未启用附件发送，请升级或转人工"
     tx = secrets.token_hex(16)
     base = dict(transfer=tx, expected_stable_contact_id=stable,
                 expected_subscription_id=subscription, expected_binding_version=binding)
 
+    if dispatch is not None:
+        base["dispatch"] = dispatch
+
     async def rpc(phase, timeout=12, **payload):
-        result = await hub.call_rpc(device, METHOD, dict(**base, phase=phase, **payload,
+        result = await hub.call_rpc(device, method, dict(**base, phase=phase, **payload,
                                     deadline_ms=(timeout - 1) * 1000), timeout=timeout, session=sess)
         return result if isinstance(result, dict) else {}
 
@@ -125,6 +130,8 @@ async def transfer(hub, device, media, stable, subscription, binding, check, on_
         commit_started = True
         on_commit()
         result = await rpc("commit", timeout=65, ticket=token)
+        if dispatch is not None and result.get("transfer") == tx:
+            proof["receipt"] = result.get("receipt")
         if result.get("not_clicked") is True and result.get("ok") is False and result.get("transfer") == tx:
             proof["tap_send_ok"] = False
             return rejected(result)
