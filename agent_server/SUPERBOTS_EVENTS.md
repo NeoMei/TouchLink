@@ -66,3 +66,40 @@ SuperBots 在数据库事务外先取件并核对来源，把受控原件交给�
 ```
 
 成功回包 `{"streamId":"S","ackSeq":11}`。重复或迟到 ACK 返回当前水位，不倒退。丢回包可原样重试。确认前逐项复核已交付摘要和连续性，不能确认未交付或已改变的记录。401/403 停止消费，404 表示未开启或原件不可用，409 按 detail 区分核验过期、来源变化、缺口和未交付水位，422 修正参数。异常不得回退至 v1 自动消费。
+
+## 5. 确认本次监听起点 /ready
+
+B10-TL 独立开关默认关闭。服务端同时开启 `SUPERBOTS_LOGIN_VERIFICATION`、`SUPERBOTS_ORDERED_EVENTS`、`SUPERBOTS_LISTENER_READY` 后重启才生效。Android 编译时需同时指定 `-Ptouchlink.loginVerification=true -Ptouchlink.listenerReady=true`。未启用的手机不会声明此能力。关闭服务端最后一项并重启后，开流、拉取、取件和 ACK 仍可独立运行。
+
+SuperBots 在整批名单和授权复核后，按受管端点发起以下请求。只传当前流、当前激活批次、业务授权版本以及本地已连续提交且 TL 已确认的序号。
+
+```json
+{"streamId":"S","activationId":"B","grantRev":2,"expectedSeq":11}
+```
+
+成功示例
+
+```json
+{"streamId":"S","activationId":"B","deviceRef":"D","instanceRef":"I","epoch":7,"authRev":3,"grantRev":2,"startSeq":11,"proofRef":"R"}
+```
+
+- `grantRev` 由 SuperBots 核验并绑定到本次批次。TL 从受管授权、主微信实例及当前设备连接独立确定来源和 `authRev`。预期水位必须同时等于 TL 的连续 ACK、最高已提供序号和当前订阅最新序号，且未读补偿已经结束。
+- 手机需处于受管主微信「我」页，当前登录号清晰可读，通知监听已授权并连接，无障碍和窗口识别可用，巡检与读屏记录有效。TL 向开流的同一认证连接发送一次 `wechat.listenerReady` 随机挑战。手机只读取两次当前窗口并校验账号、实例、权限和监听状态。不导航、不启动应用、不选联系人、不回传原始微信号或页面内容。
+- TL 等待手机时不占用数据库锁。收到匹配的实时证明后，再次锁定并核对授权、连接、水位和补偿代次。重复请求也要重新读屏。成功不改变水位或名单，不提供发送权。
+- SuperBots 收到成功回包后，在本地事务中重新核对批次、设备、实例、登录代次、两种授权版本和连续水位，全部一致才确认该批次。仅处理 `seq > startSeq` 的新事件。超时、旧版本、拒绝、断线、身份不明或任一不一致均不得启用。409 `LISTENER_NOT_CAUGHT_UP` 先处理缺口、补偿和 ACK，其余 409 复核手机及当前授权，再发起新的确认。不能以在线状态、历史证明或 `/open` 代替。
+
+### 隔离回归
+
+从仓库根目录用 Bash 执行。使用临时 PostgreSQL、回环 HTTP、认证测试 WebSocket 和 JVM 合成窗口，不需要手机。
+
+```bash
+(cd android_agent && ./gradlew --offline -Ptouchlink.loginVerification=true -Ptouchlink.listenerReady=true :app:testDebugUnitTest --tests '*ListenerReadyTest' --tests '*LoginVerificationTest')
+classes="$PWD/android_agent/app/build/tmp/kotlin-classes"
+cache="${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1"
+jars=("$cache"/org.json/json/20240303/*/*.jar "$cache"/org.jetbrains.kotlin/kotlin-stdlib/2.0.21/*/*.jar)
+export TOUCHLINK_READY_JVM_CLASSPATH="$classes/debug:$classes/debugUnitTest:$(IFS=:; echo "${jars[*]}")"
+export TOUCHLINK_LOGIN_JVM_CLASSPATH="$TOUCHLINK_READY_JVM_CLASSPATH"
+unset TEST_POSTGRES_URL
+cd agent_server
+python -m pytest -q tests/test_superbots_ready.py tests/test_superbots_events.py tests/test_login_verification.py
+```
