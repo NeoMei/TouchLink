@@ -77,6 +77,18 @@ async def test_membership_loss_and_read_only(server, monkeypatch):
             if "member" in patch:
                 assert "speakerRef" not in item and "text" not in item
         task, frame = await begin(ws, c, auth, query)
+        await answer(ws, frame, {**sample(frame), "latestSeq": 11, "event": event, "canSpeak": False})
+        muted, = (await task).json()["events"]
+        assert muted["mentionRef"] and not muted["mentionEligible"]
+        assert set(muted["help"]) == {"eventId", "groupRef", "reason"}
+        # A lost listener after the request must withhold even a correct, structured reply.
+        task, frame = await begin(ws, c, auth, query)
+        await heartbeat(ws, capabilities=CAPS + [CAP], wechat_listener_connected=False)
+        await answer(ws, frame, {**sample(frame), "latestSeq": 11, "event": event})
+        lost = await task
+        assert lost.status_code == 409 and "sensitive" not in lost.text
+        await heartbeat(ws, capabilities=CAPS + [CAP])
+        task, frame = await begin(ws, c, auth, query)
         async with db.session_factory() as s, s.begin():
             sub = await s.get(ServiceSubscription, sid, with_for_update=True)
             sub.binding_version += 1
