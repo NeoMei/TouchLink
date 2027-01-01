@@ -95,3 +95,50 @@ uv run pytest -v
 在 UniHub 的 TouchLink 监测设置中允许 `app_started` 和 `app_foreground`，再在已启用功能统计的网关配置 `MONITOR_APP_USAGE=true`。默认关闭。兼容未提供生命周期数据的旧版设备。
 
 官方远程托管模式下，已配对的 Android 主界面记录首次启动和每段前台可见整秒。切回前台和 WebSocket 重连不会记为新启动。记录仅在内存中保留至多 5 分钟、最多 20 条，搭载已有状态消息，经已注册的设备连接交给网关合批转发，不新增心跳。设备标识在网关按应用转换为化名，与该手机的功能计数共用。设备重新绑定可能产生新的激活。强制关闭、长期离线、未配对、本机自主模式和旧客户端可能没有数据。ESP32 不上传应用生命周期。
+
+## SuperBots 定向登录核验
+
+两个开关默认关闭。隔离环境的服务端设置 `SUPERBOTS_LOGIN_VERIFICATION=true` 后重启，Android 用 `-Ptouchlink.loginVerification=true` 构建后重新注册并上报心跳。关闭服务端开关并重启即可停止核验，连接断开会关闭手机提示。重启或换连接后须重新发现候选。使用与设备 WebSocket 同一进程的 HTTP 服务，生产环境只走 HTTPS 和 WSS。新表随现有数据库初始化创建。核验记录在到期 24 小时后随设备授权清理，撤销的授权清理时一并移除其清单版本。
+
+### 服务端调用
+
+使用现有设备码授权取得的单订阅 `Authorization: Bearer tl_sb_…`。禁止把令牌、证明、手机号或微信号下发到浏览器。前缀为 `/api/v1/services/wechat-cs/superbots`。两个 POST 都要带 `Idempotency-Key`，由调用方为每次不同操作生成独立的字母、数字、下划线或短横线组合，最长 128 字符。
+
+| 方法和相对路径 | 行为 |
+| --- | --- |
+| `GET /login-candidates` | 返回 `{items,viewRev}`，可按 `app`、`deviceRef` 过滤。每份授权最多一个候选。由 SB 合并其有权使用的订阅。仅在 `capabilities` 包含 `verify` 且 `blockers` 为空时发起。 |
+| `POST /login-verifications` | 下例为首次绑定的请求体。换绑改用 `purpose=rebind` 并提供 `expectedAccountId` 和正数 `expectedGrantRev`。202 返回原单，重复提交同键同载荷不会再唤起手机。 |
+| `GET /login-verifications/{verificationId}` | 轮询原单。已确认时会通过原连接实时复核，手机应保持主微信「我」页可见。调用方应给复核留出网络时间。 |
+| `POST /login-verifications/{verificationId}/cancel` | 无请求体。取消后立即作废，包括确认后的未消费证明。 |
+
+```json
+{
+  "candidateId": "use_the_value_from_items",
+  "inventoryRev": 1,
+  "agentId": "agent_a",
+  "agentRev": 1,
+  "expectedGrantRev": 0,
+  "purpose": "bind"
+}
+```
+
+- 候选的 `maskedIdentity` 来自授权时选择的账号，始终需要核验当前登录。候选没有正式账号 ID。只支持本人独占、单用户环境下可可靠定位的主微信，分身、旧端、共享池、无法读出完整身份的窗口均不允许通过。检测到登录切换、锁屏、设备转移或连接变化须重试。
+- 单据包含 `verificationId, state, seq, expiresAt, candidateId, inventoryRev, deviceRef, instanceRef, maskedIdentity, epoch, authRev`。状态按 `created/0 → acknowledged/1 → acknowledged/2 → confirmed/3` 递进，序号 2 表示正在回传。终止状态为 `cancelled, expired, rejected`，失败可附 `reason`。服务端自首次发起计时 120 秒，重复查询、确认及复核均不续期。409 时重新读清单并按需换新请求号，401、403、404 均停止使用原证明。
+- 仅确认且复核成功时提供 `subjectRef, proofRef`。前者用于同团队内按应用匹配实际账号，后者绑定原始请求及会话。清单变化会推进该候选的 `epoch`，`authRev` 对应 TL 绑定版本。两者均须与原候选及原单共同校验。引用由服务端密钥派生，轮换密钥前应安排重新核验。
+- SB 负责限制发起人与团队范围，保存原请求和原单映射。绑定前重读同一单据，核对证明、版本和剩余时间。SB 应在同一事务内校验 Agent、归属及交接状态，串行处理取消和一次消费。消费后禁止重用该单号。TL 不知道 SB 事务是否已提交，结束手机提示不会改变既有绑定。此接口不创建绑定、名单或接待权限。
+- 手机通过既有设备 WebSocket 接收 `wechat.loginVerification` 的 `verify/cancel/recheck`，按序回传 `wechat.loginVerificationEvent`。仅手机本地读取可见账号。初次确认与后续复核使用不同挑战。未收到匹配的实时证据时，原单失效。
+
+### 隔离回归
+
+在本仓根目录执行以下命令。需要本机 PostgreSQL 工具链、JDK 17、Android SDK 和已安装开发依赖的 Python 环境。Kotlin 跨进程用例使用合成无障碍节点，运行编译后的解析、检测与回执代码。测试只连接临时 PostgreSQL 和回环地址上的服务，不需要手机。
+
+```bash
+(cd android_agent && ./gradlew -Ptouchlink.loginVerification=true :app:testDebugUnitTest --tests '*LoginVerificationTest')
+classes="$PWD/android_agent/app/build/tmp/kotlin-classes"
+cache="${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1"
+jars=("$cache"/org.json/json/20240303/*/*.jar "$cache"/org.jetbrains.kotlin/kotlin-stdlib/2.0.21/*/*.jar)
+export TOUCHLINK_LOGIN_JVM_CLASSPATH="$classes/debug:$classes/debugUnitTest:$(IFS=:; echo "${jars[*]}")"
+unset TEST_POSTGRES_URL
+cd agent_server
+python -m pytest -q tests/test_login_verification.py
+```

@@ -14,8 +14,10 @@ from app.core.protocol import DeviceEventPush, DeviceHeartbeatParams, DeviceRegi
 from app.core.security import constant_time_equals, hash_secret
 from app.db.models import Device, infer_device_type, utcnow
 from app.gateway.ws_hub import RpcCallError
+from app.services.login_verification import CAPABILITY, REPORT, Evidence, accept_evidence, check_pending_prompt
 from app.services.wechat_cs_device_assignment import (
     MANAGED_PROFILE_CAPABILITY,
+    SHARED_POOL_NAMES,
     resolve_device_managed_profile,
 )
 
@@ -106,6 +108,11 @@ async def device_ws_endpoint(
             try:
                 if method == "device.register":
                     reg = DeviceRegisterParams.model_validate(params)
+                    session_obj.login_registration_valid = (
+                        reg.device_id == device_id and CAPABILITY in reg.capabilities and reg.android_api >= 29
+                        and dev.pool_name.strip().lower() not in SHARED_POOL_NAMES | {"clean_hw"}
+                        and dev.device_type not in ("esp32", "esp", "hardware")
+                    )
                     auth_ok = True
                     async with db.session_factory() as db_sess:
                         dev_row = await db_sess.get(Device, device_id)
@@ -246,6 +253,8 @@ async def device_ws_endpoint(
                         "patrol_age_ms": hb.wechat_patrol_age_ms, "scan_age_ms": hb.wechat_scan_age_ms,
                         "managed": "wechat_scoped_ingress_v1" in hb.capabilities,
                     }
+                    if settings.superbots_login_verification:
+                        session_obj.reception["login_capable"] = CAPABILITY in hb.capabilities
                     session_obj.paused = hb.paused
                     session_obj.uptime_s = hb.uptime_s
                     session_obj.min_free_heap = hb.min_free_heap
@@ -306,6 +315,8 @@ async def device_ws_endpoint(
                     if req_id:
                         if ws_hub.get_session(device_id) is not session_obj or not session_obj.registered:
                             break
+                        if session_obj.login_cancel_params:
+                            await check_pending_prompt(db, ws_hub, session_obj)
                         hb_result: dict[str, object] = {"ok": True}
                         if session_obj.supports_wechat_managed_profile:
                             async with db.session_factory() as mp_sess:
@@ -325,6 +336,15 @@ async def device_ws_endpoint(
                             require_registered=True,
                         ):
                             break
+
+                elif method == REPORT and settings.superbots_login_verification:
+                    evidence = Evidence.model_validate(params)
+                    result = await accept_evidence(db, ws_hub, session_obj, evidence)
+                    if req_id and not await ws_hub.send_session_raw(
+                        session_obj, {"jsonrpc": "2.0", "id": req_id, "result": result},
+                        require_registered=True,
+                    ):
+                        break
 
                 elif method == "wechat.managedProfile":
                     if ws_hub.get_session(device_id) is not session_obj:

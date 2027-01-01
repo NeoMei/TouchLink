@@ -13,6 +13,8 @@ import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import com.touchlink.android.a11y.AgentAccessibilityService
+import com.touchlink.android.BuildConfig
+import com.touchlink.android.wechat.LoginVerification
 import com.touchlink.android.appUsage
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.capture.ScreenCaptureManager
@@ -664,6 +666,13 @@ class ServerWsClient(
     @Volatile
     private var activeConnectionId: String? = null
     private val managedSessionManager = WsManagedProfileSessionManager()
+    private val loginVerification = LoginVerificationController(
+        context, scope, dispatcher, settingsProvider,
+        connected = { id -> id == activeConnectionId && AgentRuntime.wsState.value == WsConnState.REGISTERED },
+        send = { id, frame ->
+            synchronized(connectLock) { id == activeConnectionId && ws?.send(frame.toString()) == true }
+        },
+    )
 
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
@@ -750,6 +759,7 @@ class ServerWsClient(
         }
         dispatcher.cancelActiveWork(reason)
         AgentRuntime.setWsState(WsConnState.DISCONNECTED)
+        loginVerification.disconnected(connId)
         managedSessionManager.onDisconnected(connId, "连接已断开，已丢弃受管配置并停止旧核验")
         WeChatIsolationController.onConnectionStateChanged(false)
         AgentRuntime.log("WS", "已断开 Server 连接: $reason")
@@ -903,6 +913,13 @@ class ServerWsClient(
                     }
                 }
 
+                if (method == LoginVerification.METHOD && BuildConfig.LOGIN_VERIFICATION) {
+                    val params = obj.optJSONObject("params") ?: return
+                    if (latestHasAuth && currentSettings?.deviceToken == latest.deviceToken) {
+                        loginVerification.receive(connId, latestDeviceId, id, params)
+                    }
+                    return
+                }
                 if (method == WsManagedProfileProtocol.METHOD_WECHAT_MANAGED_PROFILE) {
                     val hadManagedBefore = WeChatIsolationController.hasActiveManagedProfile(latestDeviceId)
                     val params = obj.optJSONObject("params") ?: JSONObject()
@@ -988,6 +1005,7 @@ class ServerWsClient(
             runCatching { deadSocket?.cancel() }
         }
         dispatcher.cancelActiveWork("连接断开，中止本地动作")
+        loginVerification.disconnected(connId)
         managedSessionManager.onDisconnected(
             connId,
             "连接已断开，已丢弃受管配置并停止旧核验",
@@ -1018,7 +1036,7 @@ class ServerWsClient(
         val ble = AgentRuntime.ble(context)
         val (w, h) = getDisplaySize()
         val caps = WsManagedProfileProtocol.withScopedIngressCapabilities(
-            capabilities = AgentRuntime.currentCapabilities(context, screenCapture.isActive()),
+            capabilities = AgentRuntime.currentCapabilities(context, screenCapture.isActive()) + loginVerification.capabilities(),
             managedProfileActive = WeChatIsolationController.hasActiveManagedProfile(s.deviceId),
         )
         val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -1076,7 +1094,7 @@ class ServerWsClient(
                         "wechat.esp32PinyinDraft",
                         "wechat.esp32PinyinApproveSend",
                         "wechat.esp32PinyinCancel",
-                    )
+                    ) + if (BuildConfig.LOGIN_VERIFICATION) listOf(LoginVerification.METHOD) else emptyList()
                 )
             )
         }
@@ -1149,7 +1167,7 @@ class ServerWsClient(
         val latest = runCatching { settingsProvider() }.getOrElse { currentSettings ?: AgentSettings() }
         val ble = AgentRuntime.ble(context)
         val caps = WsManagedProfileProtocol.withScopedIngressCapabilities(
-            capabilities = AgentRuntime.currentCapabilities(context, screenCapture.isActive()),
+            capabilities = AgentRuntime.currentCapabilities(context, screenCapture.isActive()) + loginVerification.capabilities(),
             managedProfileActive = WeChatIsolationController.hasActiveManagedProfile(latest.deviceId),
         )
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager

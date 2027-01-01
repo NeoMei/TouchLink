@@ -863,3 +863,33 @@ class WeChatCsChannelGrant(Base):
 
 
 from app.db.wechat_cs_assignment_models import WeChatCsManagedDeviceAssignment
+
+
+class LoginInventory(Base):
+    """One authorized candidate per grant. No account names or raw identifiers."""
+
+    __tablename__ = "superbots_login_inventory"
+
+    grant_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class LoginVerification(Base):
+    """A short-lived device check. Binding and proof consumption belong to SuperBots."""
+
+    __tablename__ = "superbots_login_verifications"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    grant_id: Mapped[str] = mapped_column(String(36), index=True)
+    active_device_id: Mapped[str | None] = mapped_column(String(64), unique=True)
+    session_id: Mapped[str] = mapped_column(String(32))
+    request_hash: Mapped[str] = mapped_column(String(64))
+    start_key: Mapped[str] = mapped_column(String(64), unique=True)
+    cancel_key: Mapped[str | None] = mapped_column(String(64), unique=True)
+    inventory_rev: Mapped[int] = mapped_column(Integer)
+    seq: Mapped[int] = mapped_column(Integer, default=0)
+    state: Mapped[str] = mapped_column(String(24), default="created")
+    reason: Mapped[str] = mapped_column(String(40), default="")
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
