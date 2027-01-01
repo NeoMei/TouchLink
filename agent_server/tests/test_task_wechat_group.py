@@ -50,3 +50,17 @@ def test_shared_task_utf16(n):
             schema.Manual(**fields)
     else:
         assert schema.Manual(**fields).body == m["body"]
+
+
+async def test_verify_original_before_reservation_and_commit():
+    cmd = SimpleNamespace(tenantId="team", accountId="app", subjectRef="nativeSubject",
+                          manual=SimpleNamespace(accountId="app", **manual()))
+    permit = SimpleNamespace(facts=facts())
+    plan = await rule.verify(None, None, None, cmd, permit, reserve=True)
+    assert plan.expected == result()
+    assert plan.occupancy == digest(["team", "app", "group", "nativeSubject"])
+    assert plan.legacy is None
+    assert plan == await rule.verify(None, None, None, cmd, permit, reserve=False)
+    permit.facts.update(handoff=True)
+    with pytest.raises(HTTPException):
+        await rule.verify(None, None, None, cmd, permit, reserve=False)

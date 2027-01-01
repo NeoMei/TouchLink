@@ -1,7 +1,15 @@
 """B30: one ordinary message to the original group. No announcement or private route."""
+from typing import NamedTuple
+
 from fastapi import HTTPException
 
 from app.services.dispatch import digest
+
+
+class GroupPlan(NamedTuple):
+    expected: dict
+    occupancy: str
+    legacy: None = None
 
 
 class WechatGroupNotice:
@@ -27,6 +35,5 @@ class WechatGroupNotice:
                     privateSent=False, attachmentCount=0, messageDigest=digest(manual.body))
 
     async def verify(self, session, hub, credential, cmd, permit, *, reserve):
-        from app.services.task_actions import Plan
         expected = self.check(cmd.manual, cmd.subjectRef, permit.facts)
-        return Plan(expected, digest([cmd.tenantId, cmd.accountId, "group", cmd.subjectRef]))
+        return GroupPlan(expected, digest([cmd.tenantId, cmd.accountId, "group", cmd.subjectRef]))
