@@ -109,8 +109,11 @@ class Ack(Bound):
     ackSeq: Sequence
 
 
-class Change(Bound):
+class Target(Bound):
     targetRef: Digest
+
+
+class Change(Target):
     expectedRev: Sequence
     action: Literal["assign", "takeover", "release", "unassign"]
 
@@ -241,7 +244,7 @@ async def _snapshot(s, hub, token, body):
                       operationId=body.operationId)
     else:
         control = await s.get(Control, (body.streamId, body.targetRef))
-        if not control or control.revision != body.expectedRev:
+        if not control or (isinstance(body, Change) and control.revision != body.expectedRev):
             raise HTTPException(409, "STALE_CONTROL")
         params.update(action="control", targetRef=body.targetRef)
     return grant, phone, params
@@ -250,6 +253,14 @@ async def _snapshot(s, hub, token, body):
 async def _apply(s, g, body, proof, params):
     if proof.latestSeq < g.latest_seq:
         raise HTTPException(409, "XHS_GAP")
+    if isinstance(body, Target) and not isinstance(body, Change):
+        # The phone command only observes the original private peer. A status
+        # read never changes the control, high watermark, offer or ACK.
+        current = await s.get(Control, (g.stream_id, body.targetRef), with_for_update=True)
+        if not current or proof.targetRef != body.targetRef:
+            raise HTTPException(409, "INVALID_CONTROL")
+        return {**g.context(), "targetRef": body.targetRef, "controlRev": current.revision,
+                "state": current.state, "afterSeq": current.after_seq}
     g.latest_seq = proof.latestSeq
     if isinstance(body, Receipt):
         if (proof.operationId != body.operationId or proof.targetRef != body.targetRef or not proof.receiptDigest
@@ -331,6 +342,11 @@ async def pull(request: Request, body: Pull, token=Depends(bearer)):
 
 @router.post("/receipt")
 async def receipt(request: Request, body: Receipt, token=Depends(bearer)):
+    return await _read(request, token, body)
+
+
+@router.post("/control-status")
+async def control_status(request: Request, body: Target, token=Depends(bearer)):
     return await _read(request, token, body)
 
 

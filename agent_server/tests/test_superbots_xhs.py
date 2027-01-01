@@ -101,6 +101,23 @@ async def test_android_xhs_reconnect_and_handoff(live_pg_server, monkeypatch):
                 state = await call(c, ws, auth, "control", {**cmd, "expectedRev": rev, "action": action})
                 assert state["controlRev"] == rev + 1
             assert state["state"] == "human"
+            # A missing operation response never justifies another transition.
+            # Recheck the same device and peer without changing the grant or cursor.
+            wrong = {**cmd, "targetRef": "0" * 64}
+            assert (await c.post(BASE + "control-status", headers=auth, json=wrong)).status_code == 409
+            for invalid in [True, False, False]:
+                task = asyncio.create_task(c.post(BASE + "control-status", headers=auth, json=cmd))
+                frame = await receive(ws)
+                assert frame["method"] == METHOD and frame["params"]["action"] == "control"
+                evidence = await android(frame, "Xhs")
+                if invalid:
+                    evidence["targetRef"] = "0" * 64
+                await reply(ws, frame, evidence)
+                checked = await task
+                if invalid:
+                    assert checked.status_code == 409
+                else:
+                    assert checked.status_code == 200 and checked.json() == state
         async with connect(live_pg_server, token) as ws:
             replay, = (await call(c, ws, auth, "pull", query))["events"]
             assert replay["eventId"] == a["eventId"] and replay["state"] == "human"
