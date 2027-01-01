@@ -22,7 +22,20 @@ val requestedAbiFilters = providers.gradleProperty("touchlink.abiFilters")
     ?.filter { it.isNotEmpty() }
     .orEmpty()
 
+// Only the opt-in, locally scoped test build contains the social runner or its target.
+val socialTestDir = providers.gradleProperty("touchlink.socialTestDir").orNull?.let { file(it) }
+if (socialTestDir != null) {
+    require(socialTestDir.listFiles()?.singleOrNull()?.let {
+        it.name == "social-test.json" && it.isFile && it.length() in 1..2048
+    } == true) { "Use a separate directory containing only social-test.json" }
+}
+
 android {
+    sourceSets.getByName("main") {
+        java.srcDir(if (socialTestDir == null) "src/noSocialTest/java" else "src/socialTest/java")
+        if (socialTestDir != null) assets.srcDir(socialTestDir)
+    }
+    if (socialTestDir != null) sourceSets.getByName("test").java.srcDir("src/socialCheck/java")
     namespace = "com.touchlink.android"
     compileSdk = 35
 
@@ -30,8 +43,8 @@ android {
         applicationId = "com.touchlink.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 77
-        versionName = "0.6.63"
+        versionCode = 79
+        versionName = "0.6.65"
         buildConfigField("boolean", "LISTENER_READY",
             (enableLoginVerification && providers.gradleProperty("touchlink.listenerReady").orNull == "true").toString())
         buildConfigField("boolean", "LOGIN_VERIFICATION", enableLoginVerification.toString())
@@ -42,6 +55,8 @@ android {
             (providers.gradleProperty("touchlink.cloneReception").orNull == "true").toString())
         buildConfigField("boolean", "XHS_RECEPTION",
             (providers.gradleProperty("touchlink.xhsReception").orNull == "true").toString())
+        buildConfigField("boolean", "GROUP_RECEPTION",
+            (providers.gradleProperty("touchlink.groupReception").orNull == "true").toString())
         if (requestedAbiFilters.isNotEmpty()) {
             ndk {
                 abiFilters.addAll(requestedAbiFilters)
@@ -58,6 +73,7 @@ android {
     }
 
     buildTypes {
+        if (socialTestDir != null) configureEach { versionNameSuffix = "-social" }
         release {
             isMinifyEnabled = false
         }

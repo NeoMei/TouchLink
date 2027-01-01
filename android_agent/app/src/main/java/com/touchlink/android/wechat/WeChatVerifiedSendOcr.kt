@@ -1669,7 +1669,7 @@ internal object WeChatVerifiedSendOcr {
         return intArrayOf(x1, y1, x2, y2)
     }
 
-    private fun findWhiteInputBox(bmp: Bitmap): IntArray? {
+    internal fun findWhiteInputBox(bmp: Bitmap): IntArray? {
         return findInputBoxWithPredicates(
             bmp = bmp,
             isBoxInterior = { isNearWhite(it) },
@@ -1829,7 +1829,7 @@ internal object WeChatVerifiedSendOcr {
         return WeChatOcrChatNavigator.ReceiptReadback(name, box.toList(), text)
     }
 
-    private suspend fun recognizeRegion(
+    internal suspend fun recognizeRegion(
         bmp: Bitmap,
         x1: Int,
         y1: Int,

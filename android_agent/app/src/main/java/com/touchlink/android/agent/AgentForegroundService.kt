@@ -5216,6 +5216,14 @@ class AgentForegroundService : Service() {
                     autoEnteredFromPatrol = true
                 }
             } else {
+                if (!needsReconcile && targetToOpen == null && !autoEnteredForReconcile &&
+                    pendingOpenContactQueue.isEmpty() &&
+                    com.touchlink.android.wechat.SocialTrial.visit(svc, rpcDispatcher, frame) {
+                        !operatorActionInFlight.get() && !overlayCoordinator.isTaskRunning() &&
+                            !WeChatIsolationController.isPrepareFlowActive() &&
+                            WeChatIsolationController.isBindingSnapshotStillCurrent(patrolSnapshot)
+                    }
+                ) return
                 // Only report clean when topHeaderCleanZeroUnread is genuinely true (never prematurely clear needs_unread_reconcile while unread > 0 or inside collapsed pinned chats)
                 pushHomeCleanIfApplicable(frame, false, true)
                 // The clean report can suspend for up to four seconds.

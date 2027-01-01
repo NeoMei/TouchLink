@@ -1,0 +1,111 @@
+package com.touchlink.android.wechat
+
+import java.security.MessageDigest
+import kotlin.math.abs
+
+internal fun String.compactText() = filterNot { it.isWhitespace() || it == '\u2005' }
+internal fun String.trialDigest() = MessageDigest.getInstance("SHA-256")
+    .digest(toByteArray()).joinToString("") { "%02x".format(it) }
+
+internal val OcrLineBlock.cx get() = (boundsNorm[0] + boundsNorm[2]) / 2
+internal val OcrLineBlock.cy get() = (boundsNorm[1] + boundsNorm[3]) / 2
+internal val OcrLineBlock.label get() = text.compactText()
+internal typealias Lines = List<OcrLineBlock>
+
+internal data class GroupNotice(
+    val posted: Long, val sender: String, val body: String, val mention: Boolean,
+) {
+    val fingerprint = (sender + "\n" + body).trialDigest()
+}
+
+internal data class TrialPolicy(
+    val binding: String, val alias: String, val group: String, val members: Int,
+    val author: String, val marker: String, val after: Long,
+) {
+    init {
+        require(binding.matches(Regex("[a-f0-9]{64}")) && members in 3..500 && after > 0)
+        require(listOf(alias, group, author, marker).all { it.isNotBlank() && it.length <= 48 && it == it.trim() })
+        require(marker.contains("测试") && marker.compactText().length >= 6)
+    }
+    private val mention = Regex("(?:^|[\\s\\p{Z}])[@＠]" + Regex.escape(alias) + "(?=$|[\\s\\p{Z}，。！？、,!?：:])")
+    private val name = group.compactText()
+    private val groupTitle = "$name($members)"
+
+    fun bound(p: WeChatManagedProfileState): Boolean = p.active && p.cloneSlot == "primary" &&
+        p.deviceId.isNotBlank() && p.subscriptionId.isNotBlank() && p.wechatId.isNotBlank() &&
+        p.wechatAccountName == alias && p.bindingVersion > 0 &&
+        listOf(p.subscriptionId, p.deviceId, p.wechatId, p.bindingVersion, p.wechatAccountName)
+            .joinToString("\n").trialDigest() == binding
+
+    fun notice(s: WeChatNotificationSignal, now: Long): GroupNotice? {
+        if (!s.fromNotificationListener || s.pkg != "com.tencent.mm" || s.matchesPrimaryUserHandle != true ||
+            s.androidUserId != 0 || s.title != group || s.postTimeMs <= after ||
+            now - s.postTimeMs !in 0..45_000L || s.sourceMsgId.isBlank()) return null
+        val raw = s.fullText.ifBlank { s.text }
+        val parts = Regex("""(?:\[[0-9]+条(?:消息)?])?([^:：\n]{1,32})[:：]\s*(.{1,200})""").matchEntire(raw) ?: return null
+        val sender = parts.groupValues[1].trim()
+        val body = parts.groupValues[2].trim()
+        if (sender.isEmpty() || sender == alias || body.isEmpty()) return null
+        return GroupNotice(s.postTimeMs, sender, body, mention.containsMatchIn(body))
+    }
+
+    fun entry(lines: Lines): OcrLineBlock? = lines.singleOrNull {
+        it.label == "朋友圈" && it.boundsNorm[0] in 115..189 && it.boundsNorm[2] in 212..355 &&
+            it.cy in 119..169 && it.provenBubbleSide == 0
+    }
+
+    fun row(lines: Lines): OcrLineBlock? = lines.singleOrNull {
+        it.label == name && it.boundsNorm[0] in 155..240 && it.cy in 122..870
+    }
+
+    fun isGroup(lines: Lines): Boolean {
+        val head = lines.filter { it.cy in 48..106 && it.cx in 250..750 }.sortedBy { it.cx }
+        return head.isNotEmpty() && head.all { it.provenBubbleSide == 0 && abs(it.cy - head.first().cy) <= 9 } &&
+            head.joinToString("") { it.label }.replace('（','(').replace('）',')') == groupTitle &&
+            abs(head.first().boundsNorm[0] + head.last().boundsNorm[2] - 1000) < 100 &&
+            lines.none { it.cy > 885 && it.label in listOf("通讯录", "发现") }
+    }
+
+    // Match the notification to a single incoming bubble and the sender immediately above it.
+    // Never infer a new message from a scan alone, including after a restart.
+    fun matches(lines: Lines, n: GroupNotice): Boolean {
+        if (!isGroup(lines) || !n.mention) return false
+        val body = lines.filter { it.cy in 120..908 && it.provenBubbleSide in 1..2 }.sortedBy { it.cy }
+        val last = body.lastOrNull() ?: return false
+        if (last.provenBubbleSide != 1 || last.boundsNorm[0] !in 135..255) return false
+        val segments = body.filter { it === last || (it.bubbleId.isNotBlank() && it.bubbleId == last.bubbleId) }
+        if (segments.any { it.provenBubbleSide != 1 } ||
+            segments.joinToString("") { it.label }.replace('＠','@') != n.body.compactText().replace('＠','@')) return false
+        val top = segments.first().cy
+        return lines.count { top - it.cy in 13..65 && it.boundsNorm[0] in 125..225 &&
+            it.provenBubbleSide == 0 && it.label == n.sender.compactText() } == 1
+    }
+
+    // The complete, short test post must be visible with its own author and time.
+    // Use the oldest possible timestamp for a relative minute label.
+    fun moment(lines: Lines, now: Long): OcrLineBlock? {
+        val target = lines.singleOrNull { it.label == marker.compactText() && it.boundsNorm[0] in 145..218 &&
+            it.cy in 140..895 } ?: return null
+        val owner = lines.singleOrNull { it.label == author.compactText() && it.boundsNorm[0] in 145..218 &&
+            target.cy - it.cy in 20..54 } ?: return null
+        val stamp = lines.singleOrNull { it.cy - target.cy in 24..74 && it.boundsNorm[0] in 145..218 &&
+            (it.label == "刚刚" || it.label.matches(Regex("[0-9]{1,2}分钟前"))) } ?: return null
+        if (lines.any { it !== target && it.cy in (owner.cy + 8)..(stamp.cy - 8) &&
+                it.boundsNorm[0] in 141..315 }) return null
+        val minutes = if (stamp.label == "刚刚") 0 else stamp.label.removeSuffix("分钟前").toInt()
+        return stamp.takeIf { now - (minutes + 1) * 60_000L >= after && it.cy < 955 }
+    }
+
+    fun menu(lines: Lines, y: Int): OcrLineBlock? {
+        val comment = lines.singleOrNull { it.label == "评论" && it.cx in 620..858 && abs(it.cy - y) < 26 }
+            ?: return null
+        return comment.takeIf { lines.count { it.label in listOf("赞", "取消") &&
+            it.cx in 270..650 && it.cx < comment.cx && abs(it.cy - comment.cy) < 12 } == 1 }
+    }
+
+    fun send(lines: Lines, text: String): OcrLineBlock? {
+        val button = lines.singleOrNull { it.label == "发送" && it.cx in 805..978 && it.cy in 410..976 } ?: return null
+        return button.takeIf { lines.count { b -> b.label == text.compactText() &&
+            b.boundsNorm[0] in 15..320 && b.boundsNorm[2] < button.boundsNorm[0] && abs(b.cy - button.cy) < 20 } == 1 }
+    }
+}
