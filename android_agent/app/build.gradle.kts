@@ -30,12 +30,13 @@ android {
         applicationId = "com.touchlink.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 72
-        versionName = "0.6.58"
+        versionCode = 73
+        versionName = "0.6.59"
         buildConfigField("boolean", "LISTENER_READY",
             (enableLoginVerification && providers.gradleProperty("touchlink.listenerReady").orNull == "true").toString())
         buildConfigField("boolean", "LOGIN_VERIFICATION", enableLoginVerification.toString())
         buildConfigField("boolean", "PPOCR_ENABLED", enablePpOcrPilot.toString())
+        buildConfigField("boolean", "SB_OWNER_EVENTS", (providers.gradleProperty("touchlink.ownerEvents").orNull == "true").toString())
         buildConfigField("boolean", "SB_DISPATCH", (providers.gradleProperty("touchlink.dispatch").orNull == "true").toString())
         if (requestedAbiFilters.isNotEmpty()) {
             ndk {

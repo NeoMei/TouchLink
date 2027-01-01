@@ -181,6 +181,15 @@ class EventOffer(Base):
 def _capture(ev: WeChatCsInboundEvent, source: Source, stream: EventStream) -> str:
     """Only verified primary private-chat evidence can carry customer text."""
     m = ev.meta_json or {}
+    if (ev.event_type == "owner_observation" and ev.direction == "outbound" and not ev.is_group
+            and ev.customer_id and not ev.needs_read_confirm and ev.source_msg_id
+            and m.get("native_ref") == ev.source_msg_id and m.get("owner_stream") == stream.id
+            and m.get("verified_wechat_id") == source.grant.wechat_id and m.get("stable_contact_id")
+            and m.get("binding_version") == source.grant.binding_version):
+        if m.get("source_proof") == "verified_manual_outbound" and ev.content_text.strip():
+            return "own"
+        if m.get("source_proof") == "dispatch_receipt" and m.get("operation_id"):
+            return "echo"
     if not (ev.event_type == "inbound_message" and ev.direction == "inbound" and not ev.is_group
             and ev.customer_id and ev.source_msg_id and ev.content_text.strip() and not ev.needs_read_confirm
             and m.get("real_device") is True and m.get("identity_confidence") == "verified_device"
@@ -216,6 +225,7 @@ _EVIDENCE_FIELDS = (
     "wechat_clone_slot", "binding_version", "source_mode", "source_proof", "capture_consent_mode",
     "observed_header_title", "stable_contact_id", "stable_contact_id_verified", "identity_confidence",
     "contact_verification_id", "customer_ref", "role", "live_chat", "history_backfill", "is_history",
+    "owner_stream", "native_ref", "operation_id", "part", "request_id",
     "section_time", "takeover_version", "human_takeover", "collect_only", "auto_reply_allowed", "reply_allowed",
 )
 
@@ -239,6 +249,10 @@ def _envelope(ev: WeChatCsInboundEvent, source: Source, stream: EventStream) -> 
     if kind != "capabilities":
         ref = _ref("contact", identity["accountId"], m["stable_contact_id"])
         item.update(target={"kind": "private", "ref": ref}, speakerRef=ref)
+        if kind in ("own", "echo"):
+            item.pop("speakerRef")
+        if kind == "echo":
+            item["operationId"] = m["operation_id"]
     return item
 
 
@@ -343,4 +357,14 @@ async def resolve(session, source, stream, seq: int, event_id: str, payload_ref:
                "deviceRef": source.identity()["deviceRef"], "target": item["target"],
                "contactDigest": contact_digest},
     )
+    if item["kind"] in ("own", "echo"):
+        if not settings.superbots_owner_events:
+            raise missing
+        data["proof"].update(direction="outbound", nativeRef=m["native_ref"],
+                             takeoverVersion=m["takeover_version"],
+                             fresh=not offer.read_only and seq > stream.ack_seq
+                             and -5 <= (utcnow() - _as_utc(ev.occurred_at)).total_seconds() <= 90)
+        if item["kind"] == "echo":
+            data["payload"] = None
+            data["proof"].update(requestId=m["request_id"], part=m["part"])
     return data

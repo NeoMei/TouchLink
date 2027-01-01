@@ -25,6 +25,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.touchlink.android.MainActivity
 import com.touchlink.android.wechat.DispatchJournal
+import com.touchlink.android.wechat.OwnerObserver
+import com.touchlink.android.wechat.OwnerObservation
 import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.capture.ScreenCaptureManager
 import com.touchlink.android.data.SettingsStore
@@ -1079,6 +1081,22 @@ class AgentForegroundService : Service() {
             }
         )
         wsClient = ServerWsClient(this, scope, rpcDispatcher, capture)
+        if (com.touchlink.android.BuildConfig.SB_OWNER_EVENTS) {
+            ownerObserver = OwnerObserver(
+                available = {
+                    AgentRuntime.wsState.value == WsConnState.REGISTERED && !AgentRuntime.devicePaused.value &&
+                        !AgentRuntime.isRunning.value && !rpcDispatcher.isBusyOrRecentlyActive(5500L) &&
+                        !WeChatIsolationController.isPrepareFlowActive() && !WeChatAttachmentSender.busy()
+                },
+                submit = { report ->
+                    scope.launch {
+                        val ack = runCatching { wsClient.pushEventWithAck(OwnerObservation.EVENT, report) }.getOrNull()
+                        if (ack?.optBoolean("ok") == true) ownerObserver?.acknowledge(report.getString("contact"))
+                    }
+                },
+            )
+            OwnerObserver.active = ownerObserver
+        }
         liveFlushCoordinator = LiveReceptionFlushCoordinator(
             liveEngine = WeChatIsolationController.liveEngine,
             isWsOnline = { AgentRuntime.wsState.value == WsConnState.REGISTERED },
@@ -3768,6 +3786,7 @@ class AgentForegroundService : Service() {
         }
     }
 
+    private var ownerObserver: OwnerObserver? = null
     private val dispatchJournal by lazy { DispatchJournal(java.io.File(noBackupFilesDir, "dispatch")) }
 
     private suspend fun handleEsp32PinyinRpc(method: String, params: JSONObject): JSONObject {
@@ -3778,7 +3797,7 @@ class AgentForegroundService : Service() {
                 val engine = WeChatIsolationController.engine
                 val live = if (attachment) engine.attachmentContact() else engine.getActiveVerifiedContact()
                 !AgentRuntime.devicePaused.value && AgentAccessibilityService.instance?.isDeviceInteractiveAndUnlocked() == true &&
-                    DispatchJournal.current(params, live)
+                    ownerObserver?.holds(live?.serverVerificationId.orEmpty()) != true && DispatchJournal.current(params, live)
             }) {
                 runVerifiedRpc(if (attachment) "wechat.attachment" else "wechat.verifiedSendReply", params)
             }
@@ -6694,6 +6713,7 @@ class AgentForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        if (OwnerObserver.active === ownerObserver) OwnerObserver.active = null
         clearAllOperatorStagedState()
         if (activeInstance === this) {
             activeInstance = null

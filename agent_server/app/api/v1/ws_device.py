@@ -15,6 +15,7 @@ from app.core.security import constant_time_equals, hash_secret
 from app.db.models import Device, infer_device_type, utcnow
 from app.gateway.ws_hub import RpcCallError
 from app.services.dispatch import CAP as DISPATCH_CAP
+from app.services import owner_events
 from app.services.login_verification import CAPABILITY, REPORT, Evidence, accept_evidence, check_pending_prompt
 from app.services.wechat_cs_device_assignment import (
     MANAGED_PROFILE_CAPABILITY,
@@ -382,7 +383,13 @@ async def device_ws_endpoint(
                     if ws_hub.get_session(device_id) is not session_obj:
                         break
                     evt = DeviceEventPush.model_validate(params)
-                    if evt.type == "WECHAT_CHAT_LIVE":
+                    if evt.type == owner_events.EVENT:
+                        outcome = await owner_events.manual(db, ws_hub, session_obj, device_id, evt.payload)
+                        if req_id and not await ws_hub.send_session_raw(
+                            session_obj, {"jsonrpc": "2.0", "id": req_id, "result": outcome},
+                        ):
+                            break
+                    elif evt.type == "WECHAT_CHAT_LIVE":
                         if not _enqueue_live_chat_event(
                             ws_hub=ws_hub,
                             dispatcher=dispatcher,

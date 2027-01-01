@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     wechat_cs_patrol_tick_sec: float = 5.0
     wechat_cs_disable_esp32_pinyin: bool = False  # Route verified WeChat sends directly via controlled_a11y_ime
     wechat_cs_sticky_operator_relay: bool = False  # Route verified manager bare-text replies when holding exactly 1 active takeover
+    superbots_owner_events: bool = False
     superbots_dispatch_enabled: bool = False
     superbots_dispatch_secret: str = ""
     public_base_url: str = ""  # Optional public origin override (e.g. https://touchlink.quukk.com)
