@@ -63,6 +63,9 @@ async def test_unchanged_primary_and_capability_loss(server, monkeypatch):
 async def test_clone_recheck_and_stop(server, monkeypatch):
     monkeypatch.setattr(options, "superbots_clone_reception", True)
     async with connected(server) as (c, auth, ws, db):
+        await heartbeat(ws, capabilities=[CAP], wechat_listener_connected=False)
+        assert (await c.post(URL + "verify", headers=auth, json=VERIFY)).status_code == 409
+        await heartbeat(ws, capabilities=[CAP])
         for bad in ({"systemUser": 0}, {"systemUser": True}, {**VERIFY, "accountId": "other"}):
             assert (await c.post(URL + "verify", headers=auth, json=bad)).status_code == 422
         for patch in ({"systemUser": 0}, {"challenge": "3"*64}, {"observedDigest": "4"*64}, {"windowId": 0},

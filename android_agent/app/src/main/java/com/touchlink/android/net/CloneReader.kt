@@ -29,9 +29,10 @@ internal data class CloneInstallation(val user: Int, val uid: Int, val serial: L
 internal class CloneReader(private val context: Context) :
     PassiveReader("wechat.cloneObservation", "passive_wechat_clone_v1") {
     private val source by lazy { platformSource(CloneWindowSource::class.java) }
-    override fun available() = source != null && WeChatNotificationListenerService.connected.value
+    override fun available() = source != null
 
     override fun read(params: JSONObject): JSONObject? {
+        require(WeChatNotificationListenerService.connected.value)
         val userId = params.sequence("systemUser")
         require(userId in 1L..21473L && Process.myUid() / 100000 == 0)
         val users = context.getSystemService(UserManager::class.java)
