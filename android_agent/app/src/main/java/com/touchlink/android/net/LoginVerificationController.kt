@@ -20,6 +20,9 @@ import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.model.AgentSettings
 import com.touchlink.android.wechat.LoginVerification
+import com.touchlink.android.wechat.ListenerReady
+import com.touchlink.android.wechat.WeChatNotificationListenerService
+import com.touchlink.android.wechat.WeChatOcrChatNavigator
 import com.touchlink.android.wechat.WECHAT_PACKAGE
 import com.touchlink.android.wechat.WeChatIsolationController
 import kotlinx.coroutines.CoroutineScope
@@ -64,8 +67,75 @@ internal class LoginVerificationController(
 
     fun capabilities(): List<String> =
         if (BuildConfig.LOGIN_VERIFICATION && primaryProfile() && AgentAccessibilityService.connected.value) {
-            listOf(LoginVerification.CAPABILITY)
+            buildList {
+                add(LoginVerification.CAPABILITY)
+                if (BuildConfig.LISTENER_READY) add(ListenerReady.CAPABILITY)
+            }
         } else emptyList()
+
+    // This RPC only samples the existing listener and current foreground window.
+    // It never shows the B06 prompt, launches WeChat or selects a conversation.
+    fun ready(connection: String, device: String, rpcId: String, params: JSONObject) {
+        if (!BuildConfig.LISTENER_READY) return
+        scope.launch(Dispatchers.Main.immediate) {
+            if (!connected(connection)) return@launch
+            val result = runCatching { confirmListener(connection, device, params) }.getOrNull()
+            if (connected(connection)) {
+                send(connection, JSONObject().put("jsonrpc", "2.0").put("id", rpcId)
+                    .put("result", result ?: JSONObject()))
+            }
+        }
+    }
+
+    private val listenerRead = Mutex()
+
+    private suspend fun confirmListener(connection: String, device: String, params: JSONObject): JSONObject? {
+        val check = ListenerReady.parse(params, device) ?: return null
+        val service = AgentAccessibilityService.instance ?: return null
+        val epoch = service.loginChangeEpoch
+        val stopSeq = WeChatIsolationController.currentManualStopSeq()
+        val token = settings().deviceToken
+        val profile = WeChatIsolationController.getActiveManagedProfile()
+        val prompt = active
+        if (prompt != null && (prompt.connection != connection || prompt.check.seq != 3 ||
+                !prompt.check.matchesListener(params) || !prompt.check.matchesAccount(profile.wechatId))) return null
+
+        fun eligible(): Boolean {
+            val cfg = settings()
+            val current = WeChatIsolationController.getActiveManagedProfile()
+            return connected(connection) && active === prompt && (prompt == null || blocker(prompt) == null) &&
+                cfg.deviceId.trim() == device && token.isNotBlank() && cfg.deviceToken == token &&
+                service === AgentAccessibilityService.instance && service.loginChangeEpoch == epoch &&
+                AgentAccessibilityService.connected.value && service.isDeviceInteractiveAndUnlocked() &&
+                AgentRuntime.remoteActive.value && !AgentRuntime.devicePaused.value &&
+                !WeChatIsolationController.isManuallyStoppedSince(stopSeq) &&
+                !WeChatIsolationController.isPrepareFlowActive() && primaryProfile() &&
+                WeChatNotificationListenerService.connected.value &&
+                WeChatIsolationController.isNotificationListenerEnabled(context) &&
+                WeChatOcrChatNavigator.canUseSilentWindowOcr(service) &&
+                profile.wechatId == current.wechatId && profile.reconcileEpoch == current.reconcileEpoch &&
+                check.eligible(current, SystemClock.elapsedRealtime(), AgentRuntime.lastDutyTickElapsedMs,
+                    AgentRuntime.lastWeChatScanElapsedMs)
+        }
+
+        // Share the confirmed prompt's read lock, or fence normal RPCs while
+        // sampling. Failure to reserve immediately means this attempt is busy.
+        val reads = prompt?.reads ?: listenerRead
+        if (!reads.tryLock()) return null
+        try {
+            if (prompt == null && !dispatcher.reserveLoginPrompt(check)) return null
+            if (!eligible()) return null
+            val first = withContext(Dispatchers.Default) { service.readLoginWindow() } ?: return null
+            if (!eligible()) return null
+            delay(200)
+            if (!eligible()) return null
+            val last = withContext(Dispatchers.Default) { service.readLoginWindow() } ?: return null
+            return check.confirm(profile, first, last)?.takeIf { eligible() }
+        } finally {
+            if (prompt == null) dispatcher.releaseLoginPrompt(check)
+            reads.unlock()
+        }
+    }
 
     fun disconnected(connection: String?) {
         if (!BuildConfig.LOGIN_VERIFICATION) return

@@ -9,12 +9,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import text
 
 from app.core.security import hash_secret
+from app.services.superbots_ready import confirm_listener
 from app.services.superbots_events import acknowledge, lock_source, lock_stream, open_stream, pull, resolve
 
 
 class EventSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
     superbots_ordered_events: bool = False
+    superbots_listener_ready: bool = False
 
 
 options = EventSettings()
@@ -44,6 +46,12 @@ class Resolve(Bound):
     eventId: Identifier
     payloadRef: Identifier
     proofRef: Identifier
+
+
+class Ready(Bound):
+    activationId: Identifier
+    grantRev: int = Field(ge=1, le=9007199254740991)
+    expectedSeq: Cursor
 
 
 class Ack(Bound):
@@ -94,3 +102,12 @@ async def resolve_event(request: Request, body: Resolve, token_hash=Depends(_aut
 @router.post("/ack")
 async def ack_events(request: Request, body: Ack, token_hash=Depends(_authenticate)):
     return await _handle(request, token_hash, body)
+
+
+@router.post("/ready")
+async def listener_ready(request: Request, body: Ready, token_hash=Depends(_authenticate)):
+    if not options.superbots_listener_ready:
+        raise HTTPException(404, "NOT_ENABLED")
+    from app.api.v1.services import _reception_snapshot
+    return await confirm_listener(request.app.state.db, request.app.state.ws_hub, token_hash,
+                                  body.model_dump(), _reception_snapshot)

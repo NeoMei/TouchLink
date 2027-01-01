@@ -16,6 +16,7 @@ import com.touchlink.android.wechat.DispatchJournal
 import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.BuildConfig
 import com.touchlink.android.wechat.LoginVerification
+import com.touchlink.android.wechat.ListenerReady
 import com.touchlink.android.appUsage
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.capture.ScreenCaptureManager
@@ -914,6 +915,14 @@ class ServerWsClient(
                     }
                 }
 
+                if (method == ListenerReady.METHOD) {
+                    if (BuildConfig.LISTENER_READY && id != null && latestHasAuth &&
+                        currentSettings?.deviceToken == latest.deviceToken
+                    ) {
+                        loginVerification.ready(connId, latestDeviceId, id, obj.optJSONObject("params") ?: return)
+                    }
+                    return
+                }
                 if (method == LoginVerification.METHOD && BuildConfig.LOGIN_VERIFICATION) {
                     val params = obj.optJSONObject("params") ?: return
                     if (latestHasAuth && currentSettings?.deviceToken == latest.deviceToken) {
@@ -1081,7 +1090,7 @@ class ServerWsClient(
             put(
                 "supported_methods",
                 JSONArray(
-                    listOf(
+                    (if (BuildConfig.LISTENER_READY) listOf(ListenerReady.METHOD) else emptyList()) + listOf(
                         "device.capabilities",
                         "device.list_apps",
                         "observe.snapshot",
