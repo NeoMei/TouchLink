@@ -119,6 +119,51 @@ internal object PatrolRecovery {
             VerifiedOperatorCommand.submissionDigest(subscription, binding, anchor.text, command.canonicalText, "") == proof
     }
 
+    // A card above a verified outgoing bubble can flag the entire frame as uncertain.
+    // Isolate only a fully observed terminal receipt. Never feed its prefix to LIVE.
+    fun confirmedTerminalReceipt(
+        parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen, blocks: List<OcrLineBlock>,
+        preview: String, proof: String?,
+    ): Boolean = preview.length >= 16 && isolatedTerminalText(parsed, blocks, preview, proof, false)
+
+    fun confirmedLiveText(
+        parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen, blocks: List<OcrLineBlock>,
+        preview: String, proof: String?,
+    ): Boolean = preview.length >= 4 && isolatedTerminalText(parsed, blocks, preview, proof, true)
+
+    private fun isolatedTerminalText(
+        parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen, blocks: List<OcrLineBlock>,
+        preview: String, proof: String?, inbound: Boolean,
+    ): Boolean {
+        if (!parsed.ok || parsed.isGroupDetected || proof.isNullOrEmpty() ||
+            VerifiedOperatorCommand.digest(preview) != proof || blocks.isEmpty() ||
+            WeChatChatBackfillVerifier.hasNotAtBottomOcrEvidence(blocks)
+        ) return false
+        val last = parsed.items.lastOrNull() ?: return false
+        val bounds = last.bounds
+        val expectedSide = if (inbound) WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
+                           else WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
+        val expectedBox = if (inbound) 1 else 2
+        if (last.side != expectedSide || last.isSystemNotice || (inbound && last.text.trim() != preview) ||
+            !last.hasBubbleContainerProof || !last.hasCorroboratedConfidence || last.msgType != "text" ||
+            bounds.size != 4 || bounds[3] !in 800..895 || bounds[1] !in 140 until bounds[3] ||
+            VerifiedSendOcrPolicy.canonicalForCompare(last.text) != VerifiedSendOcrPolicy.canonicalForCompare(preview)
+        ) return false
+        if (parsed.items.dropLast(1).any { it.bounds.size != 4 || it.bounds[3] >= bounds[1] }) return false
+        var sawTerminal = false
+        for (block in blocks) {
+            val box = block.boundsNorm
+            val media = block.historyMediaBoundaryObservation
+            if (box.size != 4 || media?.hasUnexplainedContentBelowMedia == true) return false
+            if (box[3] < bounds[1] || box[1] > 895) continue
+            if (box[1] < bounds[1] || box[3] > bounds[3] || block.provenBubbleSide != expectedBox ||
+                (media != null && media.status != HistoryMediaBoundaryStatus.NONE)
+            ) return false
+            sawTerminal = true
+        }
+        return sawTerminal
+    }
+
     fun confirmedWrappedReply(
         parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen, blocks: List<OcrLineBlock>,
         preview: String, proof: String?,

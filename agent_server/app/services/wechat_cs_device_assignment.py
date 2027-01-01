@@ -513,7 +513,7 @@ async def disable_managed_device_assignment(
 
 async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscription,
                                        customer_ids: list[str]) -> dict[str, str]:
-    """Read the terminal three observations, never skip over an intervening hint or import."""
+    """Bind a verified terminal sequence or matched notification and LIVE pair to the current round."""
     from sqlalchemy import func
     cust, ev = WeChatCsCustomer, WeChatCsInboundEvent
     ranked = select(
@@ -523,7 +523,7 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
         ev.event_type.in_(("notification_hint", "unread_detected", "inbound_message")),
     ).subquery()
     records = await session.execute(
-        select(cust, ev).join_from(cust, ev, ev.customer_id == cust.id).join(ranked, ranked.c.id == ev.id)
+        select(cust, ev, ranked.c.pos).join_from(cust, ev, ev.customer_id == cust.id).join(ranked, ranked.c.id == ev.id)
         .where(
             ranked.c.pos <= 3, cust.subscription_id == sub.id, cust.user_id == sub.user_id,
             cust.stable_contact_verified.is_(True), cust.stable_contact_binding_version == sub.binding_version,
@@ -533,16 +533,17 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
     )
     groups: dict[str, list[WeChatCsInboundEvent]] = {}
     result = {}
-    for customer, event in records:
+    for customer, event, pos in records:
         sid = customer.stable_contact_id
         group = groups.setdefault(sid, [])
         group.append(event)
-        if len(group) != 3 or event.seq != customer.last_inbound_seq or event.content_text != customer.last_incoming_text:
+        if (event.seq != customer.last_inbound_seq or event.content_text != customer.last_incoming_text
+                or pos != 1):
             continue
-        texts = []
-        for row in group:
+
+        def verified_text(row: WeChatCsInboundEvent) -> bool:
             meta = row.meta_json or {}
-            if not (
+            return bool(
                 row.event_type == "inbound_message" and row.direction == "inbound" and row.msg_type == "text"
                 and row.user_id == sub.user_id and row.customer_id == customer.id and not row.is_group
                 and row.device_id == sub.bound_device_id and row.wechat_clone_slot == sub.wechat_clone_slot == "primary"
@@ -553,9 +554,27 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
                 and meta.get("takeover_version") == customer.takeover_version
                 and meta.get("source_proof") == "media_projection_verified_live_chat"
                 and not meta.get("history_backfill") and not meta.get("is_history")
+            )
+
+        # The hint is only corroboration. The verified device LIVE event, not the
+        # notification or text inside an older media card, establishes identity.
+        if len(group) >= 2 and verified_text(event):
+            hint = group[-2]
+            info = hint.meta_json or {}
+            if (
+                hint.event_type == "notification_hint" and hint.needs_read_confirm and not hint.is_group
+                and hint.channel_type == "device_wechat" and hint.direction == "inbound"
+                and hint.device_id == event.device_id and hint.wechat_clone_slot == event.wechat_clone_slot
+                and hint.binding_version == event.binding_version and hint.user_id == event.user_id
+                and hint.customer_id == event.customer_id and hint.raw_summary == event.content_text
+                and isinstance(info, dict) and info.get("source_proof") == "notification_listener_user_handle"
+                and all(m.get("real_device") is True and type(m.get("android_user_id")) is int
+                        and m["android_user_id"] == 0 for m in (info, event.meta_json))
+                and 0 <= (_as_utc(event.created_at) - _as_utc(hint.created_at)).total_seconds() <= 90
+                and 4 <= len(event.content_text.strip()) <= 160 and not hint.raw_summary.startswith("[")
             ):
-                break
-            texts.append(row.content_text.strip())
+                result["live:" + sid] = hashlib.sha256(event.content_text.strip().encode()).hexdigest()
+        texts = [row.content_text.strip() for row in group if verified_text(row)]
         if len(texts) == 3 and len(set(texts)) == 3:
             joined = "".join(hashlib.sha256(t.encode()).hexdigest() for t in texts)
             result["inbound:" + sid] = hashlib.sha256(joined.encode()).hexdigest()
@@ -576,6 +595,14 @@ async def reconcile_tail_proofs(session: AsyncSession, sub: ServiceSubscription)
     if customer_ids:
         proofs.update(await _confirmed_inbound_sequences(session, sub, customer_ids))
         customer, sent = WeChatCsCustomer, WeChatCsOutboundMessage
+        ev = WeChatCsInboundEvent
+        # A notification may arrive before the live message advances last_inbound_seq.
+        # Invalidate the proof (and therefore the round) even for equal timestamps.
+        newer_inbox = select(ev.id).where(
+            ev.subscription_id == customer.subscription_id, ev.customer_id == customer.id,
+            ev.event_type.in_(("notification_hint", "unread_detected", "inbound_message")),
+            ev.created_at >= sent.completed_at,
+        ).correlate(customer, sent).exists()
         rows = await session.execute(
             select(customer.stable_contact_id, sent.reply_text)
             .join_from(customer, sent, sent.customer_id == customer.id)
@@ -591,6 +618,7 @@ async def reconcile_tail_proofs(session: AsyncSession, sub: ServiceSubscription)
                 sent.expected_last_inbound_seq == customer.last_inbound_seq,
                 sent.status == "ui_displayed", sent.delivery_confidence == "ui_verified",
                 sent.completed_at == customer.last_message_at, sent.reply_text == customer.last_reply_text,
+                customer.human_takeover.is_(False), ~newer_inbox,
             )
         )
         for sid, text in rows:

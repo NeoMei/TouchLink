@@ -317,7 +317,7 @@ object WsManagedProfileProtocol {
                 reconcileTailProofs = rawValue.optJSONObject("reconcile_tail_proofs")?.let { raw ->
                     permContacts.flatMap { item ->
                         val id = item.stableContactId
-                        if (item.liveRole == "customer") listOf(id, "inbound:$id") else listOf(id)
+                        if (item.liveRole == "customer") listOf(id, "inbound:$id", "live:$id") else listOf(id)
                     }.mapNotNull { id ->
                         val digest = raw.opt(id) as? String ?: return@mapNotNull null
                         if (Regex("[0-9a-f]{64}").matches(digest)) id to digest else null

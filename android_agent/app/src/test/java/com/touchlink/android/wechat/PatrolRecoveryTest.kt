@@ -4,6 +4,44 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PatrolRecoveryTest {
+    @Test fun exactReceiptIsolatedFromOlderCardNeverCoversAnotherBubble() {
+        val text = "已确认这条消息，请告诉我你方便的时间，谢谢！"
+        val proof = VerifiedOperatorCommand.digest(text)
+        val right = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
+        val left = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
+        val item = WeChatChatBackfillVerifier.ParsedChatItem(
+            text, right, "text", "", intArrayOf(225,755,830,881), hasBubbleContainerProof = true,
+        )
+        val old = item.copy(text="旧卡片", side=left, bounds=intArrayOf(182,320,490,687), hasCorroboratedConfidence=false)
+        val blocks = listOf(OcrLineBlock(old.text, old.bounds), OcrLineBlock(text, item.bounds, provenBubbleSide=2))
+        val frame = WeChatChatBackfillVerifier.ParsedPrivateChatScreen(
+            ok=true, items=listOf(old,item), hasUncertainInboundBoundary=true, hasLowConfidenceInbound=true,
+            uncertainDetail=WeChatChatBackfillVerifier.PrivateChatUncertainDetail.LEFT_INBOUND_LOW_CONF,
+        )
+        fun valid(f: WeChatChatBackfillVerifier.ParsedPrivateChatScreen=frame, b: List<OcrLineBlock> = blocks,
+                  p: String?=proof) = PatrolRecovery.confirmedTerminalReceipt(f,b,text,p)
+        val inbound = item.copy(side=left, text="请问现在能收到吗", bounds=intArrayOf(180,835,602,881))
+        val live = frame.copy(items=listOf(old,inbound))
+        val liveBlocks = listOf(blocks.first(),OcrLineBlock(inbound.text,inbound.bounds,provenBubbleSide=1))
+        val digest = VerifiedOperatorCommand.digest(inbound.text)
+        assertTrue(PatrolRecovery.confirmedLiveText(live,liveBlocks,inbound.text,digest))
+        assertFalse(PatrolRecovery.confirmedLiveText(live,liveBlocks,inbound.text,null))
+        assertFalse(PatrolRecovery.confirmedLiveText(live,liveBlocks,inbound.text+"不",digest))
+        assertFalse(PatrolRecovery.confirmedLiveText(live,blocks,inbound.text,digest))
+        assertFalse(PatrolRecovery.confirmedLiveText(live,liveBlocks+OcrLineBlock("新来信",intArrayOf(180,882,489,890)),inbound.text,digest))
+        assertTrue(valid())
+        assertFalse(valid(p=null))
+        assertFalse(valid(p=proof.reversed()))
+        assertFalse(valid(frame.copy(isGroupDetected=true)))
+        assertFalse(valid(frame.copy(items=listOf(old,item.copy(text=text+"不")))))
+        assertFalse(valid(frame.copy(items=listOf(old,item.copy(hasBubbleContainerProof=false)))))
+        assertFalse(valid(frame.copy(items=listOf(old,item.copy(hasCorroboratedConfidence=false)))))
+        assertFalse(valid(frame.copy(items=listOf(old,item.copy(side=left)))))
+        assertFalse(valid(frame.copy(items=listOf(old,item,old))))
+        assertFalse(valid(b=blocks+OcrLineBlock("新消息",intArrayOf(185,884,400,895))))
+        assertFalse(valid(b=blocks+OcrLineBlock("其他",intArrayOf(185,765,351,821),provenBubbleSide=1)))
+    }
+
     @Test fun verifiedInboundSequenceRequiresExactOrderAndNothingNewer() {
         val items = listOf("第一条客户消息", "第二条客户消息", "第三条客户消息").mapIndexed { i, text ->
             WeChatChatBackfillVerifier.ParsedChatItem(
