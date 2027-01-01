@@ -19,6 +19,7 @@
 | /pull | streamId、afterSeq（等于已确认 ackSeq） | 流上下文和 events，空或下一条 |
 | /ack | streamId、ackSeq | streamId、ackSeq，只接受已提供的下一条或同水位重试 |
 | /control | streamId、targetRef、expectedRev、action | 流上下文、targetRef、controlRev、state、afterSeq |
+| /control-status | streamId、targetRef | 重新核对当前设备、登录代次和原私信后，只读返回与 /control 相同的状态字段。控制结果丢失时使用，不能据此重发命令或扩大授权 |
 | /receipt | streamId、targetRef、eventId、operationId | 流上下文、原请求和 receiptRef，四项须对应原账号的同一原私信及已存在的回复记录 |
 
 事件含 seq、eventId、proofRef、originDigest、target.kind=private、target.ref、text、kind（inbound / own / backfill）、state、controlRev、draftEligible。控制从 unassigned 版本 0 开始，assign → assigned，takeover → human，release → assigned，unassign → unassigned。每次核验原会话及 expectedRev，成功后版本递增，只对返回水位之后的实时来信开放草稿。本人发言使接待转人工。交还验证失败保留人工。禁止使用草稿资格执行发送。
