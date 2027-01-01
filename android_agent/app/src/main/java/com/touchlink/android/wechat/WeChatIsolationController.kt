@@ -102,7 +102,10 @@ object WeChatIsolationController {
 
     private var prepareFlowDepth: Int = 0
 
-    fun isPrepareFlowActive(): Boolean = synchronized(managedLock) { prepareFlowActive }
+    // Guard callbacks can already hold the engine lock. Heartbeat updates take managedLock
+    // then enter the engine, so this single volatile flag must be read without managedLock.
+    // Depth changes and compound state checks remain serialized by managedLock.
+    fun isPrepareFlowActive(): Boolean = prepareFlowActive
 
     fun currentSessionEpoch(): Long = synchronized(managedLock) { liveSessionEpoch }
 
