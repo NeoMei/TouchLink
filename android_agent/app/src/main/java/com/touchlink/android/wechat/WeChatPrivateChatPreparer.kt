@@ -544,11 +544,19 @@ class WeChatPrivateChatPreparer internal constructor(
             val navRes: WeChatOcrChatNavigator.NavigationOutcome
             try {
                 controller.setPrepareFlowActive(true)
+                fun currentDigest() = WeChatOcrChatNavigator.preparationProof(
+                    controller.getActiveManagedProfile(), req, saved.serverVerificationId,
+                )
+                val digest = currentDigest()
                 navRes = WeChatOcrChatNavigator.ensureInTargetPrivateChat(
                     svc = svc,
                     targetDisplayName = req.displayName,
                     targetStableContactId = req.stableContactId,
-                    checkStop = { checkIdentityAndStopFlags(req, startStopSeq) },
+                    expectedLiveDigest = digest,
+                    checkStop = {
+                        checkIdentityAndStopFlags(req, startStopSeq)
+                            ?: if (digest != null && currentDigest() != digest) "WINDOW_CONTEXT_CHANGED" else null
+                    },
                 )
             } finally {
                 controller.setPrepareFlowActive(false)

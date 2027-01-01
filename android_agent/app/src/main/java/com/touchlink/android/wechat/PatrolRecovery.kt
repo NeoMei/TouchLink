@@ -149,8 +149,8 @@ internal object PatrolRecovery {
             bounds.size != 4 || bounds[3] !in 800..895 || bounds[1] !in 140 until bounds[3] ||
             VerifiedSendOcrPolicy.canonicalForCompare(last.text) != VerifiedSendOcrPolicy.canonicalForCompare(preview)
         ) return false
-        if (parsed.items.dropLast(1).any { it.bounds.size != 4 || it.bounds[3] >= bounds[1] }) return false
         var sawTerminal = false
+        var pairedAvatar: IntArray? = null
         for (block in blocks) {
             val box = block.boundsNorm
             val media = block.historyMediaBoundaryObservation
@@ -165,10 +165,31 @@ internal object PatrolRecovery {
                 ) return false
             }
             if (box[3] < bounds[1] || box[1] > 895) continue
+            // OCR can return the avatar as its own text block. It must sit entirely
+            // in the left gutter, centered beside this exact confirmed incoming row.
+            if (inbound && pairedAvatar == null && block.provenBubbleSide == 0 && !block.hasBubbleContainerProof &&
+                block.bubbleId.isEmpty() && block.bubbleBoundsNorm == null &&
+                bounds[0] in 155..265 && box[0] in 16..65 && box[2] in 100..142 &&
+                box[2]-box[0] in 75..112 && box[3]-box[1] in 34..58 &&
+                box[1] <= bounds[1] && box[3] >= bounds[3] &&
+                kotlin.math.abs(box[1]+box[3]-bounds[1]-bounds[3]) <= 18 &&
+                (media == null || media.status == HistoryMediaBoundaryStatus.NONE)
+            ) {
+                pairedAvatar = box
+                continue
+            }
             if (box[1] < bounds[1] || box[3] > bounds[3] || block.provenBubbleSide != expectedBox ||
                 (media != null && media.status != HistoryMediaBoundaryStatus.NONE)
             ) return false
             sawTerminal = true
+        }
+        // The parser may retain that exact same avatar as an uncertain row.
+        // Never exempt a second row or a real bubble at this position.
+        for (other in parsed.items.dropLast(1)) {
+            if (other.bounds.size != 4) return false
+            if (other.bounds[3] < bounds[1]) continue
+            if (other.hasBubbleContainerProof || !other.bounds.contentEquals(pairedAvatar)) return false
+            pairedAvatar = null
         }
         return sawTerminal
     }
