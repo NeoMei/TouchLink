@@ -2578,6 +2578,15 @@ async def pull_wechat_cs_channel_events(
         if fresh.needs_unread_reconcile:
             reconcile_warning = "设备曾断线或收到未区分槽位通知，建议调用 /channel/reconcile 重新核对未读列表"
         return {
+            # This legacy stream cannot attest to a login epoch, system user or
+            # a specific app instance. Never infer new execution rights from it.
+            "protocol": {
+                "name": "wechat-cs",
+                "revision": 1,
+                "platform": "wechat",
+                "features": ["pull", "ack"],
+                "workbench_actions": [],
+            },
             "subscription_id": fresh.id,
             "binding_version": int(fresh.binding_version or 1),
             "cursor_seq": effective_cursor,

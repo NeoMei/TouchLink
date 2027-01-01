@@ -471,6 +471,14 @@ async def test_channel_events_cursor_dedupe_reconnect_and_pure_external_mode(tmp
             # 3. Pull events without ack -> cursor remains at 0; after ack -> advances
             pull1 = (await client.get("/api/v1/services/wechat-cs/channel/events", headers=ch_hdr)).json()
             assert pull1["acknowledged_cursor_seq"] == 0
+            assert pull1["protocol"] == {
+                "name": "wechat-cs", "revision": 1, "platform": "wechat",
+                "features": ["pull", "ack"], "workbench_actions": [],
+            }
+            replay = (await client.get("/api/v1/services/wechat-cs/channel/events", headers=ch_hdr)).json()
+            assert replay["acknowledged_cursor_seq"] == 0
+            assert replay["events"] == pull1["events"]
+            assert all("instanceRef" not in event and "epoch" not in event for event in replay["events"])
             notif_events = [e for e in pull1["events"] if e["event_type"] == "notification_hint"]
             inbound_events = [e for e in pull1["events"] if e["event_type"] == "inbound_message"]
             assert len(notif_events) == 1
