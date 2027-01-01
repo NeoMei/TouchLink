@@ -249,6 +249,8 @@ data class HistoryMediaBoundaryObservation(
     internal val ignoredAvatarTextureOcrBoundsNorm: IntArray? = null,
     internal val ignoredAvatarTextureOcrTextHash: String = "",
     internal val avatarSilhouetteProof: AvatarSilhouetteProof? = null,
+    // Separate from the stricter history-import policy. Only the direct receipt check can use this.
+    internal val coveredSelfTopNorm: Int? = null,
 ) {
     private fun hasValidBaseRoundedSilhouetteGeometry(proof: AvatarSilhouetteProof): Boolean {
         if (status != HistoryMediaBoundaryStatus.UNIQUE_COMPLETE ||

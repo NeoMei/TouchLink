@@ -5423,6 +5423,8 @@ class AgentForegroundService : Service() {
                     }
                 }
                 val knownSelf = PatrolRecovery.matchesServerTail(visibleBubbles.last().text, serverTail, tailDigest)
+                val terminalReceipt = autoEnteredForReconcile && !hasExplicitTrigger && !hasFreshNotif &&
+                    PatrolRecovery.confirmedTerminalReceipt(parsedBubbles, frame.blocks, serverTail, profile.reconcileTailProofs[sid])
                 val wrapped = autoEnteredForReconcile && !hasExplicitTrigger &&
                     PatrolRecovery.confirmedWrappedReply(parsedBubbles, frame.blocks, serverTail, profile.reconcileTailProofs[sid])
                 val manualReason = if (autoEnteredForReconcile && !hasExplicitTrigger) {
@@ -5431,9 +5433,17 @@ class AgentForegroundService : Service() {
                     "SKIPPED"
                 }
                 val manualSelf = manualReason.isEmpty()
-                if ((confirmedTail || knownSelf || wrapped || manualSelf) && !hasExplicitTrigger && visibleBubbles.last().hasCorroboratedConfidence) {
-                    markCustomerReconciledIfApplicable(wrappedReceipt = wrapped || manualSelf)
-                } else if (autoEnteredForReconcile) {
+                if ((confirmedTail || knownSelf || wrapped || manualSelf || terminalReceipt) && !hasExplicitTrigger && visibleBubbles.last().hasCorroboratedConfidence) {
+                    markCustomerReconciledIfApplicable(wrappedReceipt = wrapped || manualSelf || terminalReceipt)
+                }
+                if (autoEnteredForReconcile && managedReconcileTracker.hasUnresolvedVisitFor(sid)) {
+                    val end = visibleBubbles.last()
+                    AgentRuntime.log(
+                        "AUTO_DUTY",
+                        "patrol_receipt_pending verified=${profile.reconcileTailProofs[sid] != null} " +
+                            "box=${end.hasBubbleContainerProof} corroborated=${end.hasCorroboratedConfidence} " +
+                            "exact=$knownSelf terminal=$terminalReceipt n=${end.text.length}",
+                    )
                     AgentRuntime.log(
                         "AUTO_DUTY",
                         "patrol_reconcile_customer_skip manualReason=$manualReason lowIn=${parsedBubbles.hasLowConfidenceInbound} unc=${parsedBubbles.uncertainDetail} n=${visibleBubbles.size} lastY2=${visibleBubbles.lastOrNull()?.bounds?.getOrNull(3)} srvLen=${serverTail.length}",
@@ -5633,12 +5643,18 @@ class AgentForegroundService : Service() {
                 !hasFreshNotif && sameRound() && PatrolRecovery.confirmedInboundSequence(
                     parsedBubbles, frame.blocks, inboundProof,
                 )
+            val confirmedLive = autoEnteredForReconcile && matchesKnownTail && candidates.isEmpty() &&
+                !hasExplicitTrigger && !hasFreshNotif && sameRound() && PatrolRecovery.confirmedLiveText(
+                    parsedBubbles, frame.blocks, serverTail, profile.reconcileTailProofs["live:$sid"],
+                )
             if (newlyDeliveredCount > 0 || matchesKnownTail) {
-                markCustomerReconciledIfApplicable(wrappedReceipt = confirmedSequence)
+                markCustomerReconciledIfApplicable(wrappedReceipt = confirmedSequence || confirmedLive)
             }
             if (autoEnteredForReconcile && managedReconcileTracker.hasUnresolvedVisitFor(sid)) {
                 AgentRuntime.log("AUTO_DUTY", "patrol_customer_pending tail=$matchesKnownTail " +
                     "explicit=$hasExplicitTrigger sequence=${inboundProof != null} confirmed=$confirmedSequence " +
+                    "live=${profile.reconcileTailProofs.containsKey("live:$sid")} proof=$confirmedLive " +
+                    "box=${tail?.hasBubbleContainerProof} corroborated=${tail?.hasCorroboratedConfidence} " +
                     "unc=${parsedBubbles.uncertainDetail} n=${visibleBubbles.size} " +
                     "end=${tail?.bounds?.getOrNull(3)}")
             }

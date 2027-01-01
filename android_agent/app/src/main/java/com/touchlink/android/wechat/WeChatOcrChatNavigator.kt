@@ -1381,8 +1381,27 @@ internal object WeChatOcrChatNavigator {
         ) {
             NavigationOutcome(true, windowId = finalFrame.windowId, frame = finalFrame)
         } else {
-            engine.authorizePrepareWindowTransition(finalFrame.windowId)
-            svc.performGlobalNamedAction("back")
+            // A media thumbnail can still be laying out on the first fast capture.
+            // Give the normal contrast pass one chance in the same primary window.
+            checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
+            if (finalKind !is PrimaryScreenKind.GroupChat && finalFrame.windowId != searchWindow &&
+                findSolePrimaryWeChatMeta(svc)?.first?.windowId == finalFrame.windowId
+            ) {
+                val settled = captureSilentPrimaryWindowOcr(svc)
+                checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
+                if (settled != null && settled.windowId == finalFrame.windowId &&
+                    findSolePrimaryWeChatMeta(svc)?.first?.windowId == settled.windowId
+                ) {
+                    val kind = classifyScreen(settled, expectedTitleHint = cleanName)
+                    if (kind is PrimaryScreenKind.PrivateChat && trustedTitle(settled, kind.chatTitle, cleanName)) {
+                        return NavigationOutcome(true, windowId = settled.windowId, frame = settled)
+                    }
+                }
+            }
+            if (findSolePrimaryWeChatMeta(svc)?.first?.windowId == finalFrame.windowId) {
+                engine.authorizePrepareWindowTransition(finalFrame.windowId)
+                svc.performGlobalNamedAction("back")
+            }
             NavigationOutcome(false, errorCode = "POST_SEARCH_CHAT_MISMATCH")
         }
     }

@@ -353,6 +353,17 @@ async def test_terminal_evidence_is_bound_to_latest_round_reply_and_binding():
             await session.commit()
             good = await reconcile_tail_proofs(session, sub)
             assert good == {"DianDianMusic": proof, "quukk2026": hashlib.sha256(b"fixture").hexdigest()}
+            from app.db.models import WeChatCsInboundEvent
+            newer = WeChatCsInboundEvent(**shared, customer_id="c", device_id="dev_rec", seq=4,
+                                         binding_version=2, event_type="notification_hint", created_at=now)
+            session.add(newer)
+            await session.flush()
+            assert "quukk2026" not in await reconcile_tail_proofs(session, sub)
+            newer.created_at = now - timedelta(seconds=2)
+            await session.flush()
+            assert await reconcile_tail_proofs(session, sub) == good
+            await session.delete(newer)
+            await session.flush()
             epoch = compute_reconcile_epoch(sub, good)
             for obj, attr, bad, removed in (
                 (command, "device_id", "other", "DianDianMusic"), (command, "status", "failed", "DianDianMusic"),
@@ -424,10 +435,29 @@ async def test_inbound_tail_requires_current_uninterrupted_verified_round():
                 await session.flush()
                 assert "inbound:quukk2026" not in await reconcile_tail_proofs(session, sub)
                 setattr(obj, field, before)
+            events[1].event_type = "notification_hint"
+            events[1].raw_summary = texts[-1]
+            events[1].needs_read_confirm = True
+            events[1].meta_json = dict(source_proof="notification_listener_user_handle", real_device=True, android_user_id=0)
+            events[1].created_at = now - timedelta(seconds=15)
+            events[2].created_at = now
+            events[2].meta_json = dict(events[2].meta_json, real_device=True, android_user_id=0)
+            await session.flush()
+            assert (await reconcile_tail_proofs(session, sub))["live:quukk2026"] == hashlib.sha256(texts[-1].encode()).hexdigest()
+            for obj, field, bad in [(events[1], "device_id", "other"), (events[1], "raw_summary", "different"),
+                                    (events[1], "created_at", now-timedelta(minutes=4)),
+                                    (events[2], "meta_json", dict(events[2].meta_json, history_backfill=True)),
+                                    (cust, "human_takeover", True), (events[2], "needs_read_confirm", True)]:
+                before = getattr(obj, field)
+                setattr(obj, field, bad)
+                await session.flush()
+                assert "live:quukk2026" not in await reconcile_tail_proofs(session, sub)
+                setattr(obj, field, before)
             hint = event(4, "hint")
             hint.event_type = "notification_hint"
             session.add(hint)
             await session.flush()
+            assert "live:quukk2026" not in await reconcile_tail_proofs(session, sub)
             assert "inbound:quukk2026" not in await reconcile_tail_proofs(session, sub)
     finally:
         await db.close()

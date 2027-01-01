@@ -6891,6 +6891,14 @@ object LocalScreenOcrCapture {
             avatarInnerSamples = avSamples,
             mediaInnerSamples = mdSamples,
             hasUnexplainedContentBelowMedia = hasUnexplainedContentBelowMedia,
+            // History rejects right-side messages. Preserve that veto and separately identify
+            // a single complete outgoing bubble only when the rest of the scan was empty.
+            coveredSelfTopNorm = msgCoverInfos.singleOrNull()?.takeIf { info ->
+                firstHit == null && hasInputBarStructure && !extraOcrBelowMedia &&
+                    !info.isLeftBubble && info.isCompleteContainer &&
+                    info.topPx >= mBottom + 1 + max(6, (heightPx * 5) / 1000) &&
+                    info.bottomPx < inputBarTopPx && info.ocrBlocks.all { it.provenBubbleSide == 2 }
+            }?.ocrBlocks?.minOfOrNull { it.boundsNorm[1] },
             hasInputBarStructure = hasInputBarStructure,
             inputBarTopPx = if (hasInputBarStructure) inputBarTopPx else 0,
             trailingRow = trailingRowObs,
