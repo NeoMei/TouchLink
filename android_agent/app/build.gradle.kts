@@ -28,8 +28,8 @@ android {
         applicationId = "com.touchlink.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 67
-        versionName = "0.6.53"
+        versionCode = 68
+        versionName = "0.6.54"
         buildConfigField("boolean", "PPOCR_ENABLED", enablePpOcrPilot.toString())
         if (requestedAbiFilters.isNotEmpty()) {
             ndk {

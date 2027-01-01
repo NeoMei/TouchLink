@@ -1640,8 +1640,14 @@ class AgentAccessibilityService : AccessibilityService() {
     internal var windowContextVersion: Long = 0
         private set
 
+    @Volatile internal var selectionInputVersion: Long = 0
+        private set
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        if (com.touchlink.android.wechat.PrimaryWeChatLaunch.interruptsSelection(event.eventType)) {
+            selectionInputVersion++
+        }
         if (event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START) {
             com.touchlink.android.wechat.WeChatAttachmentSender.interrupt()
             return
