@@ -1090,10 +1090,12 @@ class AgentForegroundService : Service() {
                 },
                 submit = { report ->
                     scope.launch {
-                        val ack = runCatching { wsClient.pushEventWithAck(OwnerObservation.EVENT, report) }.getOrNull()
-                        if (ack?.optBoolean("ok") == true) ownerObserver?.acknowledge(
-                            report.getString("contact"), report.getString("nativeRef")
-                        )
+                        val contact = report.getString("contact")
+                        val accepted = OwnerObservation.deliver(report, current = {
+                            OwnerObserver.active === ownerObserver && !AgentRuntime.devicePaused.value &&
+                                WeChatIsolationController.engine.getActiveVerifiedContact()?.serverVerificationId == contact
+                        }, send = { wsClient.pushEventWithAck(OwnerObservation.EVENT, it, timeoutMs = 4000L) })
+                        if (accepted) ownerObserver?.acknowledge(contact, report.getString("nativeRef"))
                     }
                 },
             )

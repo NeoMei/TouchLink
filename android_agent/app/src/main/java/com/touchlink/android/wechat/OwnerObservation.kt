@@ -1,12 +1,41 @@
 package com.touchlink.android.wechat
 
 import org.json.JSONObject
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import java.util.UUID
 
 /** A touch alone, text alone, or an already visible right bubble is never authorship evidence. */
 internal object OwnerObservation {
     const val CAPABILITY = "wechat_owner_observation_v1"
     const val EVENT = "WECHAT_OWNER_OBSERVATION"
+
+    // Keep an immutable report in memory through transient transport failures.
+    // Never synthesize another observation or release the hold without its ACK.
+    suspend fun deliver(
+        report: JSONObject,
+        current: () -> Boolean,
+        send: suspend (JSONObject) -> JSONObject,
+        wait: suspend (Long) -> Unit = { delay(it) },
+    ): Boolean {
+        val raw = report.toString()
+        val deadline = report.getLong("occurredMs") + 30_000L
+        for (backoff in listOf(0L, 200L, 500L, 1000L, 2000L, 4000L, 8000L, 8000L)) {
+            if (backoff > 0) wait(backoff)
+            if (!current() || System.currentTimeMillis() > deadline) return false
+            try {
+                val result = send(JSONObject(raw))
+                if (result.optBoolean("ok") && result.optLong("seq") > 0) return true
+                if (result.optString("error_code") == "OWNER_EVIDENCE_UNAVAILABLE") return false
+            } catch (e: CancellationException) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            } catch (_: Exception) {
+                // A lost response can follow a successful commit. Retry the original identity only.
+            }
+        }
+        return false
+    }
 
     data class Frame(
         val session: VerifiedContactSession,

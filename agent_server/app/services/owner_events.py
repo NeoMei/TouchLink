@@ -124,13 +124,6 @@ async def manual(db, hub, peer, device_id, payload):
                     or customer.stable_contact_binding_version != m.bindingVersion
                     or not customer.last_inbound_seq or customer.last_inbound_seq <= stream.start_seq):
                 return denied
-            inbound = await session.scalar(select(WeChatCsInboundEvent).where(
-                WeChatCsInboundEvent.subscription_id == sub.id, WeChatCsInboundEvent.customer_id == customer.id,
-                WeChatCsInboundEvent.seq == customer.last_inbound_seq,
-            ))
-            if (not inbound or _capture(inbound, source, stream) != "inbound"
-                    or inbound.meta_json.get("stable_contact_id") != m.stable or occurred < inbound.occurred_at):
-                return denied
             existing = await session.scalar(select(WeChatCsInboundEvent).where(
                 WeChatCsInboundEvent.subscription_id == sub.id,
                 WeChatCsInboundEvent.dedupe_key == _ref("owner", sub.id, m.nativeRef),
@@ -140,6 +133,17 @@ async def manual(db, hub, peer, device_id, payload):
                         and existing.content_text == m.text and existing.occurred_at == occurred
                         and existing.meta_json.get("source_proof") == "verified_manual_outbound"):
                     return {"ok": True, "seq": existing.seq}
+                return denied
+            # A follow-up can arrive during the two Android confirmation frames.
+            # Only a verified original preceding this click establishes the target.
+            candidates = await session.scalars(select(WeChatCsInboundEvent).where(
+                WeChatCsInboundEvent.subscription_id == sub.id, WeChatCsInboundEvent.customer_id == customer.id,
+                WeChatCsInboundEvent.event_type == "inbound_message", WeChatCsInboundEvent.direction == "inbound",
+                WeChatCsInboundEvent.seq > stream.start_seq, WeChatCsInboundEvent.occurred_at <= occurred,
+                WeChatCsInboundEvent.binding_version == m.bindingVersion, WeChatCsInboundEvent.device_id == device_id,
+            ).order_by(WeChatCsInboundEvent.seq.desc()).limit(32))
+            if not any(_capture(ev, source, stream) == "inbound" and ev.meta_json.get("stable_contact_id") == m.stable
+                       for ev in candidates):
                 return denied
             if await session.scalar(select(DispatchReceipt.id).where(DispatchReceipt.native_ref == m.nativeRef)):
                 return denied

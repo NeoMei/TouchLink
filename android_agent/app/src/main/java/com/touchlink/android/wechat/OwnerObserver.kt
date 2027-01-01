@@ -8,6 +8,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.touchlink.android.a11y.AgentAccessibilityService
 import org.json.JSONObject
+import java.util.UUID
 
 /** Passive observation only. Runs on the accessibility thread; never acts on the window. */
 internal class OwnerObserver(
@@ -21,9 +22,9 @@ internal class OwnerObserver(
     private var touch: OwnerObservation.Frame? = null
     private var generation = 0L
     private val pending = java.util.concurrent.ConcurrentHashMap<String,String>()
-    fun holds(contact: String) = contact.isNotBlank() && pending.containsKey(contact)
+    fun holds(contact: String) = contact.isNotBlank() && pending.containsValue(contact)
     fun acknowledge(contact: String, native: String) {
-        pending.remove(contact, native)
+        pending.remove(native, contact)
     }
 
     fun event(svc: AgentAccessibilityService, ev: AccessibilityEvent) {
@@ -49,7 +50,8 @@ internal class OwnerObserver(
                     clicked - before.uptime !in 0..1200 || !available()) return
                 val version = ++generation
                 val contact = before.session.serverVerificationId
-                pending[contact] = "checking"
+                val attempt = UUID.randomUUID().toString()
+                pending[attempt] = contact
                 handler.postDelayed({
                     if (active !== this || generation != version) return@postDelayed
                     val first = runCatching { frame(svc) }.getOrNull() ?: return@postDelayed
@@ -57,7 +59,8 @@ internal class OwnerObserver(
                         if (active !== this || generation != version) return@second
                         val last = runCatching { frame(svc) }.getOrNull() ?: return@second
                         OwnerObservation.produce(before, clicked, first, last, System.currentTimeMillis())?.let { report ->
-                            pending[contact] = report.getString("nativeRef")
+                            pending[report.getString("nativeRef")] = contact
+                            pending.remove(attempt)
                             submit(report)
                         }
                     }, 320L)

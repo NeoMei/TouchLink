@@ -29,6 +29,22 @@ class OwnerObservationTest {
     private val first = before.copy(uptime = 800, outgoing = listOf("same", "same"), draft = "")
     private val second = first.copy(uptime = 1100)
 
+    @Test fun lostAckRetriesOnlyTheOriginalReport() = kotlinx.coroutines.runBlocking {
+        val report = OwnerObservation.produce(before, 300, first, second, now)!!
+        val attempts = mutableListOf<String>()
+        val ok = OwnerObservation.deliver(report, { true }, { item ->
+            attempts.add(item.toString())
+            if (attempts.size == 1) {
+                item.put("text", "mutated")
+                throw IllegalStateException("lost acknowledgement")
+            }
+            org.json.JSONObject().put("ok", true).put("seq", 2)
+        }, {})
+        assertTrue(ok)
+        assertEquals(listOf(report.toString(), report.toString()), attempts)
+        assertFalse(OwnerObservation.deliver(report, { false }, { error("changed contact") }, {}))
+    }
+
     @Test fun separateTapIdentityForIdenticalText() {
         val a = OwnerObservation.produce(before, 300, first, second, now)!!
         val b = OwnerObservation.produce(before, 300, first, second, now)!!

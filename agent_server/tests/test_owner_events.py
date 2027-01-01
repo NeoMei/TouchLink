@@ -81,6 +81,9 @@ async def test_manual_evidence_and_original_echo(live_pg_server, monkeypatch):
             for wrong in (dict(loginDigest="0"*64), dict(contact="old"), dict(stable="same_name"),
                           dict(nativeRef=""), dict(occurredMs=1), dict(origin="system"), dict(bindingVersion=99)):
                 assert not (await push(**wrong))["ok"]
+            # A newer inbound overtook the report between tap and confirmation.
+            await asyncio.sleep(0.01)
+            await source(db, cmd)
             first = await push()
             assert first["ok"] and first["takeoverVersion"] == 1
             assert (await push())["seq"] == first["seq"]
