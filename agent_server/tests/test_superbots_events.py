@@ -212,7 +212,7 @@ async def test_managed_ordered_pull_resolve_backfill_and_ack(server, monkeypatch
         assert resolved["proof"]["deviceRef"] == identity["deviceRef"]
         digest = hashlib.sha256((identity["streamId"] + ":" + "stable:" + CONTACT).encode("utf-8")).hexdigest()
         assert resolved["proof"]["contactDigest"] == digest
-        assert "contactDigest" not in str(page)
+        assert "contactDigest" not in str(page) and "originDigest" not in str(page)
         assert not any(x in str(resolved) for x in (CONTACT, ACCOUNT, "private-summary"))
         for key in ("eventId", "payloadRef", "proofRef", "seq"):
             await post(client, auth, "resolve", {**refs(live), key: hint[key]}, 404)
@@ -223,7 +223,7 @@ async def test_managed_ordered_pull_resolve_backfill_and_ack(server, monkeypatch
         for control in (hint, legacy):
             data = await post(client, auth, "resolve", refs(control))
             assert data["readOnly"] and data["payload"] is None
-            assert "contactDigest" not in data["proof"] and CONTACT not in str(data)
+            assert data["proof"] == {"type": "unconfirmed"} and CONTACT not in str(data)
         assert history["kind"] == "backfill"
         historical = await post(client, auth, "resolve", refs(history))
         assert historical["readOnly"] and historical["proof"]["contactDigest"] == digest
@@ -301,6 +301,7 @@ async def test_only_current_grant_device_login_and_target_can_read_the_exact_off
         event, = page["events"]
         message = await post(client, auth, "resolve", refs(event))
         assert message["proof"]["contactDigest"] != other_message["proof"]["contactDigest"]
+        assert message["proof"]["originDigest"] != other_message["proof"]["originDigest"]
         assert CONTACT not in str(message) and CONTACT not in str(other_message)
         ack = {**stream, "ackSeq": seq}
         for path, body in (("pull", stream), ("resolve", refs(event)), ("ack", ack)):
@@ -373,3 +374,69 @@ async def test_forwarding_retries_do_not_change_an_offer_but_evidence_changes_do
             updated = await session.get(WeChatCsInboundEvent, row.id)
             updated.meta_json = {**updated.meta_json, "contact_verification_id": "changed"}
         await post(client, auth, "resolve", refs(event), 404)
+
+
+async def test_origin_digest_uses_exact_private_source_or_fallback_without_disclosure(server):
+    app, client, _, _ = server
+    db = app.state.db
+    async with authorized(server) as (auth, proof, sid, cid):
+        opened = await post(client, auth, "open", proof)
+        stream = {"streamId": opened["streamId"]}
+        live = await append(db, sid, cid)
+        history = await append(db, sid, cid, kind="history")
+        no_source = await append(db, sid, cid)
+        async with db.session_factory() as session, session.begin():
+            (await session.get(ServiceSubscription, sid)).needs_unread_reconcile = False
+            source, fallback, missing = (await session.scalars(select(WeChatCsInboundEvent).where(
+                WeChatCsInboundEvent.subscription_id == sid, WeChatCsInboundEvent.seq.in_([live, history, no_source]),
+            ).order_by(WeChatCsInboundEvent.seq))).all()
+            source.source_msg_id = "synthetic_原件:001"
+            fallback.source_msg_id = ""
+            missing.source_msg_id = ""
+            originals = [source.source_msg_id, fallback.id, missing.id]
+            source_id = source.id
+        page = await post(client, auth, "pull", stream)
+        assert "originDigest" not in str(page)
+        assert not any(raw in str(page) for raw in originals + [source_id])
+        for event, raw in zip(page["events"], originals, strict=True):
+            message = await post(client, auth, "resolve", refs(event))
+            expected = hashlib.sha256((opened["streamId"] + ":origin:" + raw).encode("utf-8")).hexdigest()
+            assert message["proof"]["originDigest"] == expected
+            assert message["readOnly"] == (event["seq"] != live)
+            assert event["kind"] == ("inbound" if event["seq"] == live else "backfill")
+            assert not any(value in str(message) for value in originals + [source_id, CONTACT])
+        await post(client, auth, "ack", {**stream, "ackSeq": no_source})
+        again = await post(client, auth, "resolve", refs(page["events"][-1]))
+        assert again["readOnly"] and again["proof"]["originDigest"] == expected
+        async with db.session_factory() as session, session.begin():
+            (await session.get(WeChatCsCustomer, cid)).stable_contact_verified = False
+        denied = await post(client, auth, "resolve", refs(page["events"][-1]), 404)
+        assert "originDigest" not in str(denied)
+
+
+async def test_pre_upgrade_idless_offer_stays_opaque_and_ackable(server):
+    from app.services.superbots_events import _envelope, lock_source
+    from app.core.security import hash_secret
+
+    app, client, _, _ = server
+    db = app.state.db
+    async with authorized(server) as (auth, proof, sid, cid):
+        stream_id = (await post(client, auth, "open", proof))["streamId"]
+        seq = await append(db, sid, cid)
+        async with db.session_factory() as session, session.begin():
+            source = await lock_source(session, app.state.ws_hub, hash_secret(auth["Authorization"][7:]))
+            stream = await session.get(EventStream, stream_id)
+            row = await session.scalar(select(WeChatCsInboundEvent).where(
+                WeChatCsInboundEvent.subscription_id == sid, WeChatCsInboundEvent.seq == seq))
+            row.source_msg_id = ""
+            old = _envelope(row, source, stream, placeholder=True)
+            stream.offered_seq = seq
+            session.add(EventOffer(stream_id=stream_id, seq=seq, digest=_ref("offer", old), read_only=True))
+        assert (await post(client, auth, "pull", {"streamId": stream_id}))["events"] == [old]
+        data = await post(client, auth, "resolve", refs(old))
+        assert data["proof"] == {"type": "unconfirmed"} and data["payload"] is None
+        ack = {"streamId": stream_id, "ackSeq": seq}
+        assert await post(client, auth, "ack", ack) == ack
+        async with db.session_factory() as session, session.begin():
+            (await session.get(WeChatCsInboundEvent, row.id)).content_text = "changed"
+        await post(client, auth, "resolve", refs(old), 404)

@@ -667,6 +667,11 @@ class ServerWsClient(
     private var currentSettings: AgentSettings? = null
     @Volatile
     private var activeConnectionId: String? = null
+    private val passiveReaders = buildList<PassiveReader> {
+        if (BuildConfig.CLONE_RECEPTION) add(CloneReader(context))
+    }
+    private fun readCapabilities() = passiveReaders.filter { it.available() }.map { it.capability }
+
     private val managedSessionManager = WsManagedProfileSessionManager()
     private val loginVerification = LoginVerificationController(
         context, scope, dispatcher, settingsProvider,
@@ -915,6 +920,22 @@ class ServerWsClient(
                     }
                 }
 
+                passiveReaders.firstOrNull { it.method == method }?.let { reader ->
+                    val params = obj.optJSONObject("params") ?: return
+                    if (id == null || !latestHasAuth) return
+                    scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        fun current() = connId == activeConnectionId && webSocket === ws &&
+                            AgentRuntime.wsState.value == WsConnState.REGISTERED &&
+                            currentSettings?.deviceToken == latest.deviceToken &&
+                            currentSettings?.deviceId == latestDeviceId &&
+                            runCatching { settingsProvider().let {
+                                it.deviceId == latestDeviceId && it.deviceToken == latest.deviceToken
+                            } }.getOrDefault(false)
+                        val reply = reader.respond(context, dispatcher, id, latestDeviceId, params, ::current)
+                        if (current()) webSocket.send(reply.toString())
+                    }
+                    return
+                }
                 if (method == ListenerReady.METHOD) {
                     if (BuildConfig.LISTENER_READY && id != null && latestHasAuth &&
                         currentSettings?.deviceToken == latest.deviceToken
@@ -1046,7 +1067,7 @@ class ServerWsClient(
         val ble = AgentRuntime.ble(context)
         val (w, h) = getDisplaySize()
         val caps = WsManagedProfileProtocol.withScopedIngressCapabilities(
-            capabilities = AgentRuntime.currentCapabilities(context, screenCapture.isActive()) + loginVerification.capabilities(),
+            capabilities = AgentRuntime.currentCapabilities(context, screenCapture.isActive()) + loginVerification.capabilities() + readCapabilities(),
             managedProfileActive = WeChatIsolationController.hasActiveManagedProfile(s.deviceId),
         )
         val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -1090,6 +1111,7 @@ class ServerWsClient(
             put(
                 "supported_methods",
                 JSONArray(
+                    passiveReaders.filter { it.available() }.map { it.method } +
                     (if (BuildConfig.LISTENER_READY) listOf(ListenerReady.METHOD) else emptyList()) + listOf(
                         "device.capabilities",
                         "device.list_apps",
@@ -1181,7 +1203,7 @@ class ServerWsClient(
         val latest = runCatching { settingsProvider() }.getOrElse { currentSettings ?: AgentSettings() }
         val ble = AgentRuntime.ble(context)
         val caps = WsManagedProfileProtocol.withScopedIngressCapabilities(
-            capabilities = AgentRuntime.currentCapabilities(context, screenCapture.isActive()) + loginVerification.capabilities(),
+            capabilities = AgentRuntime.currentCapabilities(context, screenCapture.isActive()) + loginVerification.capabilities() + readCapabilities(),
             managedProfileActive = WeChatIsolationController.hasActiveManagedProfile(latest.deviceId),
         )
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
