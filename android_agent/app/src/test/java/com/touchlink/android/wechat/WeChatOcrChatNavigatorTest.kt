@@ -63,6 +63,36 @@ class WeChatOcrChatNavigatorTest {
     }
 
     @Test
+    fun liveProofRequiresMatchingChatAndWindowInBothCaptures() {
+        val text = "这是刚刚到达的测试消息"
+        val digest = VerifiedOperatorCommand.digest(text)
+        val title = blk("客户", 447, 60, 549, 92)
+        val tail = blk(text, 182, 851, 616, 881).copy(
+            bubbleId="incoming", hasBubbleContainerProof=true,
+            bubbleBoundsNorm=intArrayOf(151,831,641,895), provenBubbleSide=1,
+        )
+        val chrome = blk("按住说话",365,932,599,963)
+        val screen = frameOf(title, tail, chrome)
+        fun matches(next: WeChatOcrChatNavigator.WindowOcrFrame, proof:String?=digest) =
+            WeChatOcrChatNavigator.confirmedSearchArrival(screen, next, "客户",proof)
+        val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(screen.blocks, "客户")
+        assertTrue(parsed.toString(),matches(screen))
+        val weak = title.copy(confidence=0.546875f)
+        assertTrue(matches(frameOf(weak.copy(secondaryText="客户",secondaryConfidence=0.96f),tail,chrome)))
+        assertFalse(matches(frameOf(weak.copy(secondaryText="其他",secondaryConfidence=0.96f),tail,chrome)))
+        assertFalse(matches(frameOf(weak,tail,chrome)))
+        assertFalse(matches(screen.copy(windowId=125)))
+        assertFalse(matches(screen.copy(osWindowUserMatchPrimary=false)))
+        val shifted = tail.copy(boundsNorm=intArrayOf(182,835,616,865))
+        assertFalse(matches(frameOf(title,shifted,chrome)))
+        assertFalse(matches(frameOf(title.copy(text="其他"),tail,chrome)))
+        assertFalse(matches(screen,null))
+        assertFalse(matches(screen,digest.reversed()))
+        assertFalse(matches(frameOf(title,tail.copy(text=text+"新"),chrome)))
+        assertFalse(matches(frameOf(title,tail.copy(provenBubbleSide=2),chrome)))
+    }
+
+    @Test
     fun classifyScreenRecognizesPrivateChatTitle() {
         val chatFrame = frameOf(
             blk("<", 40, 58, 90, 95),

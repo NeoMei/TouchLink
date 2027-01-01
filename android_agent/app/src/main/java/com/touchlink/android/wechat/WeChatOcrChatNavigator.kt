@@ -1186,10 +1186,45 @@ internal object WeChatOcrChatNavigator {
         return PrimaryScreenKind.SubPage(frame)
     }
 
+    // Read-only reconciliation after uniqueSearchResult verified the stable ID and display name.
+    // Require two matching headers, a corroborated settled read and the exact server LIVE proof.
+    internal fun confirmedSearchArrival(
+        first: WindowOcrFrame, second: WindowOcrFrame, name: String, proof: String?,
+    ): Boolean {
+        if (proof.isNullOrBlank() || first.windowId <= 0 || first.windowId != second.windowId ||
+            name.isBlank() || GROUP_SUFFIX_RE.matches(name)) return false
+        var anchor: IntArray? = null
+        return listOf(first, second).withIndex().all { (index, frame) ->
+            if (frame.osWindowUserMatchPrimary == false || isSearchLayout(frame.blocks, frame.activity)) return@all false
+            val header = frame.blocks.singleOrNull { b ->
+                b.boundsNorm.size == 4 && b.centerY() in 48..104 &&
+                    (b.boundsNorm[0] + b.boundsNorm[2]) / 2 in 370..630 && b.text.isNotBlank()
+            } ?: return@all false
+            if (header.text.trim() != name || header.hasBubbleContainerProof || header.provenBubbleSide != 0 ||
+                header.confidence !in 0.50f..1.0f || candidateTextsForRow(header).size != 1 ||
+                (index == 1 && !WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(header))
+            ) return@all false
+            val chat = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(frame.blocks, name)
+            val last = chat.items.lastOrNull() ?: return@all false
+            if (!chat.ok || chat.isGroupDetected || chat.observedHeaderTitle != name ||
+                last.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND ||
+                !last.hasBubbleContainerProof || last.bounds.size != 4) return@all false
+            if (index == 0) {
+                anchor = last.bounds
+                true
+            } else {
+                val prior = anchor ?: return@all false
+                last.bounds.indices.all { kotlin.math.abs(last.bounds[it] - prior[it]) <= 8 } &&
+                    PatrolRecovery.confirmedLiveText(chat, frame.blocks, last.text.trim(), proof)
+            }
+        }
+    }
+
     suspend fun ensureInTargetPrivateChat(
         svc: AgentAccessibilityService,
         targetDisplayName: String,
         targetStableContactId: String,
+        reconcileLiveProof: String? = null,
         checkStop: suspend () -> String? = { null },
     ): NavigationOutcome {
         val cleanName = targetDisplayName.trim()
@@ -1387,13 +1422,21 @@ internal object WeChatOcrChatNavigator {
             if (finalKind !is PrimaryScreenKind.GroupChat && finalFrame.windowId != searchWindow &&
                 findSolePrimaryWeChatMeta(svc)?.first?.windowId == finalFrame.windowId
             ) {
-                val settled = captureSilentPrimaryWindowOcr(svc)
+                val settled = captureSilentPrimaryWindowOcr(svc,
+                    ocrTimeoutMs = if (reconcileLiveProof != null) 12_000L else 5_500L)
+                if (settled == null) AgentRuntime.log("AUTO_DUTY", "patrol_arrival err=RECHECK_UNAVAILABLE")
                 checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
                 if (settled != null && settled.windowId == finalFrame.windowId &&
                     findSolePrimaryWeChatMeta(svc)?.first?.windowId == settled.windowId
                 ) {
                     val kind = classifyScreen(settled, expectedTitleHint = cleanName)
-                    if (kind is PrimaryScreenKind.PrivateChat && trustedTitle(settled, kind.chatTitle, cleanName)) {
+                    val strict = kind is PrimaryScreenKind.PrivateChat && trustedTitle(settled, kind.chatTitle, cleanName)
+                    val live = !strict && kind !is PrimaryScreenKind.GroupChat &&
+                        confirmedSearchArrival(finalFrame, settled, cleanName, reconcileLiveProof)
+                    if (!strict && reconcileLiveProof != null) {
+                        AgentRuntime.log("AUTO_DUTY", "patrol_arrival private=${kind is PrimaryScreenKind.PrivateChat} live=$live")
+                    }
+                    if (strict || live) {
                         return NavigationOutcome(true, windowId = settled.windowId, frame = settled)
                     }
                 }

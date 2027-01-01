@@ -4842,6 +4842,7 @@ class AgentForegroundService : Service() {
                                 svc = svc,
                                 targetDisplayName = nextSeed.displayName,
                                 targetStableContactId = nextSeed.stableContactId,
+                                reconcileLiveProof = profile.reconcileTailProofs["live:${nextSeed.stableContactId}"],
                                 checkStop = {
                                     if (!sameRound() || !svc.isDeviceInteractiveAndUnlocked() ||
                                         rpcDispatcher.isBusy() || AgentRuntime.devicePaused.value
