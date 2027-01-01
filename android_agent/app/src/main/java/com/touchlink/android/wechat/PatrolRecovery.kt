@@ -139,6 +139,35 @@ internal object PatrolRecovery {
         preview: String, proof: String?,
     ): Boolean = preview.length >= 4 && isolatedTerminalText(parsed, blocks, preview, proof, true)
 
+    // The server supplies a current inbound sequence only for verified live customer
+    // events with no newer hint, reply or takeover. Verify the full tail digest on
+    // two independent reads. This is never evidence for creating a new message.
+    fun confirmedRepeatedInbound(
+        first: WeChatOcrChatNavigator.WindowOcrFrame, second: WeChatOcrChatNavigator.WindowOcrFrame,
+        before: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
+        after: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
+        name: String, preview: String, digest: String?, currentInbound: Boolean,
+    ): Boolean {
+        if (!currentInbound || name.isBlank() || preview.length !in 4..160 ||
+            first.windowId <= 0 || first.windowId != second.windowId ||
+            first.osWindowUserMatchPrimary == false || second.osWindowUserMatchPrimary == false ||
+            first.readAtElapsed <= 0 || second.readAtElapsed - first.readAtElapsed !in 1..PATROL_OCR_MS ||
+            after.uncertainDetail != WeChatChatBackfillVerifier.PrivateChatUncertainDetail.RIGHT_SELF_LOW_CONF
+        ) return false
+        fun matches(chat: WeChatChatBackfillVerifier.ParsedPrivateChatScreen, blocks: List<OcrLineBlock>): Boolean =
+            chat.observedHeaderTitle.trim() == name &&
+                !chat.hasUncertainInboundBoundary && !chat.hasLowConfidenceInbound &&
+                (!chat.hasUncertainNoticeOrBubble ||
+                    chat.uncertainDetail == WeChatChatBackfillVerifier.PrivateChatUncertainDetail.RIGHT_SELF_LOW_CONF) &&
+                blocks.none { it.historyMediaBoundaryObservation?.let { media ->
+                    media.status != HistoryMediaBoundaryStatus.NONE || media.hasUnexplainedContentBelowMedia
+                } == true } && confirmedLiveText(chat, blocks, preview, digest)
+        if (!matches(before, first.blocks) || !matches(after, second.blocks)) return false
+        val start = before.items.last().bounds
+        val end = after.items.last().bounds
+        return start.indices.all { kotlin.math.abs(start[it] - end[it]) <= 8 }
+    }
+
     private fun isolatedTerminalText(
         parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen, blocks: List<OcrLineBlock>,
         preview: String, proof: String?, inbound: Boolean,

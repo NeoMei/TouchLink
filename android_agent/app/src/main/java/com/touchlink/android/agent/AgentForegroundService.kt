@@ -4779,6 +4779,7 @@ class AgentForegroundService : Service() {
         var autoEnteredFromPatrol = false
         var autoEnteredForReconcile = false
         var directVisitId: String? = null
+        var reconcileArrival: WeChatOcrChatNavigator.WindowOcrFrame? = null
         if (targetToOpen != null) {
             val sid = targetToOpen.stableContactId
             if (!PatrolRecovery.freshWake(nowMs, recentNotifTextByContact[sid]?.second ?: 0L)) {
@@ -4946,6 +4947,7 @@ class AgentForegroundService : Service() {
                             if (nav.ok) {
                                 autoEnteredFromPatrol = true
                                 directVisitId = nextSeed.stableContactId
+                                if (nextSeed.liveRole == "customer") reconcileArrival = nav.frame
                                 managedReconcileTracker.beginVisit(nextSeed.stableContactId)
                                 autoEnteredForReconcile = true
                             }
@@ -5768,8 +5770,24 @@ class AgentForegroundService : Service() {
                 !hasExplicitTrigger && !hasFreshNotif && sameRound() && PatrolRecovery.confirmedLiveText(
                     parsedBubbles, frame.blocks, serverTail, profile.reconcileTailProofs["live:$sid"],
                 )
+            val repeated = !confirmedSequence && !confirmedLive && matchesKnownTail && candidates.isEmpty() &&
+                !hasExplicitTrigger && !hasFreshNotif && autoEnteredForReconcile && directVisitId == sid &&
+                sameRound() && !inboundProof.isNullOrBlank() && reconcileArrival?.let { prior ->
+                    val first = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+                        blocks = prior.blocks, requiredTargetName = activeContact.displayTitle,
+                    )
+                    PatrolRecovery.confirmedRepeatedInbound(
+                        prior, frame, first, parsedBubbles, activeContact.displayTitle, serverTail, tailDigest,
+                        currentInbound = profile.reconcileTailProofs["inbound:$sid"] == inboundProof,
+                    ).also { ok ->
+                        AgentRuntime.log("AUTO_DUTY", "patrol_repeated_read ok=$ok " +
+                            "boundary=${parsedBubbles.hasUncertainInboundBoundary} low=${parsedBubbles.hasLowConfidenceInbound} " +
+                            "first=${PatrolRecovery.confirmedLiveText(first, prior.blocks, serverTail, tailDigest)} " +
+                            "second=${PatrolRecovery.confirmedLiveText(parsedBubbles, frame.blocks, serverTail, tailDigest)}")
+                    }
+                } == true
             if (newlyDeliveredCount > 0 || matchesKnownTail) {
-                markCustomerReconciledIfApplicable(wrappedReceipt = confirmedSequence || confirmedLive)
+                markCustomerReconciledIfApplicable(wrappedReceipt = confirmedSequence || confirmedLive || repeated)
             }
             if (autoEnteredForReconcile && managedReconcileTracker.hasUnresolvedVisitFor(sid)) {
                 AgentRuntime.log("AUTO_DUTY", "patrol_customer_pending tail=$matchesKnownTail " +
