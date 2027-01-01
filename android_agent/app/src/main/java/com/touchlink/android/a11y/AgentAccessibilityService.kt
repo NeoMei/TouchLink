@@ -1637,6 +1637,8 @@ class AgentAccessibilityService : AccessibilityService() {
     // Read and advanced on the service main thread. Never retain text from focus changes.
     internal var editorContextVersion: Long = 0
         private set
+    internal var loginChangeEpoch: Long = 0
+        private set
     internal var windowContextVersion: Long = 0
         private set
 
@@ -1686,6 +1688,7 @@ class AgentAccessibilityService : AccessibilityService() {
                     WeChatInAppAccountDetector.hasCloneTitleMarker(it.windowTitle)
             }
             if (cloneOrChooserMeta != null) {
+                loginChangeEpoch++
                 WeChatIsolationController.onConfirmedForegroundLeftWeChat(
                     pkg = cloneOrChooserMeta.pkg,
                     reasonCode = "CLONE_WINDOW_FORBIDDEN",
@@ -1824,6 +1827,10 @@ class AgentAccessibilityService : AccessibilityService() {
                             WeChatInAppAccountDetector.hasCloneTitleMarker(it.windowTitle)
                     } ||
                     WeChatInAppAccountDetector.hasCloneTitleMarker(nonWeChatWindowTitle)
+                // A switch away and back must invalidate an in-flight identity check.
+                if (cloneOrChooserForScoped || (eventPkg == WECHAT_PACKAGE &&
+                    WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(eventCls, emptyList()))
+                ) loginChangeEpoch++
                 WeChatIsolationController.onScopedConsentForegroundEvent(
                     pkg = eventPkg,
                     activity = eventCls,
@@ -2245,6 +2252,41 @@ class AgentAccessibilityService : AccessibilityService() {
             for (win in collected.appWindows) {
                 @Suppress("DEPRECATION")
                 runCatching { win.root.recycle() }
+            }
+        }
+    }
+
+    /** Fresh local evidence only. Never update the reception guard, caches or screenshots. */
+    internal fun readLoginWindow(): WindowObservationInput? {
+        if (!isDeviceInteractiveAndUnlocked()) return null
+        val (width, height) = getScreenSize()
+        val collected = collectInteractiveWindows(width, height)
+        try {
+            val meta = collected.visibleMetas.singleOrNull() ?: return null
+            val app = collected.appWindows.singleOrNull() ?: return null
+            if (collected.diag.usedActiveRootFallback || collected.imeVisible ||
+                !meta.isFocused || !meta.rootReadable || meta.isDialog || meta.pkg != WECHAT_PACKAGE ||
+                meta.osWindowUserMatchPrimary == false || meta.windowId <= 0 || meta.windowId != app.windowId ||
+                app.pkg != WECHAT_PACKAGE || app.root.windowId != meta.windowId ||
+                WeChatInAppAccountDetector.hasCloneTitleMarker(meta.windowTitle) ||
+                !app.root.refresh() || app.root.packageName?.toString() != WECHAT_PACKAGE
+            ) return null
+            val activity = getObservedWeChatActivityForWindow(meta.windowId)
+            val snapshot = UiTreeExtractor.extractMultiWindow(
+                windows = collected.appWindows, screenW = width, screenH = height,
+                fallbackPkg = "", activity = activity, maxNodes = 180, preserveFullText = true,
+            )
+            if (snapshot.pkg != WECHAT_PACKAGE || !isDeviceInteractiveAndUnlocked() ||
+                getVisibleAppWindowMetas().singleOrNull() != meta
+            ) return null
+            return WindowObservationInput(
+                pkg = snapshot.pkg, activity = activity, windowId = meta.windowId,
+                visibleWindows = collected.visibleMetas, nodes = snapshot.nodes,
+            )
+        } finally {
+            for (entry in collected.appWindows) {
+                @Suppress("DEPRECATION")
+                runCatching { entry.root.recycle() }
             }
         }
     }

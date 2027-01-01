@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     lease_ttl_sec: int = 60
     scheduler_poll_sec: float = 1.0
     cron_poll_sec: float = 5.0
+    superbots_login_verification: bool = False
     wechat_cs_patrol_tick_sec: float = 5.0
     wechat_cs_disable_esp32_pinyin: bool = False  # Route verified WeChat sends directly via controlled_a11y_ime
     wechat_cs_sticky_operator_relay: bool = False  # Route verified manager bare-text replies when holding exactly 1 active takeover

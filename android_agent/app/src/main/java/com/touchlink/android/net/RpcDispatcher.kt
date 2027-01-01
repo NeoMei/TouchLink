@@ -120,7 +120,22 @@ class RpcDispatcher(
         esp32PinyinHandler = handler
     }
 
-    fun isBusy(): Boolean = activeExecJob?.isActive == true || inFlightMutatingCount.get() > 0 ||
+    @Volatile
+    private var loginPromptOwner: Any? = null
+
+    @Synchronized
+    internal fun reserveLoginPrompt(owner: Any): Boolean {
+        if (isBusyOrRecentlyActive() || execMutex.isLocked) return false
+        loginPromptOwner = owner
+        return true
+    }
+
+    @Synchronized
+    internal fun releaseLoginPrompt(owner: Any) {
+        if (loginPromptOwner === owner) loginPromptOwner = null
+    }
+
+    fun isBusy(): Boolean = loginPromptOwner != null || activeExecJob?.isActive == true || inFlightMutatingCount.get() > 0 ||
         com.touchlink.android.wechat.WeChatAttachmentSender.busy()
 
     fun isBusyOrRecentlyActive(cooldownMs: Long = 5_500L): Boolean {
@@ -175,6 +190,11 @@ class RpcDispatcher(
             if (reqId != null) {
                 sendReply(rpcSuccess(reqId, JSONObject().put("ok", true).put("reason", reason)))
             }
+            return
+        }
+
+        if (loginPromptOwner != null) {
+            if (reqId != null) sendReply(rpcError(reqId, -32012, "BUSY: local login verification"))
             return
         }
 
