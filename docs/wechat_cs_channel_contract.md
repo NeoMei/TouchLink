@@ -256,3 +256,35 @@ SuperBots 通道接口（`/api/v1/services/wechat-cs/channel/*`）支持两种 B
   adb shell "dumpsys activity services $COMP | grep -E 'ServiceRecord|app='"
   ```
 - 验收标准：`Live notification listeners` 包含 `com.touchlink.android/.wechat.WeChatNotificationListenerService`，且 `ServiceRecord` 的 `app=ProcessRecord{...}` 非 `null`。
+
+## 8. 主微信附件试点
+
+SuperBots 持有素材。TouchLink 只接收本次发送所需的单件内容。通道状态中的 `attachment_supported` 表示在线主微信手机已注册 `wechat.attachment` 方法。能否在当前微信版本完成选取和核实，仍取决于实际控件及窗口证据。
+
+使用现有通道鉴权，调用 `POST /api/v1/services/wechat-cs/channel/messages/send-attachment`。每次传一个 JSON 对象，包含以下字段。
+
+| 字段 | 约束 |
+| --- | --- |
+| `client_request_id` | 同一订阅内唯一。重复请求查询原结果，替换附件或客户返回冲突 |
+| `customer_ref` | 使用已核验的 stable 标识，限绑定主微信单聊 |
+| `expected_binding_version`、`expected_last_inbound_seq` | 必传。已知通道接管版本时同时传 `expected_takeover_version` |
+| `attachment.name` | 文件名及扩展名，禁止路径和多重扩展名 |
+| `attachment.data` | 标准 Base64，解码后 1 字节至 16 MiB。代理请求体限额建议至少 23 MiB |
+| `attachment.sha256` | 文件字节的 64 位小写十六进制摘要 |
+| `attachment.original` | 仅 JPG、PNG 可要求勾选原图，默认关闭 |
+
+支持 JPG、JPEG、PNG、MP4、PDF、DOCX、XLSX、PPTX、UTF-8 TXT。视频最长 5 分钟，宽高均不超过 4096。图片及视频预览需要 Android 14 或更新系统。文件头与容器检查不替代企业的内容审核。通道不接受外部下载地址、手机路径或指定坐标。
+
+### 执行与恢复
+
+- 设备串行锁内核验客服账号、当前客户、草稿、接管和新来信。每个传输固定同一 WebSocket 连接，按 192 KiB 原始字节分块，校验偏移与文件摘要。日志、事件与发送记录不保存 Base64。
+- 手机先写私有缓存，再将本次附件写入随机独立目录。图片、视频、文件分别使用 Pictures、Movies、Download。手机通过微信「＋」内的相册或手机文件路径选取。只接受受控窗口、精确目录和单选状态。图片或视频需要在预览及提交前匹配本地采样，原图开关必须能复核。
+- 准备完成后服务端重新读数据库检查，只有持有本次短期票据的提交阶段可以点击发送。中止时尝试删除副本。点击后保留 15 分钟供微信读取，接待服务每分钟清理到期副本，服务退出后在下次启动时清理。共享媒体目录可能被相册及云备份服务读取，敏感资料需先确认设备符合要求。
+- 只在原单聊看到新的本人图片或文件且连续复核通过，才记为 `ui_displayed`。未核实点击结果时记为 `unknown`，用原请求号查询，禁止换号补发。对方是否实际收到需要在接收端确认。
+- 当前仅支持提供必要无障碍节点、可追踪原聊天窗口的微信版本。隐藏节点、切换到外部文件管理器、选取时新窗口无法核实主用户、分身选择器、相似预览不确定、文件名被截断时暂停并人工核对。不会调用通用任务尝试再次点击。
+
+### 验收
+
+在 agent_server 目录运行 `python -m pytest tests/test_unified_optimal_send.py`。已安装 SuperBots 依赖时，可运行 `PYTHONPATH=. python tests/check_superbots_attachments.py /path/to/SuperBots`。跨仓程序使用本地 HTTP、隔离数据库和模拟手机。
+
+真机仅使用两端受控账号，先关闭真实客户自动接待并确认设备独占。分别核对带 EXIF 旋转或镜像的竖拍照片、原图开关、PDF 与 Office 文件名和内容、视频播放、多图顺序、插入同名文件、客户中途改口、人工接管、断线、屏幕锁定和临时文件清理。发完后连续接收两条文字，确认无漏收、无自回复。未完成接收端验证前保持人工审核。

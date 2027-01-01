@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+
 import pytest
 from httpx import ASGITransport, AsyncClient
 
@@ -70,6 +73,26 @@ class _UnifiedOptimalPhoneWs:
         action = params.get("action") or {}
         act_type = str(action.get("type") or "")
         self.rpc_calls.append({"method": method, "action_type": act_type, "params": params})
+
+        if method == "wechat.attachment":
+            phase = params["phase"]
+            res = {"ok": True, "transfer": params["transfer"]}
+            if phase == "chunk":
+                if params["offset"] == 0:
+                    self.media = bytearray()
+                assert len(self.media) == params["offset"]
+                self.media.extend(base64.b64decode(params["data"]))
+                res["offset"] = len(self.media)
+            if phase in ("prepare", "commit"):
+                res.update(ticket="a"*32, sha256=hashlib.sha256(self.media).hexdigest())
+            if phase == "prepare" and getattr(self, "on_prepare", None):
+                await self.on_prepare()
+            if phase == "commit":
+                assert params["ticket"] == "a"*32
+                res.update(stable_contact_id=self.customer_stable_id, binding_version=params["expected_binding_version"],
+                           tap_send_ok=True, post_send_ui_verdict="ui_displayed", new_outgoing_card=self.confirm)
+            self._hub.resolve_response(self._dev, {"jsonrpc": "2.0", "id": frame["id"], "result": res})
+            return
 
         if method == "observe.snapshot":
             self._hub.resolve_response(
@@ -192,8 +215,8 @@ class _UnifiedOptimalPhoneWs:
         return None
 
 
-@pytest.mark.asyncio
-async def test_unified_optimal_send_hardware_first_and_seamless_ime_fallback(tmp_path):
+@pytest.fixture
+async def phone_env(tmp_path):
     db_path = tmp_path / "unified_optimal_send.db"
     app = create_app(
         database_url=f"sqlite+aiosqlite:///{db_path}",
@@ -279,6 +302,7 @@ async def test_unified_optimal_send_hardware_first_and_seamless_ime_fallback(tmp
                     "wechat_contact_profile_verify",
                 ],
                 supported_methods=[
+                    "wechat.attachment",
                     "observe.snapshot",
                     "action.exec",
                     "wechat.esp32PinyinDraft",
@@ -287,150 +311,221 @@ async def test_unified_optimal_send_hardware_first_and_seamless_ime_fallback(tmp
                 ],
             )
 
-            # 1. Pure Chinese reply -> automatically uses Tier 1 (ESP32 BLE HID Pinyin) in a single call!
-            phone.rpc_calls.clear()
-            r1 = await client.post(
-                "/api/v1/services/wechat-cs/channel/messages/send",
-                headers=ch_hdr,
-                json={
-                    "subscription_id": sub_id,
-                    "client_request_id": "req_opt_zh_1",
-                    "customer_id": cust_id,
-                    "customer_name": "酷客",
-                    "customer_ref": "stable:quukk2026",
-                    "reply_text": "你好，蓝色衬衣还有现货，请稍等。",
-                },
-            )
-            assert r1.status_code == 200
-            out1 = r1.json()["outbound"]
-            assert out1["status"] == "ui_displayed"
-            assert out1["verification"]["send_driver"] == "esp32_ble_hid_pinyin"
-            methods1 = [c["method"] for c in phone.rpc_calls]
-            assert "wechat.esp32PinyinDraft" in methods1
-            assert "wechat.esp32PinyinApproveSend" in methods1
-            assert not any(c["method"] == "action.exec" and c["action_type"] == "set_text" for c in phone.rpc_calls)
-            assert phone.sent_bubbles[-1] == "你好，蓝色衬衣还有现货，请稍等。"
+            yield app, client, phone, ch_hdr, sub_id, cust_id, binding_ver
 
-            # 2. Mixed Chinese + English/digits/URL -> skips Tier 1 in 0 RPCs and sends via Tier 2 Controlled A11y IME
-            phone.rpc_calls.clear()
-            phone.ime_open = False
-            mixed_reply = "订单号 A1024 已发货，请查看 https://quukk.com"
-            r2 = await client.post(
-                "/api/v1/services/wechat-cs/channel/messages/send",
-                headers=ch_hdr,
-                json={
-                    "subscription_id": sub_id,
-                    "client_request_id": "req_opt_mixed_2",
-                    "customer_id": cust_id,
-                    "customer_name": "酷客",
-                    "customer_ref": "stable:quukk2026",
-                    "reply_text": mixed_reply,
-                },
-            )
-            assert r2.status_code == 200
-            out2 = r2.json()["outbound"]
-            assert out2["status"] == "ui_displayed"
-            assert out2["verification"]["send_driver"] == "controlled_a11y_ime"
-            assert out2["verification"]["esp32_skipped_reason"] == "UNSUPPORTED_PINYIN_CHAR"
-            assert not any(c["method"].startswith("wechat.esp32Pinyin") for c in phone.rpc_calls)
-            assert phone.sent_bubbles[-1] == mixed_reply
 
-            # 3. Tier 1 candidate mismatch abort (input_cleared=True, IME shifted Y coordinate) -> seamless Tier 2 fallback!
-            phone.rpc_calls.clear()
-            phone.ime_open = False
-            phone.esp32_draft_mode = "abort_clean"
-            r3 = await client.post(
-                "/api/v1/services/wechat-cs/channel/messages/send",
-                headers=ch_hdr,
-                json={
-                    "subscription_id": sub_id,
-                    "client_request_id": "req_opt_fb_3",
-                    "customer_id": cust_id,
-                    "customer_name": "酷客",
-                    "customer_ref": "stable:quukk2026",
-                    "reply_text": "谢谢您的支持，马上为您处理！",
-                },
-            )
-            assert r3.status_code == 200
-            out3 = r3.json()["outbound"]
-            assert out3["status"] == "ui_displayed"
-            assert out3["verification"]["send_driver"] == "controlled_a11y_ime"
-            assert out3["verification"]["esp32_fallback_reason"] == "CANDIDATE_MISMATCH_ABORT"
-            assert any(c["method"] == "wechat.esp32PinyinDraft" for c in phone.rpc_calls)
-            assert any(c["method"] == "action.exec" and c["action_type"] == "set_text" for c in phone.rpc_calls)
-            assert phone.sent_bubbles[-1] == "谢谢您的支持，马上为您处理！"
+@pytest.mark.asyncio
+async def test_unified_optimal_send_hardware_first_and_seamless_ime_fallback(phone_env):
+    app, client, phone, ch_hdr, sub_id, cust_id, binding_ver = phone_env
+    # 1. Pure Chinese reply -> automatically uses Tier 1 (ESP32 BLE HID Pinyin) in a single call!
+    phone.rpc_calls.clear()
+    r1 = await client.post(
+        "/api/v1/services/wechat-cs/channel/messages/send",
+        headers=ch_hdr,
+        json={
+            "subscription_id": sub_id,
+            "client_request_id": "req_opt_zh_1",
+            "customer_id": cust_id,
+            "customer_name": "酷客",
+            "customer_ref": "stable:quukk2026",
+            "reply_text": "你好，蓝色衬衣还有现货，请稍等。",
+        },
+    )
+    assert r1.status_code == 200
+    out1 = r1.json()["outbound"]
+    assert out1["status"] == "ui_displayed"
+    assert out1["verification"]["send_driver"] == "esp32_ble_hid_pinyin"
+    methods1 = [c["method"] for c in phone.rpc_calls]
+    assert "wechat.esp32PinyinDraft" in methods1
+    assert "wechat.esp32PinyinApproveSend" in methods1
+    assert not any(c["method"] == "action.exec" and c["action_type"] == "set_text" for c in phone.rpc_calls)
+    assert phone.sent_bubbles[-1] == "你好，蓝色衬衣还有现货，请稍等。"
 
-            # 4. Tier 1 ApproveSend rejected BEFORE tap -> cancels/clears staged draft & seamlessly falls back to Tier 2!
-            phone.rpc_calls.clear()
-            phone.ime_open = False
-            phone.esp32_draft_mode = "ok"
-            phone.esp32_approve_mode = "rejected_before_tap"
-            phone.cancel_clears_input = True
-            r4 = await client.post(
-                "/api/v1/services/wechat-cs/channel/messages/send",
-                headers=ch_hdr,
-                json={
-                    "subscription_id": sub_id,
-                    "client_request_id": "req_opt_rej_fb_4",
-                    "customer_id": cust_id,
-                    "customer_name": "酷客",
-                    "customer_ref": "stable:quukk2026",
-                    "reply_text": "好的，已经为您记录。",
-                },
-            )
-            assert r4.status_code == 200
-            out4 = r4.json()["outbound"]
-            assert out4["status"] == "ui_displayed"
-            assert out4["verification"]["send_driver"] == "controlled_a11y_ime"
-            assert out4["verification"]["esp32_fallback_reason"] == "IME_STATE_CHANGED_BEFORE_TAP"
-            assert any(c["method"] == "wechat.esp32PinyinCancel" for c in phone.rpc_calls)
-            assert phone.sent_bubbles[-1] == "好的，已经为您记录。"
+    # 2. Mixed Chinese + English/digits/URL -> skips Tier 1 in 0 RPCs and sends via Tier 2 Controlled A11y IME
+    phone.rpc_calls.clear()
+    phone.ime_open = False
+    mixed_reply = "订单号 A1024 已发货，请查看 https://quukk.com"
+    r2 = await client.post(
+        "/api/v1/services/wechat-cs/channel/messages/send",
+        headers=ch_hdr,
+        json={
+            "subscription_id": sub_id,
+            "client_request_id": "req_opt_mixed_2",
+            "customer_id": cust_id,
+            "customer_name": "酷客",
+            "customer_ref": "stable:quukk2026",
+            "reply_text": mixed_reply,
+        },
+    )
+    assert r2.status_code == 200
+    out2 = r2.json()["outbound"]
+    assert out2["status"] == "ui_displayed"
+    assert out2["verification"]["send_driver"] == "controlled_a11y_ime"
+    assert out2["verification"]["esp32_skipped_reason"] == "UNSUPPORTED_PINYIN_CHAR"
+    assert not any(c["method"].startswith("wechat.esp32Pinyin") for c in phone.rpc_calls)
+    assert phone.sent_bubbles[-1] == mixed_reply
 
-            # 5. Tier 1 post-tap outcome unknown -> MUST return status='unknown' and NEVER fall back to Tier 2!
-            phone.rpc_calls.clear()
-            phone.esp32_draft_mode = "ok"
-            phone.esp32_approve_mode = "unknown"
-            bubbles_before_unk = len(phone.sent_bubbles)
-            r5 = await client.post(
-                "/api/v1/services/wechat-cs/channel/messages/send",
-                headers=ch_hdr,
-                json={
-                    "subscription_id": sub_id,
-                    "client_request_id": "req_opt_unk_5",
-                    "customer_id": cust_id,
-                    "customer_name": "酷客",
-                    "customer_ref": "stable:quukk2026",
-                    "reply_text": "您好，请问需要什么尺码？",
-                },
-            )
-            assert r5.status_code == 200
-            out5 = r5.json()["outbound"]
-            assert out5["status"] == "unknown"
-            assert out5["delivery_confidence"] == "unknown"
-            assert out5["verification"]["send_driver"] == "esp32_ble_hid_pinyin"
-            assert not any(
-                c["method"] == "action.exec" and c["action_type"] in ("set_text", "tap") for c in phone.rpc_calls
-            )
-            assert len(phone.sent_bubbles) == bubbles_before_unk
+    # 3. Tier 1 candidate mismatch abort (input_cleared=True, IME shifted Y coordinate) -> seamless Tier 2 fallback!
+    phone.rpc_calls.clear()
+    phone.ime_open = False
+    phone.esp32_draft_mode = "abort_clean"
+    r3 = await client.post(
+        "/api/v1/services/wechat-cs/channel/messages/send",
+        headers=ch_hdr,
+        json={
+            "subscription_id": sub_id,
+            "client_request_id": "req_opt_fb_3",
+            "customer_id": cust_id,
+            "customer_name": "酷客",
+            "customer_ref": "stable:quukk2026",
+            "reply_text": "谢谢您的支持，马上为您处理！",
+        },
+    )
+    assert r3.status_code == 200
+    out3 = r3.json()["outbound"]
+    assert out3["status"] == "ui_displayed"
+    assert out3["verification"]["send_driver"] == "controlled_a11y_ime"
+    assert out3["verification"]["esp32_fallback_reason"] == "CANDIDATE_MISMATCH_ABORT"
+    assert any(c["method"] == "wechat.esp32PinyinDraft" for c in phone.rpc_calls)
+    assert any(c["method"] == "action.exec" and c["action_type"] == "set_text" for c in phone.rpc_calls)
+    assert phone.sent_bubbles[-1] == "谢谢您的支持，马上为您处理！"
 
-            # 6. Tier 1 partial residue uncleared -> fails closed with ESP32_DRAFT_RESIDUE_UNCLEARED without concatenating!
-            phone.rpc_calls.clear()
-            phone.esp32_draft_mode = "abort_uncleared"
-            phone.cancel_clears_input = False
-            r6 = await client.post(
-                "/api/v1/services/wechat-cs/channel/messages/send",
-                headers=ch_hdr,
-                json={
-                    "subscription_id": sub_id,
-                    "client_request_id": "req_opt_residue_6",
-                    "customer_id": cust_id,
-                    "customer_name": "酷客",
-                    "customer_ref": "stable:quukk2026",
-                    "reply_text": "可以的，没问题。",
-                },
-            )
-            assert r6.status_code == 200
-            out6 = r6.json()["outbound"]
-            assert out6["status"] == "failed"
-            assert out6["error_code"] == "ESP32_DRAFT_RESIDUE_UNCLEARED"
-            assert not any(c["method"] == "action.exec" and c["action_type"] == "set_text" for c in phone.rpc_calls)
+    # 4. Tier 1 ApproveSend rejected BEFORE tap -> cancels/clears staged draft & seamlessly falls back to Tier 2!
+    phone.rpc_calls.clear()
+    phone.ime_open = False
+    phone.esp32_draft_mode = "ok"
+    phone.esp32_approve_mode = "rejected_before_tap"
+    phone.cancel_clears_input = True
+    r4 = await client.post(
+        "/api/v1/services/wechat-cs/channel/messages/send",
+        headers=ch_hdr,
+        json={
+            "subscription_id": sub_id,
+            "client_request_id": "req_opt_rej_fb_4",
+            "customer_id": cust_id,
+            "customer_name": "酷客",
+            "customer_ref": "stable:quukk2026",
+            "reply_text": "好的，已经为您记录。",
+        },
+    )
+    assert r4.status_code == 200
+    out4 = r4.json()["outbound"]
+    assert out4["status"] == "ui_displayed"
+    assert out4["verification"]["send_driver"] == "controlled_a11y_ime"
+    assert out4["verification"]["esp32_fallback_reason"] == "IME_STATE_CHANGED_BEFORE_TAP"
+    assert any(c["method"] == "wechat.esp32PinyinCancel" for c in phone.rpc_calls)
+    assert phone.sent_bubbles[-1] == "好的，已经为您记录。"
+
+    # 5. Tier 1 post-tap outcome unknown -> MUST return status='unknown' and NEVER fall back to Tier 2!
+    phone.rpc_calls.clear()
+    phone.esp32_draft_mode = "ok"
+    phone.esp32_approve_mode = "unknown"
+    bubbles_before_unk = len(phone.sent_bubbles)
+    r5 = await client.post(
+        "/api/v1/services/wechat-cs/channel/messages/send",
+        headers=ch_hdr,
+        json={
+            "subscription_id": sub_id,
+            "client_request_id": "req_opt_unk_5",
+            "customer_id": cust_id,
+            "customer_name": "酷客",
+            "customer_ref": "stable:quukk2026",
+            "reply_text": "您好，请问需要什么尺码？",
+        },
+    )
+    assert r5.status_code == 200
+    out5 = r5.json()["outbound"]
+    assert out5["status"] == "unknown"
+    assert out5["delivery_confidence"] == "unknown"
+    assert out5["verification"]["send_driver"] == "esp32_ble_hid_pinyin"
+    assert not any(
+        c["method"] == "action.exec" and c["action_type"] in ("set_text", "tap") for c in phone.rpc_calls
+    )
+    assert len(phone.sent_bubbles) == bubbles_before_unk
+
+    # 6. Tier 1 partial residue uncleared -> fails closed with ESP32_DRAFT_RESIDUE_UNCLEARED without concatenating!
+    phone.rpc_calls.clear()
+    phone.esp32_draft_mode = "abort_uncleared"
+    phone.cancel_clears_input = False
+    r6 = await client.post(
+        "/api/v1/services/wechat-cs/channel/messages/send",
+        headers=ch_hdr,
+        json={
+            "subscription_id": sub_id,
+            "client_request_id": "req_opt_residue_6",
+            "customer_id": cust_id,
+            "customer_name": "酷客",
+            "customer_ref": "stable:quukk2026",
+            "reply_text": "可以的，没问题。",
+        },
+    )
+    assert r6.status_code == 200
+    out6 = r6.json()["outbound"]
+    assert out6["status"] == "failed"
+    assert out6["error_code"] == "ESP32_DRAFT_RESIDUE_UNCLEARED"
+    assert not any(c["method"] == "action.exec" and c["action_type"] == "set_text" for c in phone.rpc_calls)
+
+
+@pytest.mark.asyncio
+async def test_native_media_idempotency_and_ambiguous_receipts(phone_env):
+    app, client, phone, ch_hdr, sub_id, cust_id, binding_ver = phone_env
+    url = "/api/v1/services/wechat-cs/channel/messages/send-attachment"
+    raw = b"%PDF-" + b"a" * 205000
+    payload = dict(subscription_id=sub_id, client_request_id="file1", customer_ref="stable:quukk2026",
+                   expected_last_inbound_seq=0, expected_binding_version=binding_ver,
+                   attachment=dict(name="参数.pdf", sha256=hashlib.sha256(raw).hexdigest(),
+                                   data=base64.b64encode(raw).decode()))
+    phone.confirm = True
+    async def send():
+        r = await client.post(url, headers=ch_hdr, json=payload)
+        assert r.status_code == 200, r.text[:150]
+        assert payload["attachment"]["data"] not in r.text
+        return r.json()
+
+    first = await send()
+    assert first["outbound"]["status"] == "ui_displayed", first
+    assert phone.media == raw
+    assert first["outbound"]["verification"]["attachment"]["sha256"] == payload["attachment"]["sha256"]
+    assert all(c["params"]["expected_subscription_id"] == sub_id for c in phone.rpc_calls
+               if c["method"] == "wechat.attachment")
+    assert (await send())["idempotent_replay"]
+    payload["attachment"]["name"] = "另一份.pdf"
+    assert (await send())["error_code"] == "IDEMPOTENCY_CONFLICT"
+    payload["client_request_id"] = "file2"
+    phone.confirm = False
+    assert (await send())["outbound"]["status"] == "unknown"
+    assert (await send())["idempotent_replay"]
+    assert sum(c["params"].get("phase") == "commit" for c in phone.rpc_calls) == 2
+    payload["attachment"]["sha256"] = "0"*64
+    assert (await client.post(url, headers=ch_hdr, json=payload)).status_code == 422
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["takeover", "inbound"])
+async def test_native_attachment_stops_after_selection(phone_env, interruption):
+    app, client, phone, headers, sub_id, cust_id, binding_ver = phone_env
+
+    async def change_round():
+        async with app.state.db.session_factory() as session:
+            customer = await session.get(WeChatCsCustomer, cust_id)
+            if interruption == "takeover":
+                customer.human_takeover = True
+                customer.takeover_version += 1
+            else:
+                customer.last_inbound_seq += 1
+            await session.commit()
+
+    phone.on_prepare = change_round
+    raw = b"%PDF-1.4"
+    response = await client.post(
+        "/api/v1/services/wechat-cs/channel/messages/send-attachment", headers=headers,
+        json=dict(subscription_id=sub_id, client_request_id="stop", customer_ref="stable:quukk2026",
+                  expected_binding_version=binding_ver, expected_last_inbound_seq=0,
+                  attachment=dict(name="产品.pdf", sha256=hashlib.sha256(raw).hexdigest(),
+                                  data=base64.b64encode(raw).decode())),
+    )
+    assert response.status_code == 200
+    expected = "cancelled_takeover" if interruption == "takeover" else "cancelled_stale"
+    assert response.json()["outbound"]["status"] == expected, response.text
+    assert [c["params"]["phase"] for c in phone.rpc_calls if c["method"] == "wechat.attachment"] == [
+        "chunk", "prepare", "abort"
+    ]

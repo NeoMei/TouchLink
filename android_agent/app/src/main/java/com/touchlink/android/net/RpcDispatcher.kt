@@ -120,7 +120,8 @@ class RpcDispatcher(
         esp32PinyinHandler = handler
     }
 
-    fun isBusy(): Boolean = activeExecJob?.isActive == true || inFlightMutatingCount.get() > 0
+    fun isBusy(): Boolean = activeExecJob?.isActive == true || inFlightMutatingCount.get() > 0 ||
+        com.touchlink.android.wechat.WeChatAttachmentSender.busy()
 
     fun isBusyOrRecentlyActive(cooldownMs: Long = 5_500L): Boolean {
         if (isBusy()) return true
@@ -166,6 +167,7 @@ class RpcDispatcher(
         sendReply: (JSONObject) -> Unit,
     ) {
         if (method == "task.cancel" || method == "emergency.stop") {
+            com.touchlink.android.wechat.WeChatAttachmentSender.interrupt()
             val reason = params.optString("reason", "服务端下发取消")
             val incomingGen = params.optLong("generation_id", 0L)
             val targetTid = if (method == "task.cancel") params.optString("task_id", "").ifBlank { null } else null
@@ -195,14 +197,16 @@ class RpcDispatcher(
             method == "action.batch" ||
             method == "action.read_list" ||
             method == "wechat.preparePrivateChat" ||
+            method == "wechat.attachment" ||
             method == "wechat.verifiedSendReply" ||
             method == "wechat.esp32PinyinDraft" ||
             method == "wechat.esp32PinyinApproveSend" ||
             method == "wechat.esp32PinyinCancel"
-        if (isSerializedExec && activeExecJob?.isActive == true) {
+        val pickerBusy = method != "wechat.attachment" && com.touchlink.android.wechat.WeChatAttachmentSender.busy()
+        if (isSerializedExec && (activeExecJob?.isActive == true || pickerBusy)) {
             AgentRuntime.log("RPC", "拒绝并发 $method：已有动作正在执行")
             if (reqId != null) {
-                if (method == "wechat.preparePrivateChat" || method == "wechat.verifiedSendReply" || method.startsWith("wechat.esp32Pinyin")) {
+                if (method == "wechat.attachment" || method == "wechat.preparePrivateChat" || method == "wechat.verifiedSendReply" || method.startsWith("wechat.esp32Pinyin")) {
                     sendReply(rpcSuccess(reqId, JSONObject().put("ok", false).put("error_code", "BUSY")))
                 } else {
                     sendReply(rpcError(reqId, -32012, "BUSY: another action is already in flight"))
@@ -246,7 +250,7 @@ class RpcDispatcher(
                 "action.read_list",
                 "env.reset",
                 "wechat.preparePrivateChat",
-                "wechat.verifiedSendReply",
+                "wechat.verifiedSendReply", "wechat.attachment",
                 "wechat.esp32PinyinDraft",
                 "wechat.esp32PinyinApproveSend",
                 "wechat.esp32PinyinCancel",
@@ -270,7 +274,7 @@ class RpcDispatcher(
                     "action.read_list" -> handleReadList(params)
                     "env.reset" -> handleEnvReset(params)
                     "wechat.preparePrivateChat" -> handlePreparePrivateChat(params)
-                    "wechat.verifiedSendReply",
+                    "wechat.verifiedSendReply", "wechat.attachment",
                     "wechat.esp32PinyinDraft",
                     "wechat.esp32PinyinApproveSend",
                     "wechat.esp32PinyinCancel",

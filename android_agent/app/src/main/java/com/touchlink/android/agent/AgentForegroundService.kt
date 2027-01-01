@@ -63,6 +63,8 @@ import com.touchlink.android.wechat.WeChatContactVerifyTargetHelper
 import com.touchlink.android.wechat.VerifiedOperatorCommand
 import com.touchlink.android.wechat.WeChatEsp32PinyinDraftController
 import com.touchlink.android.wechat.WeChatGuardEngine
+import com.touchlink.android.wechat.AttachmentStore
+import com.touchlink.android.wechat.WeChatAttachmentSender
 import com.touchlink.android.wechat.WeChatVerifiedSendOcr
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import com.touchlink.android.wechat.WeChatIsolationController
@@ -965,6 +967,12 @@ class AgentForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
+        scope.launch {
+            while (kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.isActive == true) {
+                AttachmentStore.reap(applicationContext)
+                kotlinx.coroutines.delay(60_000L)
+            }
+        }
         capture = ScreenCaptureManager(this)
         floatingBall = FloatingBallController(
             context = this,
@@ -1091,6 +1099,7 @@ class AgentForegroundService : Service() {
                 }
             },
             onConnectionDropped = { token ->
+                WeChatAttachmentSender.interrupt()
                 WeChatIsolationController.onConnectionStateChanged(false, expectedSessionToken = token)
             },
             onLog = { tag, msg -> AgentRuntime.log(tag, msg) },
@@ -3761,6 +3770,7 @@ class AgentForegroundService : Service() {
         val svc = AgentAccessibilityService.instance
             ?: return JSONObject().put("ok", false).put("error_code", "A11Y_DISABLED")
         return when (method) {
+            "wechat.attachment" -> WeChatAttachmentSender.handle(svc, floatingBall, params)
             "wechat.verifiedSendReply" -> {
                 val guardFn: () -> com.touchlink.android.exec.ExecResult? = {
                     val actObj = JSONObject()

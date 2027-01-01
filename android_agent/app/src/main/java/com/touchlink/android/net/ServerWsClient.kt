@@ -1072,7 +1072,7 @@ class ServerWsClient(
                         "env.reset",
                         WsManagedProfileProtocol.METHOD_WECHAT_MANAGED_PROFILE,
                         "wechat.preparePrivateChat",
-                        "wechat.verifiedSendReply",
+                        "wechat.verifiedSendReply", "wechat.attachment",
                         "wechat.esp32PinyinDraft",
                         "wechat.esp32PinyinApproveSend",
                         "wechat.esp32PinyinCancel",

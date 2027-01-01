@@ -182,6 +182,7 @@ class WeChatNotificationListenerService : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        if (sbn?.packageName == WECHAT_PACKAGE) WeChatAttachmentSender.interrupt()
         val parsed = parseWeChatStatusBarNotification(sbn, cacheContentIntent = true) ?: return
         WeChatIsolationController.onStatusBarWeChatNotification(parsed)
     }

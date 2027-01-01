@@ -1642,6 +1642,10 @@ class AgentAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        if (event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START) {
+            com.touchlink.android.wechat.WeChatAttachmentSender.interrupt()
+            return
+        }
         val pkg = event.packageName?.toString().orEmpty()
         val now = System.currentTimeMillis()
         if (pkg == OWN_PACKAGE) {
