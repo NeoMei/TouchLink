@@ -58,7 +58,10 @@ internal object WeChatOcrChatNavigator {
         val activity: String = "",
         val replyScreenDigest: String? = null,
         val readAtElapsed: Long = 0L,
+        val outgoingReadback: ReceiptReadback? = null,
     )
+
+    data class ReceiptReadback(val name: String, val bounds: List<Int>, val text: String)
 
     data class UnreadHomeRowHit(
         val contact: VerifiedContactSession,
@@ -142,6 +145,7 @@ internal object WeChatOcrChatNavigator {
         recordReplyScreen: Boolean = false,
         compareArrival: InPlaceReply? = null,
         compareNotification: WindowOcrFrame? = null,
+        reconcileReceiptName: String? = null,
     ): WindowOcrFrame? {
         if (!canUseSilentWindowOcr(svc)) return null
         val (single, metas) = findSolePrimaryWeChatMeta(svc) ?: return null
@@ -170,6 +174,7 @@ internal object WeChatOcrChatNavigator {
                 true
             }
         }
+        var readback: ReceiptReadback? = null
         var readAt = 0L
         var screenDigest: String? = null
         val captured = svc.withSingleWeChatWindowBitmap(
@@ -215,6 +220,11 @@ internal object WeChatOcrChatNavigator {
                     if (ocrBlocks == null) {
                         null
                     } else {
+                        // The crop must belong to this exact verified bitmap. Do not
+                        // reuse a notification frame or a previous contact's readback.
+                        if (requirePrimaryVerified && !reconcileReceiptName.isNullOrBlank() && !bmp.isRecycled) {
+                            readback = WeChatVerifiedSendOcr.readOutgoingReceipt(bmp, ocrBlocks, reconcileReceiptName)
+                        }
                         val signals = if (!bmp.isRecycled) {
                             analyzeHomeListUnreadSignals(bmp, ocrBlocks)
                         } else {
@@ -239,6 +249,7 @@ internal object WeChatOcrChatNavigator {
             activity = svc.getObservedWeChatActivityForWindow(expectedWinId),
             replyScreenDigest = screenDigest,
             readAtElapsed = readAt,
+            outgoingReadback = readback,
             windowTitle = single.windowTitle,
             osWindowUserMatchPrimary = single.osWindowUserMatchPrimary,
             visibleWindows = metas,

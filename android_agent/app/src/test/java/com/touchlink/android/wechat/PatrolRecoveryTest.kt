@@ -4,6 +4,59 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PatrolRecoveryTest {
+    @Test fun repeatedLowConfidenceReceiptRequiresTwoExactServerBoundReads() {
+        val text = "前面的问题已经处理好了，如果还需要进一步核对，可以随时告诉我，我们会继续帮忙跟进～"
+        val proof = VerifiedOperatorCommand.digest(text)
+        val observed = text.replace('～', '~').replace('，', ',')
+        val right = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
+        val last = WeChatChatBackfillVerifier.ParsedChatItem(
+            observed, right, "text", "", intArrayOf(185, 774, 813, 889),
+            hasBubbleContainerProof = true, hasCorroboratedConfidence = false,
+        )
+        val row = OcrLineBlock(observed, last.bounds, provenBubbleSide = 2)
+        val parsed = WeChatChatBackfillVerifier.ParsedPrivateChatScreen(
+            ok = true, items = listOf(last), observedHeaderTitle = "客户", hasUncertainNoticeOrBubble = true,
+            uncertainDetail = WeChatChatBackfillVerifier.PrivateChatUncertainDetail.RIGHT_SELF_LOW_CONF,
+        )
+        val crop = WeChatOcrChatNavigator.ReceiptReadback("客户", last.bounds.toList(), observed)
+        val first = WeChatOcrChatNavigator.WindowOcrFrame(15, "微信", true, emptyList(), listOf(row),
+            readAtElapsed = 5000, outgoingReadback = crop)
+        val second = first.copy(readAtElapsed = 8400)
+        fun valid(next: WeChatOcrChatNavigator.WindowOcrFrame = second,
+                  after: WeChatChatBackfillVerifier.ParsedPrivateChatScreen = parsed,
+                  digest: String? = proof, expected: String = text) =
+            PatrolRecovery.confirmedRepeatedReceipt(first, next, parsed, after, "客户", expected, digest)
+        assertTrue(valid())
+        assertFalse(valid(next = second.copy(outgoingReadback = null)))
+        assertFalse(valid(next = second.copy(outgoingReadback = crop.copy(text = observed + "不"))))
+        assertFalse(valid(next = second.copy(outgoingReadback = crop.copy(name = "另一人"))))
+        assertFalse(valid(next = second.copy(outgoingReadback = crop.copy(bounds = listOf(1,2,3,4)))))
+        val blurred = parsed.copy(items = listOf(last.copy(text = observed.replace("继续", "继读"))))
+        assertTrue(PatrolRecovery.confirmedRepeatedReceipt(first, second, blurred, blurred, "客户", text, proof))
+        assertFalse(PatrolRecovery.confirmedTerminalReceipt(parsed, first.blocks, text, proof))
+        assertFalse(valid(digest = null))
+        assertFalse(valid(digest = proof.reversed()))
+        assertFalse(valid(next = first))
+        assertFalse(valid(next = second.copy(readAtElapsed = 21000)))
+        assertFalse(valid(next = second.copy(windowId = 16)))
+        assertFalse(valid(next = second.copy(osWindowUserMatchPrimary = false)))
+        assertFalse(valid(next = second.copy(blocks = listOf(row.copy(provenBubbleSide = 1)))))
+        assertFalse(valid(next = second.copy(blocks = first.blocks + OcrLineBlock("新消息", intArrayOf(182,890,430,895)))))
+        assertFalse(valid(after = parsed.copy(observedHeaderTitle = "另一人")))
+        assertFalse(valid(after = parsed.copy(isGroupDetected = true)))
+        for (changed in listOf(last.copy(isSystemNotice = true), last.copy(hasBubbleContainerProof = false),
+            last.copy(side = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND),
+            last.copy(bounds = intArrayOf(180, 741, 813, 889)), last.copy(text = text),
+            last.copy(text = observed + "不"), last.copy(text = observed.dropLast(1)))) {
+            assertFalse(valid(after = parsed.copy(items = listOf(changed))))
+        }
+        for (other in listOf(text.replace("已经", "尚未"), text.replace("核对", "确认"), text + "1",
+            text.dropLast(1), text.take(20))) {
+            assertFalse(valid(expected = other, digest = VerifiedOperatorCommand.digest(other)))
+        }
+    }
+
+
     @Test fun oldSelfWarningRequiresTwoMatchingCurrentInboundReads() {
         val text = "再次核对的客户消息"
         val hash = VerifiedOperatorCommand.digest(text)

@@ -30,8 +30,8 @@ android {
         applicationId = "com.touchlink.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 69
-        versionName = "0.6.55"
+        versionCode = 70
+        versionName = "0.6.56"
         buildConfigField("boolean", "LOGIN_VERIFICATION", enableLoginVerification.toString())
         buildConfigField("boolean", "PPOCR_ENABLED", enablePpOcrPilot.toString())
         if (requestedAbiFilters.isNotEmpty()) {

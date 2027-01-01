@@ -1802,6 +1802,29 @@ internal object WeChatVerifiedSendOcr {
         return out
     }
 
+    // Full-frame recognition can consistently misread characters in a wrapped
+    // outgoing bubble. Read just the proven terminal region at 2x on this bitmap.
+    internal suspend fun readOutgoingReceipt(
+        bmp: Bitmap, blocks: List<OcrLineBlock>, name: String,
+    ): WeChatOcrChatNavigator.ReceiptReadback? {
+        val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(blocks, name)
+        val last = parsed.items.lastOrNull() ?: return null
+        val box = last.bounds
+        if (!parsed.ok || parsed.isGroupDetected || parsed.observedHeaderTitle.trim() != name ||
+            last.isSystemNotice || last.side != WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF ||
+            !last.hasBubbleContainerProof || last.msgType != "text" || box.size != 4 ||
+            box[0] !in 16..960 || box[2] !in (box[0] + 1)..984 ||
+            box[3] !in 865..895 || box[1] !in 145 until box[3]
+        ) return null
+        val rows = recognizeRegion(
+            bmp, (box[0] - 16) * bmp.width / 1000, (box[1] - 10) * bmp.height / 1000,
+            (box[2] + 16) * bmp.width / 1000, (box[3] + 10) * bmp.height / 1000, scale = 2,
+        )
+        if (rows.isEmpty()) return null
+        val text = rows.sortedBy { it.boundsNorm[1] }.joinToString("") { it.text }
+        return WeChatOcrChatNavigator.ReceiptReadback(name, box.toList(), text)
+    }
+
     private suspend fun recognizeRegion(
         bmp: Bitmap,
         x1: Int,
