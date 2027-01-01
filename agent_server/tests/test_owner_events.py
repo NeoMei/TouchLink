@@ -1,4 +1,8 @@
 """Isolated PG, authenticated WS and the B03 HTTP consumer. No phone or external recipient."""
+import asyncio
+import os
+import json
+from pathlib import Path
 import time
 from uuid import uuid4
 
@@ -19,7 +23,13 @@ async def source(db, cmd):
         stream = await session.scalar(select(EventStream))
         customer = await session.scalar(select(WeChatCsCustomer).where(WeChatCsCustomer.subscription_id == sub.id))
         event, _ = await append_channel_event(session, sub=sub, customer_id=customer.id, event_type="inbound_message",
-                                              content_text="fixture", source_msg_id=uuid4().hex)
+                                              content_text="fixture", source_msg_id=uuid4().hex, meta_json=dict(
+            capture_kind="verified_live_chat", real_device=True, role="customer", contact_verification_id="ok",
+            identity_confidence="verified_device", stable_contact_id_verified=True, stable_contact_id=STABLE,
+            verified_wechat_id=LOGIN, binding_version=cmd["bindingVersion"], android_user_id=0,
+            clone_slot="primary", wechat_clone_slot="primary", source_mode="real_device_a11y",
+            source_proof="a11y_verified_live_chat", live_chat=True, history_backfill=False, is_history=False,
+        ))
         cmd["lastInboundSeq"] = event.seq
         return stream.id
 
@@ -31,17 +41,37 @@ async def resolve(client, auth, event):
     return res.json()
 
 
+async def peer(*args, data):
+    proc = await asyncio.create_subprocess_exec(*args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+    try:
+        raw, _ = await asyncio.wait_for(proc.communicate(json.dumps(data).encode()), 12)
+        assert proc.returncode == 0
+        return json.loads(raw)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
 async def test_manual_evidence_and_original_echo(live_pg_server, monkeypatch):
-    monkeypatch.setattr("test_dispatch.CAPS", CAPS + [CAP])
     # connect's default argument retains the original list.
     CAPS.append(CAP)
     try:
         async with setup(live_pg_server, monkeypatch) as (c, auth, ws, cmd, db, _):
             stream = await source(db, cmd)
             cv = await contact(ws)
+            cp = os.getenv("TOUCHLINK_OWNER_JVM_CLASSPATH")
+            if cp:
+                await asyncio.sleep(0.85)  # synthetic before/after frames span 800 ms
             report = dict(contact=cv["contact_verification_id"], stable=STABLE, subscriptionId=cmd["subscriptionId"],
                           bindingVersion=cmd["bindingVersion"], loginDigest=hash_secret(LOGIN), text=cmd["text"],
                           basis="touch_send_new_right_bubble", nativeRef=uuid4().hex, occurredMs=int(time.time()*1000))
+
+            if cp:
+                report = await peer(os.path.join(os.environ["JAVA_HOME"], "bin", "java"), "-cp", cp,
+                                    "com.touchlink.android.wechat.OwnerObservationTest", data={**report, "login": LOGIN})
+            else:
+                report["occurredMs"] += 1
 
             async def push(**kw):
                 return await rpc(ws, "event.push", type=EVENT, payload={**report, **kw})
@@ -67,6 +97,22 @@ async def test_manual_evidence_and_original_echo(live_pg_server, monkeypatch):
             assert own["kind"] == "own" and echo["kind"] == "echo"
             assert own["target"] == echo["target"] == {"kind": "private", "ref": cmd["delivery"]["targetRef"]}
             assert cmd["text"] not in str(page) and STABLE not in str(page)
+            if os.getenv("SUPERBOTS_OWNER_SOURCE"):
+                resolver = Path(os.environ["SUPERBOTS_OWNER_SOURCE"]) / "src/server/workbench/owner-resolve.ts"
+                result = await peer("node", "--input-type=module", "-e", """
+                    import {readFileSync} from "node:fs";
+                    const {resolveOwnerObservation}=await import(process.argv[1]);
+                    const [phone,events,device]=JSON.parse(readFileSync(0,'utf8'));
+                    const values=[];
+                    for (const event of events) {
+                      const p=await resolveOwnerObservation(phone,event,device,true);
+                      values.push([p.origin,p.nativeRef,p.takeoverVersion]);
+                    }
+                    console.log(JSON.stringify(values));
+                """, resolver.resolve().as_uri(), data=[
+                    dict(channel_base_url=str(c.base_url).rstrip("/"), channel_token=auth["Authorization"][7:],
+                         binding_version=cmd["bindingVersion"]), [own, echo], cmd["deviceId"]])
+                assert result == [["manual", report["nativeRef"], 1], ["system", native, 1]]
             a = await resolve(c, auth, own)
             b = await resolve(c, auth, echo)
             assert a["readOnly"] and b["readOnly"] and a["payload"]["text"] == cmd["text"]

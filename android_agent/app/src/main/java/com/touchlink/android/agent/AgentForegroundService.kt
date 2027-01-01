@@ -1091,7 +1091,9 @@ class AgentForegroundService : Service() {
                 submit = { report ->
                     scope.launch {
                         val ack = runCatching { wsClient.pushEventWithAck(OwnerObservation.EVENT, report) }.getOrNull()
-                        if (ack?.optBoolean("ok") == true) ownerObserver?.acknowledge(report.getString("contact"))
+                        if (ack?.optBoolean("ok") == true) ownerObserver?.acknowledge(
+                            report.getString("contact"), report.getString("nativeRef")
+                        )
                     }
                 },
             )

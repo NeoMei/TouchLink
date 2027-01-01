@@ -225,7 +225,6 @@ _EVIDENCE_FIELDS = (
     "wechat_clone_slot", "binding_version", "source_mode", "source_proof", "capture_consent_mode",
     "observed_header_title", "stable_contact_id", "stable_contact_id_verified", "identity_confidence",
     "contact_verification_id", "customer_ref", "role", "live_chat", "history_backfill", "is_history",
-    "owner_stream", "native_ref", "operation_id", "part", "request_id",
     "section_time", "takeover_version", "human_takeover", "collect_only", "auto_reply_allowed", "reply_allowed",
 )
 
@@ -237,10 +236,13 @@ def _envelope(ev: WeChatCsInboundEvent, source: Source, stream: EventStream) -> 
     m = ev.meta_json or {}
     # Bind both references to the exact row, position, recipient and evidence.
     # The page exposes no device numbers, customer names, summaries or body.
+    fields = _EVIDENCE_FIELDS
+    if kind in ("own", "echo"):
+        fields += ("owner_stream", "native_ref", "operation_id", "part", "request_id")
     version = _ref("evidence", stream.id, ev.id, ev.seq, ev.event_type, ev.direction, ev.customer_id,
                    ev.source_msg_id, ev.msg_type, ev.content_text, _as_utc(ev.occurred_at).isoformat(),
                    kind, ev.is_group, ev.reconcile_warning, ev.needs_read_confirm,
-                   {key: m[key] for key in _EVIDENCE_FIELDS if key in m})
+                   {key: m[key] for key in fields if key in m})
     item = {
         **identity, "streamId": stream.id, "seq": ev.seq, "kind": kind,
         "eventId": _ref("event", source.sub.id, ev.id),

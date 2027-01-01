@@ -4,6 +4,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class OwnerObservationTest {
+    companion object {
+        /** Synthetic frames only, for the PG/WS/TypeScript contract test. */
+        @JvmStatic fun main(args: Array<String>) {
+            val input = org.json.JSONObject(readln())
+            val fixture = OwnerObservationTest()
+            val c = fixture.session.copy(serverVerificationId = input.getString("contact"),
+                primaryWechatId = input.getString("login"), stableContactId = input.getString("stable"),
+                subscriptionId = input.getString("subscriptionId"), bindingVersion = input.getInt("bindingVersion"))
+            val body = input.getString("text")
+            val first = fixture.first.copy(session = c, outgoing = listOf("same", body))
+            println(OwnerObservation.produce(fixture.before.copy(session = c, draft = body), 300,
+                first, first.copy(uptime = 1100), fixture.now))
+        }
+    }
+
     private val now = System.currentTimeMillis()
     private val session = VerifiedContactSession(
         "local", ContactVerificationRole.CUSTOMER, "wxid_peer", "同名", primaryWechatId = "wxid_primary",

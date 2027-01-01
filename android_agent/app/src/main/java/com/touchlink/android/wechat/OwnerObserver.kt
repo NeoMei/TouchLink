@@ -20,10 +20,10 @@ internal class OwnerObserver(
     private val handler = Handler(Looper.getMainLooper())
     private var touch: OwnerObservation.Frame? = null
     private var generation = 0L
-    @Volatile private var pending: String? = null
-    fun holds(contact: String) = contact.isNotBlank() && pending == contact
-    fun acknowledge(contact: String) {
-        if (pending == contact) pending = null
+    private val pending = java.util.concurrent.ConcurrentHashMap<String,String>()
+    fun holds(contact: String) = contact.isNotBlank() && pending.containsKey(contact)
+    fun acknowledge(contact: String, native: String) {
+        pending.remove(contact, native)
     }
 
     fun event(svc: AgentAccessibilityService, ev: AccessibilityEvent) {
@@ -48,14 +48,18 @@ internal class OwnerObserver(
                     ev.text.singleOrNull()?.toString() !in listOf("发送", "Send") ||
                     clicked - before.uptime !in 0..1200 || !available()) return
                 val version = ++generation
-                pending = before.session.serverVerificationId
+                val contact = before.session.serverVerificationId
+                pending[contact] = "checking"
                 handler.postDelayed({
                     if (active !== this || generation != version) return@postDelayed
                     val first = runCatching { frame(svc) }.getOrNull() ?: return@postDelayed
                     handler.postDelayed(second@{
                         if (active !== this || generation != version) return@second
                         val last = runCatching { frame(svc) }.getOrNull() ?: return@second
-                        OwnerObservation.produce(before, clicked, first, last, System.currentTimeMillis())?.let(submit)
+                        OwnerObservation.produce(before, clicked, first, last, System.currentTimeMillis())?.let { report ->
+                            pending[contact] = report.getString("nativeRef")
+                            submit(report)
+                        }
                     }, 320L)
                 }, 420L)
             }

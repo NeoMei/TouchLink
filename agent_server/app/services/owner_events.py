@@ -14,7 +14,7 @@ from app.core.security import hash_secret
 from app.db.models import (
     DispatchReceipt, WeChatCsChannelGrant, WeChatCsCustomer, WeChatCsInboundEvent, utcnow,
 )
-from app.services.superbots_events import _ref, lock_source, lock_stream
+from app.services.superbots_events import _capture, _ref, lock_source, lock_stream
 from app.services.wechat_cs_channel import (
     append_channel_event, cancel_pending_outbound_for_customer, is_simulated_device,
 )
@@ -123,6 +123,13 @@ async def manual(db, hub, peer, device_id, payload):
             if (not customer.stable_contact_verified or customer.is_group
                     or customer.stable_contact_binding_version != m.bindingVersion
                     or not customer.last_inbound_seq or customer.last_inbound_seq <= stream.start_seq):
+                return denied
+            inbound = await session.scalar(select(WeChatCsInboundEvent).where(
+                WeChatCsInboundEvent.subscription_id == sub.id, WeChatCsInboundEvent.customer_id == customer.id,
+                WeChatCsInboundEvent.seq == customer.last_inbound_seq,
+            ))
+            if (not inbound or _capture(inbound, source, stream) != "inbound"
+                    or inbound.meta_json.get("stable_contact_id") != m.stable or occurred < inbound.occurred_at):
                 return denied
             existing = await session.scalar(select(WeChatCsInboundEvent).where(
                 WeChatCsInboundEvent.subscription_id == sub.id,
