@@ -1340,6 +1340,12 @@ internal object WeChatOcrChatNavigator {
         }
     }
 
+    internal fun reconcileHomeLabel(block: OcrLineBlock, name: String): Boolean =
+        name.isNotBlank() && block.boundsNorm.size == 4 && !block.hasBubbleContainerProof &&
+            block.provenBubbleSide == 0 && block.text.trim() == name &&
+            candidateTextsForRow(block).size == 1 && !GROUP_SUFFIX_RE.matches(name) &&
+            WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(block)
+
     suspend fun ensureInTargetPrivateChat(
         svc: AgentAccessibilityService,
         targetDisplayName: String,
@@ -1349,6 +1355,7 @@ internal object WeChatOcrChatNavigator {
         readCurrentChat: Boolean = false,
         notificationPost: Long? = null,
         openedFromNotification: Boolean = false,
+        reconcileRead: Boolean = false,
         checkStop: suspend () -> String? = { null },
     ): NavigationOutcome {
         val cleanName = targetDisplayName.trim()
@@ -1418,7 +1425,7 @@ internal object WeChatOcrChatNavigator {
         var homeFrame: WindowOcrFrame? = null
         for (step in 0 until 4) {
             checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
-            val frame = captureSilentPrimaryWindowOcr(svc, contrastConflictRecheck = false)
+            val frame = captureSilentPrimaryWindowOcr(svc, contrastConflictRecheck = reconcileRead)
             if (frame == null) {
                 delay(450L)
                 continue
@@ -1459,10 +1466,17 @@ internal object WeChatOcrChatNavigator {
                 cy in 125..875 &&
                     b.boundsNorm[0] in 110..520 &&
                     cx in 140..680 &&
-                    b.reliableLabel() && !GROUP_SUFFIX_RE.matches(b.text.trim()) && b.text.trim() == cleanName
+                    (if (reconcileRead) cleanName in candidateTextsForRow(b)
+                    else b.reliableLabel() && !GROUP_SUFFIX_RE.matches(b.text.trim()) && b.text.trim() == cleanName)
             }
-            if (matchingRows.size == 1) {
-                val row = matchingRows.single()
+            val single = matchingRows.singleOrNull()
+            if (reconcileRead) AgentRuntime.log("AUTO_DUTY",
+                "patrol_home_target hits=${matchingRows.size} verified=${single != null && reconcileHomeLabel(single, cleanName)}")
+            if (single != null && (!reconcileRead || reconcileHomeLabel(single, cleanName))) {
+                checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
+                if (findSolePrimaryWeChatMeta(svc)?.first?.windowId != activeHome.windowId)
+                    return NavigationOutcome(false, errorCode = "WINDOW_CONTEXT_CHANGED")
+                val row = single
                 val tapX = ((row.boundsNorm[0] + row.boundsNorm[2]) / 2).coerceIn(200, 620)
                 val tapY = ((row.boundsNorm[1] + row.boundsNorm[3]) / 2).coerceIn(135, 870)
                 engine.authorizePrepareWindowTransition(activeHome.windowId)

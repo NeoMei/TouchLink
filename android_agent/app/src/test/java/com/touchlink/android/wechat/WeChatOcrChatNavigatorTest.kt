@@ -6,6 +6,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WeChatOcrChatNavigatorTest {
+    @Test fun reconcileUsesOnlyExactCorroboratedNonBubbleLabels() {
+        val b = blk("客户", 182, 460, 271, 483)
+        val low = b.copy(confidence = 0.61f)
+        fun usable(row: OcrLineBlock) = WeChatOcrChatNavigator.reconcileHomeLabel(row, "客户")
+        assertTrue(usable(b))
+        assertFalse(usable(low))
+        assertTrue(usable(low.copy(secondaryText = "客户", secondaryConfidence = .99f)))
+        assertFalse(usable(b.copy(secondaryText = "另一个客户", secondaryConfidence = .99f)))
+        assertFalse(usable(b.copy(provenBubbleSide = 1)))
+        assertFalse(usable(b.copy(hasBubbleContainerProof = true)))
+        assertFalse(usable(b.copy(text = "客户(3)")))
+    }
+
     @Test fun recentMiniProgramDrawerIsNotAChatOrATabTarget() {
         val nav = WeChatOcrChatNavigator
         val drawer = frameOf(
