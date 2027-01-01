@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     wechat_cs_sticky_operator_relay: bool = False  # Route verified manager bare-text replies when holding exactly 1 active takeover
     superbots_dispatch_enabled: bool = False
     superbots_dispatch_secret: str = ""
+    superbots_handoff_enabled: bool = False
+    superbots_handoff_notices: bool = False
     public_base_url: str = ""  # Optional public origin override (e.g. https://touchlink.quukk.com)
 
     allow_private_webhooks: bool | None = None  # defaults: True in dev, False in prod
