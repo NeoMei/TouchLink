@@ -467,13 +467,18 @@ async def test_two_workers_one_rpc_and_native_reuse(live_pg_server, monkeypatch)
 
 @pytest.mark.skipif(not (os.getenv("SUPERBOTS_SOURCE") and os.getenv("TOUCHLINK_DISPATCH_JVM_CLASSPATH")),
                     reason="requires SuperBots checkout and Android debug classes")
-async def test_superbots_v14_worker_through_kotlin(live_pg_server, monkeypatch, tmp_path):
+@pytest.mark.parametrize("with_cutover", [False, True])
+async def test_superbots_v14_worker_through_kotlin(live_pg_server, monkeypatch, tmp_path, with_cutover):
     import asyncpg
     from pathlib import Path
 
     async with setup(live_pg_server, monkeypatch) as (c, auth, ws, cmd, db, _):
         async with db.session_factory.begin() as session:
             await session.execute(update(WeChatCsCustomer).values(last_inbound_seq=1))
+        if with_cutover:
+            from test_superbots_cutover import auto, configure
+            await configure(monkeypatch, ws, cmd, db)
+            await auto(c, auth, cmd)
         pg = live_pg_server["pg_url"].replace("postgresql+asyncpg:", "postgresql:")
         assert "@127.0.0.1:" in pg and not os.getenv("TEST_POSTGRES_URL")
         admin = await asyncpg.connect(pg)

@@ -36,7 +36,10 @@ class DatabaseManager:
         async with self.engine.begin() as conn:
             if self.database_url.startswith("sqlite") and ":memory:" not in self.database_url:
                 await conn.execute(text("PRAGMA busy_timeout=5000"))
+            from app.services.cutover import install_fence
             await conn.run_sync(Base.metadata.create_all)
+            if settings.superbots_cutover_enabled and conn.dialect.name == "postgresql":
+                await install_fence(conn)
             # Lightweight idempotent column upgrades for existing local SQLite / Postgres DBs
             additive_columns: dict[str, list[tuple[str, str]]] = {
                 "devices": [

@@ -22,6 +22,7 @@ from app.api.v1 import (
     services,
     skills,
     store,
+    superbots_xhs,
     tasks,
     tenants,
     voice_live,
@@ -30,6 +31,7 @@ from app.api.v1 import (
     wechat_cs_superbots,
     ws_device,
 )
+from app.api.v1.superbots_cutover import router as cutover_router
 from app.bootstrap import bootstrap_demo_if_empty
 from app.callbacks.webhook import WebhookDispatcher
 from app.config import settings
@@ -154,9 +156,11 @@ def create_app(
     app.include_router(auth_unihub.router)
     app.include_router(wallet.router)
     app.include_router(store.router)
+    app.include_router(superbots_xhs.router)
     app.include_router(services.router)
     app.include_router(wechat_cs_superbots.router)
     app.include_router(login_verification.router)
+    app.include_router(cutover_router)
     app.include_router(wechat_cs_device_assignment.router)
     app.include_router(blueprints.router)
     app.include_router(bounties.router)
