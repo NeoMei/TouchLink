@@ -31,6 +31,11 @@ class PatrolRecoveryTest {
         fun checkAvatar(vararg extras: OcrLineBlock) = PatrolRecovery.confirmedLiveText(observedFrame,
             listOf(blocks.first(),OcrLineBlock(observed.text,observed.bounds,provenBubbleSide=1))+extras,
             observed.text,digest)
+        val overlap = observedFrame.copy(items = listOf(old,
+            old.copy(bounds=avatar.boundsNorm, hasBubbleContainerProof=false), observed))
+        val source = listOf(blocks.first(), avatar, OcrLineBlock(observed.text,observed.bounds,provenBubbleSide=1))
+        assertTrue(PatrolRecovery.confirmedLiveText(overlap,source,inbound.text,digest))
+        assertFalse(PatrolRecovery.confirmedLiveText(overlap,source-avatar,inbound.text,digest))
         assertTrue(checkAvatar(avatar))
         assertFalse(checkAvatar(avatar,avatar))
         assertFalse(checkAvatar(avatar.copy(provenBubbleSide=1)))

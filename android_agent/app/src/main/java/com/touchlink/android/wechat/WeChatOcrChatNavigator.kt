@@ -1435,6 +1435,19 @@ internal object WeChatOcrChatNavigator {
                         confirmedSearchArrival(finalFrame, settled, cleanName, reconcileLiveProof)
                     if (!strict && reconcileLiveProof != null) {
                         AgentRuntime.log("AUTO_DUTY", "patrol_arrival private=${kind is PrimaryScreenKind.PrivateChat} live=$live")
+                        if (!live) for (sample in listOf(finalFrame,settled)) {
+                            val s = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(sample.blocks,cleanName)
+                            val head = sample.blocks.singleOrNull { b -> b.boundsNorm.size == 4 && b.centerY() in 48..104 &&
+                                (b.boundsNorm[0] + b.boundsNorm[2]) / 2 in 370..630 && b.text.isNotBlank() }
+                            val row = s.items.lastOrNull()
+                            val text = row?.text?.trim().orEmpty()
+                            val extras = sample.blocks.filter { it.boundsNorm.size == 4 && it.boundsNorm[3] >= 866 && it.boundsNorm[1] < 891 }
+                            AgentRuntime.log("AUTO_DUTY", "patrol_sample n=${head?.confidence} exact=${head?.text?.trim()==cleanName} " +
+                                "title=${s.observedHeaderTitle==cleanName} proof=${PatrolRecovery.confirmedLiveText(s,sample.blocks,text,reconcileLiveProof)} " +
+                                "end=${row?.bounds?.joinToString(",")} prev=${s.items.dropLast(1).lastOrNull()?.bounds?.joinToString(",")} " +
+                                "boxes=${extras.take(5).map{it.provenBubbleSide to it.bubbleId.isEmpty()}} " +
+                                "pill=${WeChatChatBackfillVerifier.hasNotAtBottomOcrEvidence(sample.blocks)}")
+                        }
                     }
                     if (strict || live) {
                         return NavigationOutcome(true, windowId = settled.windowId, frame = settled)
