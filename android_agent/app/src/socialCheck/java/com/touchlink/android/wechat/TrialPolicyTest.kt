@@ -1,0 +1,92 @@
+package com.touchlink.android.wechat
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class TrialPolicyTest {
+    private val now = 3_000_000L
+    private val p = TrialPolicy("sub\ndevice\nwx\n3\n小明".trialDigest(), "小明", "Demo 群", 3, "小李", "朋友圈测试 1010", 1_000_000L)
+    private val msg = WeChatNotificationSignal("com.tencent.mm", true, true, 0,
+        title = "Demo 群", fullText = "[2条]小李: @小明\u2005你好", postTimeMs = now, sourceMsgId = "notification")
+    private fun line(s: String, x: Int, y: Int, side: Int = 0, width: Int = 60) =
+        OcrLineBlock(s, intArrayOf(x, y-8, x+width, y+8), provenBubbleSide = side)
+
+    @Test fun deviceAccountAndGenerationAreAllRequired() {
+        val ok = WeChatManagedProfileState(true, deviceId="device", subscriptionId="sub",
+            bindingVersion=3, cloneSlot="primary", wechatId="wx", wechatAccountName="小明")
+        assertTrue(p.bound(ok))
+        for (wrong in listOf(ok.copy(active=false), ok.copy(deviceId="another"), ok.copy(subscriptionId="sub2"),
+            ok.copy(bindingVersion=4), ok.copy(cloneSlot="clone"), ok.copy(wechatId="other"), ok.copy(wechatAccountName="小张")))
+            assertFalse(p.bound(wrong))
+    }
+
+    @Test fun onlyFreshPrimaryExactNotifications() {
+        for (s in listOf(msg.copy(title="Demo 群友"), msg.copy(title="Demo群"), msg.copy(androidUserId=999),
+            msg.copy(matchesPrimaryUserHandle=false), msg.copy(fromNotificationListener=false), msg.copy(sourceMsgId=""),
+            msg.copy(pkg="com.other"), msg.copy(postTimeMs=now+1), msg.copy(postTimeMs=now-45_001),
+            msg.copy(fullText="小明: @小明"), msg.copy(fullText="无发送者"))) assertNull(p.notice(s, now))
+        assertNull(p.notice(msg.copy(postTimeMs=p.after), p.after))
+        assertTrue(p.notice(msg, now)!!.mention)
+        assertTrue(p.notice(msg.copy(isGroupConversation=true), now)!!.mention)
+    }
+
+    @Test fun ordinaryAndSimilarNamesRemainReadOnly() {
+        for (text in listOf("有人@我","@小明同学 你好","您好","abc@小明","@小明2"))
+            assertFalse(p.notice(msg.copy(fullText="小李: $text"), now)!!.mention)
+        for (text in listOf("@小明", "＠小明，收到", "测试 @小明 好"))
+            assertTrue(p.notice(msg.copy(fullText="小李: $text"), now)!!.mention)
+    }
+
+    @Test fun headerNeedsNameAndMemberCountAndNoCompetingRow() {
+        val row = line("Demo 群",190,155)
+        assertEquals(row,p.row(listOf(row)))
+        assertNull(p.row(listOf(row,row)))
+        assertNull(p.row(listOf(line("Demo群助手",190,155))))
+        for (name in listOf("Demo群", "Demo群(4)", "Demo群友(3)", "Demo群（3）(3)"))
+            assertFalse(p.isGroup(listOf(line(name,385,80,width=230))))
+        assertTrue(p.isGroup(listOf(line("Demo群（3）",385,80,width=230))))
+    }
+
+    @Test fun currentLeftBubbleMustMatchBothNotificationAndSender() {
+        val n = p.notice(msg,now)!!
+        val title = line("Demo 群（3）",385,80,width=230)
+        val sender = line("小李",160,280)
+        val body = line("@小明 你好",188,319,1)
+        val ok = listOf(title,sender,body)
+        assertTrue(p.matches(ok,n))
+        assertFalse(p.matches(ok,n.copy(mention=false)))
+        assertFalse(p.matches(ok,n.copy(sender="小张")))
+        assertFalse(p.matches(ok,n.copy(body="@小明 你好2")))
+        assertFalse(p.matches(ok + line("新消息",188,450,1),n))
+        assertFalse(p.matches(listOf(title,sender,body.copy(provenBubbleSide=2)),n))
+        assertFalse(p.matches(ok.drop(1),n))
+    }
+
+    @Test fun momentRequiresSingleNewMarkerAndMatchingAuthor() {
+        val who = line("小李",170,446)
+        val test = line("朋友圈测试9876",170,480)
+        val marker = test.copy(text=p.marker)
+        val time = line("2分钟前",170,535)
+        val good = listOf(who,marker,time)
+        assertSame(time,p.moment(good,now))
+        assertNull(p.moment(good,p.after+175_000))
+        assertNull(p.moment(good + marker, now))
+        assertNull(p.moment(good + line("另一段",170,510), now))
+        assertNull(p.moment(listOf(who,test,time), now))
+        assertNull(p.moment(listOf(who.copy(text="小李同学"),marker,time), now))
+        assertNull(p.moment(listOf(who,marker,time.copy(text="昨天")), now))
+    }
+
+    @Test fun noLikeOrUnrelatedSend() {
+        val like = line("赞",470,585)
+        val comment = line("评论",703,585)
+        assertSame(comment,p.menu(listOf(like,comment),587))
+        assertNull(p.menu(listOf(like),587))
+        assertNull(p.menu(listOf(like,comment),650))
+        val edit = line("测试文字",152,942)
+        val send = line("发送",866,943)
+        assertSame(send,p.send(listOf(edit,send),"测试文字"))
+        assertNull(p.send(listOf(edit,send),"测试"))
+        assertNull(p.send(listOf(edit,send,send),"测试文字"))
+    }
+}

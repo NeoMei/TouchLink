@@ -136,6 +136,18 @@ class RpcDispatcher(
         if (loginPromptOwner === owner) loginPromptOwner = null
     }
 
+    // Own the same lock used by RPC mutations. Pending RPCs take priority over a local trial.
+    internal suspend fun tryLocalTrial(action: suspend () -> Unit): Boolean {
+        if (isBusyOrRecentlyActive() || !execMutex.tryLock()) return false
+        try {
+            if (isBusyOrRecentlyActive()) return false
+            action()
+            return true
+        } finally {
+            execMutex.unlock()
+        }
+    }
+
     fun isBusy(): Boolean = loginPromptOwner != null || activeExecJob?.isActive == true || inFlightMutatingCount.get() > 0 ||
         com.touchlink.android.wechat.WeChatAttachmentSender.busy()
 
