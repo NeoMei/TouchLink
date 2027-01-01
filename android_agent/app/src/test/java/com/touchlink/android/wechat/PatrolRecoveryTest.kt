@@ -177,6 +177,43 @@ class PatrolRecoveryTest {
         assertFalse(check(b = blocks+OcrLineBlock("新消息", intArrayOf(200,840,540,860))))
     }
 
+    @Test fun serverInboundOrderSurvivesInterveningProvenSelfRowsOnly() {
+        val left = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
+        val right = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
+        val items = (0..4).map { i ->
+            val inbound = i % 2 == 0
+            WeChatChatBackfillVerifier.ParsedChatItem(
+                "测试内容$i", if (inbound) left else right, "text", "",
+                intArrayOf(if (inbound) 185 else 525, 430 + i*105, if (inbound) 475 else 820, 465 + i*105),
+                hasBubbleContainerProof = true, hasCorroboratedConfidence = inbound,
+            )
+        }
+        val proof = VerifiedOperatorCommand.digest(items.filter { it.side == left }.joinToString("") {
+            VerifiedOperatorCommand.digest(it.text)
+        })
+        val blocks = items.map { OcrLineBlock(it.text, it.bounds) }
+        val parsed = WeChatChatBackfillVerifier.ParsedPrivateChatScreen(
+            ok = true, items = items, hasUncertainNoticeOrBubble = true,
+            uncertainDetail = WeChatChatBackfillVerifier.PrivateChatUncertainDetail.RIGHT_SELF_LOW_CONF,
+        )
+        fun valid(rows: List<WeChatChatBackfillVerifier.ParsedChatItem> = items,
+                  b: List<OcrLineBlock> = blocks, p: String? = proof) =
+            PatrolRecovery.confirmedInboundSequence(parsed.copy(items = rows), b, p)
+        assertTrue(valid())
+        assertFalse(valid(p = null))
+        assertFalse(valid(p = proof.reversed()))
+        assertFalse(valid(items.drop(1)))
+        assertFalse(valid(items + items.first()))
+        assertFalse(valid(items + items[1]))
+        assertFalse(valid(items.toMutableList().apply { this[2] = this[2].copy(text = "另一条") }))
+        for (bad in listOf(items[1].copy(side = left), items[1].copy(msgType = "image"),
+            items[1].copy(hasBubbleContainerProof = false), items[1].copy(bounds = items[2].bounds),
+            items[1].copy(side = WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS))) {
+            assertFalse(valid(items.toMutableList().apply { this[1] = bad }))
+        }
+        assertFalse(valid(b = blocks + OcrLineBlock("更新", intArrayOf(200,887,480,894))))
+    }
+
     @Test fun fallbackRequiresIdleVerifiedSurfaceAndDoesNotRefreshOldNotifications() {
         fun allowed(pkgs: List<String>, age: Long = 61_000L, bound: Boolean = true) =
             PatrolRecovery.canStartIdleScan(pkgs, "own", "home", age, bound)

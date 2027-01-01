@@ -4931,6 +4931,7 @@ class AgentForegroundService : Service() {
                                 svc = svc,
                                 targetDisplayName = nextSeed.displayName,
                                 targetStableContactId = nextSeed.stableContactId,
+                                reconcileRead = nextSeed.liveRole == "customer",
                                 expectedLiveDigest = profile.reconcileTailProofs["live:${nextSeed.stableContactId}"],
                                 checkStop = {
                                     if (!sameRound() || !svc.isDeviceInteractiveAndUnlocked() ||
@@ -5776,7 +5777,14 @@ class AgentForegroundService : Service() {
                     "live=${profile.reconcileTailProofs.containsKey("live:$sid")} proof=$confirmedLive " +
                     "box=${tail?.hasBubbleContainerProof} corroborated=${tail?.hasCorroboratedConfidence} " +
                     "unc=${parsedBubbles.uncertainDetail} n=${visibleBubbles.size} " +
-                    "end=${tail?.bounds?.getOrNull(3)}")
+                    "end=${tail?.bounds?.getOrNull(3)}" +
+                    " raw=${parsedBubbles.items.takeLast(5).joinToString("") {
+                        when (it.side) {
+                            WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF -> if (it.hasBubbleContainerProof) "R" else "r"
+                            WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND -> if (it.hasBubbleContainerProof) "L" else "l"
+                            else -> "X"
+                        }
+                    }}")
             }
             val pendingRound = sameRound() && !hasReportedCleanSinceConnect.get()
             val needMoreReconcileVisits = pendingRound && managedReconcileTracker.isActive() &&

@@ -378,7 +378,23 @@ internal object PatrolRecovery {
         if (proof.isNullOrBlank() || !parsed.ok || parsed.isGroupDetected || parsed.hasUncertainInboundBoundary ||
             blocks.isEmpty() || WeChatChatBackfillVerifier.hasNotAtBottomOcrEvidence(blocks)
         ) return false
-        val rows = parsed.items.filterNot { it.isSystemNotice }.takeLast(3)
+        val chat = parsed.items.filterNot { it.isSystemNotice }
+        val left = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
+        val right = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
+        val lastThree = chat.takeLast(3)
+        val rows = if (lastThree.all { it.side == left }) lastThree else {
+            // Server proof covers the last three customer turns, excluding our own replies.
+            // Only accept a strict alternating suffix, never skip a new or uncertain inbound.
+            val suffix = chat.takeLast(5)
+            if (suffix.size != 5 || suffix.map { it.side } != listOf(left, right, left, right, left) ||
+                (parsed.hasUncertainNoticeOrBubble &&
+                    parsed.uncertainDetail != WeChatChatBackfillVerifier.PrivateChatUncertainDetail.RIGHT_SELF_LOW_CONF) ||
+                suffix.any { it.bounds.size != 4 || it.bounds[0] >= it.bounds[2] || it.bounds[1] >= it.bounds[3] ||
+                    it.msgType != "text" || it.text.isBlank() || !it.hasBubbleContainerProof } ||
+                suffix.zipWithNext().any { (a, b) -> a.bounds[3] >= b.bounds[1] }
+            ) return false
+            suffix.filter { it.side == left }
+        }
         if (rows.size != 3 || rows.any {
                 it.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND || it.msgType != "text" ||
                     it.text.isBlank() || !it.hasBubbleContainerProof || it.bounds.size != 4
