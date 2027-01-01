@@ -2388,6 +2388,40 @@ async def _authenticate_channel_sub(
         return sub, user.username or user.id
 
 
+def _reception_snapshot(hub, device_id: str) -> dict[str, Any]:
+    """Current WS session only. A prior registration or an open socket is not a patrol."""
+    sess = hub.get_session(device_id) if device_id else None
+    info = dict(getattr(sess, "reception", {}) or {})
+    elapsed_ms = int(1000 * (time.monotonic() - getattr(sess, "reception_mono", 0.0)))
+    for field in ("patrol_age_ms", "scan_age_ms"):
+        age = info.get(field)
+        info[field] = age + elapsed_ms if age is not None and age >= 0 else None
+    patrol_age = info["patrol_age_ms"]
+    if not sess or not hub.is_connected(device_id):
+        code = "DEVICE_OFFLINE"
+    elif info.get("listener_enabled") is None or info.get("listener_connected") is None:
+        code = "RECEPTION_UNKNOWN"
+    elif elapsed_ms < 0 or elapsed_ms > 45_000:
+        code = "HEARTBEAT_STALE"
+    elif info["paused"]:
+        code = "DEVICE_PAUSED"
+    elif not info["a11y"]:
+        code = "ACCESSIBILITY_UNAVAILABLE"
+    elif not info["screen_on"] or not info["unlocked"]:
+        code = "SCREEN_LOCKED"
+    elif not info["managed"]:
+        code = "PROFILE_UNAVAILABLE"
+    elif not info["listener_enabled"]:
+        code = "NOTIFICATION_DISABLED"
+    elif not info["listener_connected"]:
+        code = "NOTIFICATION_DISCONNECTED"
+    elif patrol_age is None or patrol_age > 60_000:
+        code = "PATROL_STALLED"
+    else:
+        code = ""
+    return {**info, "ready": not code, "code": code}
+
+
 @router.get("/api/v1/services/wechat-cs/channel/status")
 async def get_wechat_cs_channel_status(
     request: Request,
@@ -2412,7 +2446,13 @@ async def get_wechat_cs_channel_status(
     sess = ws_hub.get_session(dev_id) if dev_id else None
     online = bool(dev_id and ws_hub.is_connected(dev_id))
     op_cfg = get_operator_relay_config(fresh)
+    reception = _reception_snapshot(ws_hub, dev_id)
+    if valid_dev and login_snap["wechat_login_state"] != "logged_in":
+        valid_dev, err_code, err_detail = False, "WECHAT_LOGIN_UNVERIFIED", "尚未核实主微信登录状态"
+    if valid_dev and reception["code"] in {"DEVICE_PAUSED", "SCREEN_LOCKED", "ACCESSIBILITY_UNAVAILABLE", "HEARTBEAT_STALE"}:
+        valid_dev, err_code, err_detail = False, reception["code"], "手机暂时无法执行微信操作"
     return {
+        "reception": reception,
         "subscription": _serialize_sub(fresh, dev, online, request=request, ws_hub=ws_hub),
         "ready_to_send": valid_dev,
         "block_reason_code": "" if valid_dev else err_code,
@@ -2498,6 +2538,7 @@ async def pull_wechat_cs_channel_events(
             "subscription_id": fresh.id,
             "binding_version": int(fresh.binding_version or 1),
             "cursor_seq": effective_cursor,
+            "reception": _reception_snapshot(request.app.state.ws_hub, fresh.bound_device_id or ""),
             "acknowledged_cursor_seq": int(fresh.consumer_cursor_seq or 0),
             "next_cursor_seq": next_cursor,
             "latest_seq": int(fresh.event_seq or 0),

@@ -23,6 +23,7 @@ import com.touchlink.android.model.WsConnState
 import com.touchlink.android.wechat.ManagedPermanentContactSeed
 import com.touchlink.android.wechat.ManagedProfileSyncStatus
 import com.touchlink.android.wechat.WECHAT_MAX_EVENT_FRAME_BYTES
+import com.touchlink.android.wechat.WeChatNotificationListenerService
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import com.touchlink.android.wechat.WeChatIsolationController
 import com.touchlink.android.wechat.WeChatManagedProfileState
@@ -1139,6 +1140,13 @@ class ServerWsClient(
         val wechatBlocked = WeChatInAppAccountDetector.isWeChatPackage(rawFgPkg) &&
             !WeChatIsolationController.engine.checkScreenshotAllowed().allowed
         val params = JSONObject().apply {
+            val now = SystemClock.elapsedRealtime()
+            fun age(at: Long) = if (at in 1L..now) now - at else -1L
+            put("wechat_listener_enabled", WeChatIsolationController.isNotificationListenerEnabled(context))
+            put("wechat_listener_connected", WeChatNotificationListenerService.connected.value)
+            put("wechat_unlocked", AgentAccessibilityService.instance?.isDeviceInteractiveAndUnlocked() == true)
+            put("wechat_patrol_age_ms", age(AgentRuntime.lastDutyTickElapsedMs))
+            put("wechat_scan_age_ms", age(AgentRuntime.lastWeChatScanElapsedMs))
             put("foreground_pkg", if (wechatBlocked) "" else rawFgPkg)
             put("a11y_enabled", AgentAccessibilityService.connected.value)
             put("capabilities", JSONArray(caps))

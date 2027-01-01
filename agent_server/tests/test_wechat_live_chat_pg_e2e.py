@@ -2374,3 +2374,64 @@ async def test_realtime_exception_and_identifier_sanitization_pg(pg_live_env, mo
         assert "CONTACT_VERIFY_SERVER_ERROR" in log_text
     finally:
         await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_reception_health_is_session_scoped_and_distinct_from_send_and_unread(pg_live_env):
+    env = pg_live_env
+    url = "/api/v1/services/wechat-cs/channel/"
+
+    async def read(path="status"):
+        response = await env["client"].get(url + path, headers=env["mcp_hdr"])
+        assert response.status_code == 200
+        return response.json()
+
+    async with env["db"].session_factory() as session:
+        sub = await session.get(ServiceSubscription, env["sub_id"])
+        sub.mode = "external_mcp"
+        sub.external_reply_only = True
+        version = sub.binding_version
+        await session.commit()
+    caps = ["a11y", "wechat_contact_profile_verify", "wechat_managed_profile_v1", "wechat_scoped_ingress_v1"]
+    phone = _LiveProtocolWsPhone(env["ws_url"], "dev-pg-real-01", env["real_tok"], caps)
+    await phone.connect()
+    try:
+        assert not (await read())["ready_to_send"]
+        await phone.push_event("WECHAT_CONTACT_VERIFIED", {
+            "subscription_id": env["sub_id"], "binding_version": version, "role": "customer",
+            "clone_slot": "primary", "wechat_clone_slot": "primary", "android_user_id": 0,
+            "is_clone": False, "verified_wechat_id": "wxid_cs_live", "stable_contact_id": "wxid_cust_alpha",
+            "stable_contact_id_verified": True, "contact_display_name": "样本甲",
+            "source_proof": "media_projection_contact_profile",
+            "capture_consent_mode": "explicit_one_time_user_consent",
+            "identity_confidence": "verified_device", "dedupe_key": "ctv_reception",
+        }, req_id="ctv_reception")
+        status = await read()
+        assert status["account_snapshot"]["wechat_login_state"] == "logged_in"
+        assert status["reception"]["code"] == "RECEPTION_UNKNOWN"
+        baseline = dict(a11y_enabled=True, screen_on=True, capabilities=caps, wechat_listener_enabled=True,
+                        wechat_listener_connected=True, wechat_unlocked=True, wechat_patrol_age_ms=1000)
+        for change, code in [
+            ({"wechat_listener_connected": False}, "NOTIFICATION_DISCONNECTED"),
+            ({"wechat_listener_enabled": False}, "NOTIFICATION_DISABLED"),
+            ({"wechat_unlocked": False}, "SCREEN_LOCKED"),
+            ({"paused": True}, "DEVICE_PAUSED"),
+            ({"a11y_enabled": False}, "ACCESSIBILITY_UNAVAILABLE"),
+            ({"wechat_patrol_age_ms": 65000}, "PATROL_STALLED"),
+            ({}, ""),
+        ]:
+            await phone._call("device.heartbeat", {**baseline, **change})
+            status = await read()
+            assert status["reception"]["code"] == code
+            assert status["reception"]["ready"] == (not code)
+            assert (await read("events"))["reception"]["code"] == code
+        session = env["ws_hub"].get_session("dev-pg-real-01")
+        session.reception_mono -= 90
+        assert (await read())["reception"]["code"] == "HEARTBEAT_STALE"
+    finally:
+        await phone.close()
+    await phone.connect()
+    try:
+        assert (await read())["reception"]["code"] == "RECEPTION_UNKNOWN"
+    finally:
+        await phone.close()

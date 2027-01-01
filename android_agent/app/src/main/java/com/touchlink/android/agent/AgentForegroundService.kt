@@ -4266,6 +4266,7 @@ class AgentForegroundService : Service() {
             while (isActive && AgentRuntime.remoteActive.value) {
                 try {
                     autoDutyTick()
+                    AgentRuntime.lastDutyTickElapsedMs = android.os.SystemClock.elapsedRealtime()
                 } catch (ce: CancellationException) {
                     if (!isActive) throw ce
                     AgentRuntime.log("AUTO_DUTY", "patrol_interrupted")
@@ -4282,6 +4283,8 @@ class AgentForegroundService : Service() {
         listenerWatchJob = null
         autoDutyLoopJob?.cancel()
         autoDutyLoopJob = null
+        AgentRuntime.lastDutyTickElapsedMs = 0L
+        AgentRuntime.lastWeChatScanElapsedMs = 0L
         showingPermissionGuidanceBanner = false
         notifRebindConsecutiveAttempts = 0
         notifUnboundAlertLogged = false
@@ -4883,6 +4886,7 @@ class AgentForegroundService : Service() {
                 AgentRuntime.devicePaused.value || rpcDispatcher.isBusy())
         ) return
         lastPrivateChatAutoOcrAtMs = System.currentTimeMillis()
+        AgentRuntime.lastWeChatScanElapsedMs = android.os.SystemClock.elapsedRealtime()
         var screen = WeChatOcrChatNavigator.classifyScreen(frame)
         lastObservedPrivateChatScreen = screen is WeChatOcrChatNavigator.PrimaryScreenKind.PrivateChat
 

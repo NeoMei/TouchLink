@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, StrictInt
 
 
 class UiNode(BaseModel):
@@ -90,6 +90,12 @@ class DeviceRegisterParams(BaseModel):
 
 
 class DeviceHeartbeatParams(BaseModel):
+    # Absent fields mean unknown, never a healthy receiver.
+    wechat_listener_enabled: StrictBool | None = None
+    wechat_listener_connected: StrictBool | None = None
+    wechat_unlocked: StrictBool | None = None
+    wechat_patrol_age_ms: StrictInt | None = None
+    wechat_scan_age_ms: StrictInt | None = None
     foreground_pkg: str = ""
     a11y_enabled: bool = False
     capabilities: list[str] = Field(default_factory=list)
