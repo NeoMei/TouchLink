@@ -55,6 +55,8 @@ class DeviceSession:
     cmd_max_us: int = -1
     uptime_s: int = -1
     rssi: int = 0
+    reception_mono: float = 0.0
+    reception: dict[str, Any] = field(default_factory=dict)
     last_db_flush_mono: float = 0.0
     last_flushed_snapshot: tuple[Any, ...] = field(default_factory=tuple)
     pending_rpcs: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)

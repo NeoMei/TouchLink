@@ -134,6 +134,23 @@ class WeChatNotificationListenerService : NotificationListenerService() {
         owner = this
         _connected.value = true
         WeChatIsolationController.onNotificationListenerStateChanged(true)
+        // A rebind need not replay onNotificationPosted. Only wake the verified OCR path.
+        // Never report these active notifications as new events or extend their original TTL.
+        val profile = WeChatIsolationController.getActiveManagedProfile()
+        if (!profile.active || profile.cloneSlot != "primary" || profile.syncedAtMs <= 0L) return
+        val now = System.currentTimeMillis()
+        runCatching { activeNotifications }.getOrNull().orEmpty()
+            .filter { it.packageName == "com.tencent.mm" && it.postTime >= profile.syncedAtMs &&
+                PatrolRecovery.freshWake(now, it.postTime) && it.user == Process.myUserHandle() }
+            .sortedBy { it.postTime }.takeLast(16)
+            .forEach { item ->
+                if (owner !== this || profile != WeChatIsolationController.getActiveManagedProfile()) return
+                val signal = parseWeChatStatusBarNotification(item, cacheContentIntent = false) ?: return@forEach
+                if (PatrolRecovery.acceptWake(now, signal.postTimeMs, signal.matchesPrimaryUserHandle,
+                        signal.androidUserId, signal.isGroupConversation)) {
+                    WeChatIsolationController.onPrimaryNotificationWakeOnly(signal)
+                }
+            }
     }
 
     private fun detach() {

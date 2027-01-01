@@ -236,6 +236,16 @@ async def device_ws_endpoint(
                     if esp and hb.firmware_version and hb.firmware_version != session_obj.monitor_version:
                         session_obj.monitor_version = hb.firmware_version
                         session_obj.monitor_due = 0
+                    session_obj.reception_mono = time.monotonic()
+                    session_obj.reception = {
+                        "window_ocr": hb.wechat_window_ocr,
+                        "listener_enabled": hb.wechat_listener_enabled,
+                        "listener_connected": hb.wechat_listener_connected,
+                        "a11y": hb.a11y_enabled, "screen_on": hb.screen_on,
+                        "unlocked": hb.wechat_unlocked, "paused": hb.paused,
+                        "patrol_age_ms": hb.wechat_patrol_age_ms, "scan_age_ms": hb.wechat_scan_age_ms,
+                        "managed": "wechat_scoped_ingress_v1" in hb.capabilities,
+                    }
                     session_obj.paused = hb.paused
                     session_obj.uptime_s = hb.uptime_s
                     session_obj.min_free_heap = hb.min_free_heap

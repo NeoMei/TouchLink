@@ -28,6 +28,8 @@ import java.util.Date
 import java.util.Locale
 
 object AgentRuntime {
+    @Volatile var lastDutyTickElapsedMs = 0L
+    @Volatile var lastWeChatScanElapsedMs = 0L
     @Volatile
     private var bleClient: EspAgentBleClient? = null
 

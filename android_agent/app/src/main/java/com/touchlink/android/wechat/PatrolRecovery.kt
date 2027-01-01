@@ -308,6 +308,17 @@ internal object PatrolRecovery {
         bindingCurrent: Boolean, verified: Boolean, sameWindow: Boolean, online: Boolean, interrupted: Boolean,
     ): Boolean = bindingCurrent && verified && sameWindow && online && !interrupted
 
+    fun canReturnFromIdleLaunch(now: Long, launch: Long, primary: Boolean?, ime: Boolean): Boolean =
+        launch > 0L && now - launch in 0L..12_000L && primary == true && !ime
+
+    fun canStartIdleScan(
+        windows: List<String>, ownPackage: String, homePackage: String?, idleMs: Long, managed: Boolean,
+    ): Boolean = managed && idleMs >= 60_000L && windows.size == 1 &&
+        (windows.single() == ownPackage || (!homePackage.isNullOrBlank() && windows.single() == homePackage))
+
+    fun acceptWake(now: Long, posted: Long, primary: Boolean?, user: Int?, group: Boolean?): Boolean =
+        primary == true && user == 0 && group != true && posted > 0L && freshWake(now, posted)
+
     fun freshWake(nowMs: Long, receivedAtMs: Long): Boolean = nowMs - receivedAtMs in 0L..60_000L
 }
 
