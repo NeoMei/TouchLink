@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PatrolRecoveryTest {
+    @Test fun aSlowPatrolReadStillRequiresTheSameLiveWindow() {
+        assertTrue(PatrolRecovery.PATROL_OCR_MS in 10_000L..15_000L)
+        assertTrue(PatrolRecovery.usableScan(10,10,10,true,false))
+        assertFalse(PatrolRecovery.usableScan(10,11,11,true,false))
+        assertFalse(PatrolRecovery.usableScan(10,10,null,true,false))
+        assertFalse(PatrolRecovery.usableScan(10,10,11,true,false))
+        assertFalse(PatrolRecovery.usableScan(10,10,10,false,false))
+        assertFalse(PatrolRecovery.usableScan(10,10,10,true,true))
+    }
+
     @Test fun exactReceiptIsolatedFromOlderCardNeverCoversAnotherBubble() {
         val text = "已确认这条消息，请告诉我你方便的时间，谢谢！"
         val proof = VerifiedOperatorCommand.digest(text)

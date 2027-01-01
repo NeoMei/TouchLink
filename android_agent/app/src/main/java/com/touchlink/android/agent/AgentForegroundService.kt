@@ -4906,13 +4906,22 @@ class AgentForegroundService : Service() {
         }
 
         // 4. Silent single-window OCR on current primary WeChat screen (both HomeList unread patrol & PrivateChat!)
-        var frame = WeChatOcrChatNavigator.captureSilentPrimaryWindowOcr(
-            svc, ocrTimeoutMs = if (autoEnteredForReconcile) 10_000L else 5_500L,
-        ) ?: return
-        if (autoEnteredForReconcile && (!sameRound() || frame.windowId != curWinId ||
-                WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId != curWinId ||
-                AgentRuntime.devicePaused.value || rpcDispatcher.isBusy())
-        ) return
+        suspend fun capturePatrolWindow(window: Int): WeChatOcrChatNavigator.WindowOcrFrame? {
+            if (window <= 0) return null
+            val scan = WeChatOcrChatNavigator.captureSilentPrimaryWindowOcr(
+                svc, ocrTimeoutMs = PatrolRecovery.PATROL_OCR_MS,
+            ) ?: return null
+            return scan.takeIf {
+                PatrolRecovery.usableScan(
+                    window, scan.windowId, WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId,
+                    WeChatIsolationController.isBindingSnapshotStillCurrent(patrolSnapshot) &&
+                        (!autoEnteredForReconcile || sameRound()),
+                    AgentRuntime.devicePaused.value || rpcDispatcher.isBusy() || !svc.isDeviceInteractiveAndUnlocked() ||
+                        operatorActionInFlight.get() || AgentRuntime.wsState.value != WsConnState.REGISTERED,
+                )
+            }
+        }
+        var frame = capturePatrolWindow(curWinId) ?: return
         lastPrivateChatAutoOcrAtMs = System.currentTimeMillis()
         AgentRuntime.lastWeChatScanElapsedMs = android.os.SystemClock.elapsedRealtime()
         var screen = WeChatOcrChatNavigator.classifyScreen(frame)
@@ -4997,7 +5006,8 @@ class AgentForegroundService : Service() {
                     if (svc.dispatchNormTap(tapX, tapY, durationMs = 75L)) {
                         delay(850L)
                         if (!rpcDispatcher.isBusy()) {
-                            openedFrame = WeChatOcrChatNavigator.captureSilentPrimaryWindowOcr(svc)
+                            val win = WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId
+                            openedFrame = win?.let { capturePatrolWindow(it) }
                         }
                     }
                 } finally {
