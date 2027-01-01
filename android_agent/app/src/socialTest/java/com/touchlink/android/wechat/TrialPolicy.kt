@@ -49,6 +49,11 @@ internal data class TrialPolicy(
         return GroupNotice(s.postTimeMs, sender, body, mention.containsMatchIn(body))
     }
 
+    fun entry(lines: Lines): OcrLineBlock? = lines.singleOrNull {
+        it.label == "朋友圈" && it.boundsNorm[0] in 115..189 && it.boundsNorm[2] in 212..355 &&
+            it.cy in 119..169 && it.provenBubbleSide == 0
+    }
+
     fun row(lines: Lines): OcrLineBlock? = lines.singleOrNull {
         it.label == name && it.boundsNorm[0] in 155..240 && it.cy in 122..870
     }

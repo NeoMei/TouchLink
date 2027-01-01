@@ -81,6 +81,16 @@ class TrialPolicyTest {
         assertNull(p.moment(listOf(who,marker,time.copy(text="昨天")), now))
     }
 
+    @Test fun firstDiscoverEntryMustBeAnExactAndUniqueLabel() {
+        val label = line("朋友圈",137,139,width=131)
+        assertSame(label, p.entry(listOf(label)))
+        assertNull(p.entry(listOf(label,label)))
+        assertNull(p.entry(listOf(label.copy(text="朋友圈消息"))))
+        assertNull(p.entry(listOf(label.copy(provenBubbleSide=1))))
+        assertNull(p.entry(listOf(line("朋友圈",137,320,width=131))))
+        assertNull(p.entry(listOf(line("朋友圈",665,140,width=131))))
+    }
+
     @Test fun noLikeOrUnrelatedSend() {
         val like = line("赞",470,585)
         val comment = line("评论",703,585)

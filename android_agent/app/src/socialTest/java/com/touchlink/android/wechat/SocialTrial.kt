@@ -234,6 +234,24 @@ internal object SocialTrial {
         private fun discover(lines: Lines) = lines.count { it.label == "发现" && it.cy in 45..110 &&
             it.cx in 400..600 } == 1 && lines.any { it.label in listOf("扫一扫", "视频号", "小程序", "看一看", "直播") && it.cy in 168..825 }
 
+        private suspend fun timelineEntry(menu: WindowOcrFrame): OcrLineBlock {
+            p.entry(menu.blocks)?.let { return it }
+            // Icon and notification artwork can merge into the label. Restrict the
+            // extra OCR to the first label, between the icon and preview thumbnail.
+            val id = menu.windowId
+            val hit = svc.withSingleWeChatWindowBitmap(id, beforeShotCheck = { owned(id) }) { bmp ->
+                for (scale in 2 downTo 1) {
+                    val crop = WeChatVerifiedSendOcr.recognizeRegion(bmp, bmp.width * 111 / 1000,
+                        bmp.height * 105 / 1000, bmp.width * 38 / 100, bmp.height * 181 / 1000, scale)
+                    p.entry(crop)?.let { return@withSingleWeChatWindowBitmap it }
+                }
+                null
+            }
+            log(if (hit != null) "entry_crop_verified" else "entry_crop_missing")
+            check(owned(id))
+            return checkNotNull(hit)
+        }
+
         suspend fun moments(home: WindowOcrFrame, key: String) {
             stage = "discover"
             val tab = home.blocks.single { it.label == "发现" && it.cy in 899..992 && it.cx in 540..680 }
@@ -245,7 +263,7 @@ internal object SocialTrial {
                 menu.blocks.count { it.label in listOf("扫一扫","视频号","小程序","看一看","直播") })
             check(discover(menu.blocks))
             stage = "discover_entry"
-            val entry = menu.blocks.single { it.label == "朋友圈" && it.boundsNorm[0] in 95..221 && it.cy in 113..250 }
+            val entry = timelineEntry(menu)
             stage = "timeline"
             tap(menu, entry.cx, entry.cy, true)
             val a = frame()
