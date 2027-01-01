@@ -1085,6 +1085,20 @@ class ServerWsClient(
         webSocket.send(frame.toString())
     }
 
+    // The normal 15s heartbeat often lands after the reply. Request the
+    // authoritative tail via the existing ordered heartbeat protocol, once per
+    // acknowledged batch. Do not delay the reply or upload app usage here.
+    internal fun refreshAfterLiveArrival() {
+        val (socket, id) = synchronized(connectLock) {
+            (ws ?: return) to (activeConnectionId ?: return)
+        }
+        scope.launch {
+            if (socket !== ws || activeConnectionId != id || AgentRuntime.wsState.value != WsConnState.REGISTERED)
+                return@launch
+            runCatching { sendHeartbeatFrame(socket, id, includeAppUsage = false) }
+        }
+    }
+
     private fun startHeartbeatLoop(webSocket: WebSocket, connectionId: String) {
         synchronized(connectLock) {
             if (webSocket !== ws) return

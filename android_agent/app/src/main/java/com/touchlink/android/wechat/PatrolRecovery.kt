@@ -56,8 +56,11 @@ internal object PatrolRecovery {
     fun mayReturnHome(autoEntered: Boolean, needClean: Boolean, candidates: Int, accepted: Int): Boolean =
         autoEntered && needClean && candidates > 0 && accepted == candidates
 
-    fun mayReturnHomeAfterReconcile(autoEnteredForReconcile: Boolean, candidates: Int, accepted: Int): Boolean =
-        autoEnteredForReconcile && candidates >= 0 && accepted == candidates
+    fun idleExitDue(elapsedMs: Long, waitingForReply: Boolean) =
+        elapsedMs >= if (waitingForReply) 45_000L else 18_000L
+
+    fun mayReturnHomeAfterReconcile(autoEnteredForReconcile: Boolean, candidates: Int, accepted: Int, pending: Boolean): Boolean =
+        pending && autoEnteredForReconcile && candidates >= 0 && accepted == candidates
 
     fun matchesServerTail(text: String, preview: String, digest: String?): Boolean {
         val observed = text.trim()
