@@ -33,6 +33,8 @@ fun DeviceSetupDialog(
     connect: () -> Unit,
     scan: () -> Unit,
     dismiss: () -> Unit,
+    onPaired: () -> Unit,
+    onReady: () -> Unit,
 ) {
     val state by ble.state.collectAsState()
     val mac = request.target
@@ -85,10 +87,14 @@ fun DeviceSetupDialog(
                     message = "蓝牙已断开，请重新连接"
                     return@LaunchedEffect
                 }
-                if (st?.confirmedNetwork(attempted) == true && (send || request.ssid.isBlank() || st.ssid == request.ssid)) {
+                if (st != null) {
                     ble.rememberPaired(mac)
+                    onPaired()
+                }
+                if (st?.confirmedNetwork(attempted) == true && (send || request.ssid.isBlank() || st.ssid == request.ssid)) {
                     password = ""
                     confirmed = st.ssid
+                    onReady()
                     message = "蓝牙配对成功，ESP32 已连接「"+st.ssid+"」"
                     return@LaunchedEffect
                 }
@@ -119,6 +125,7 @@ fun DeviceSetupDialog(
 
     AlertDialog(
         onDismissRequest = dismiss,
+        containerColor = TouchLinkColors.CardBg,
         title = { Text(if (confirmed.isNotEmpty()) "设备已联网" else "连接 ESP32 · " + mac.replace(":", "").takeLast(4)) },
         text = {
             Column(
@@ -140,6 +147,7 @@ fun DeviceSetupDialog(
                     OutlinedTextField(password, { password = it }, label = { Text("密码（开放网络可留空）") },
                         singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
                     TextButton(onClick = scan) { Text("扫 Wi-Fi 分享码填入") }
+                    if (request.paired) TextButton(onClick = onReady) { Text("稍后再配网，使用手机网络") }
                 }
             }
         },

@@ -132,6 +132,53 @@ class PlatformWeChatBindingTest {
         }
     }
 
+    @Test
+    fun enrollmentResumesWithoutSendingWifiOrAccountData() = runBlocking {
+        val id = "tl-qr-" + "a".repeat(32)
+        val key = "b".repeat(64)
+        val api = PlatformApiClient(installationKey = { key }) {
+            AgentSettings(
+                serverWsUrl = "http://127.0.0.1:${serverSocket.localPort}/ws/v1/device",
+                deviceId = id, deviceToken = "",
+            )
+        }
+        handler = { request ->
+            when {
+                requests.size == 1 -> 503 to "{}"
+                request.path.endsWith("phone-enrollment") -> 200 to
+                    JSONObject().put("state", "pending_owner").put("device_id", id).toString()
+                else -> 200 to JSONObject().put("device", JSONObject().put("device_id", id)
+                    .put("device_token", "test-device-only")).put("access_token", "test-session").toString()
+            }
+        }
+        assertEquals(id, registerWithRetry(listOf(0L)) { api.enrollPhone() })
+        val login = api.exchangeUniHubTokenWithServer("user-test")
+        assertEquals(id, login.deviceId)
+        assertEquals("test-device-only", login.deviceToken)
+        assertEquals(4, requests.size)
+        for (req in requests.take(3)) {
+            assertEquals("/api/v1/auth/phone-enrollment", req.path)
+            assertEquals("", req.query)
+            assertEquals(setOf("installation_key"), JSONObject(req.body).keys().asSequence().toSet())
+            assertEquals(key, JSONObject(req.body).getString("installation_key"))
+        }
+        assertEquals(key, JSONObject(requests.last().body).getString("installation_key"))
+    }
+
+    @Test
+    fun enrollmentDoesNotAcceptMissingReceiptOrAnUnrelatedServer() = runBlocking {
+        val api = PlatformApiClient(installationKey = { "b".repeat(64) }) {
+            AgentSettings(serverWsUrl = "http://127.0.0.1:${serverSocket.localPort}/ws/v1/device")
+        }
+        handler = { 200 to "{}" }
+        assertNull(registerWithRetry(emptyList()) { api.enrollPhone() })
+        val unrelated = PlatformApiClient(installationKey = { "b".repeat(64) }) {
+            AgentSettings(serverWsUrl = "https://invalid.example/ws/v1/device")
+        }
+        assertNull(registerWithRetry(emptyList()) { unrelated.enrollPhone() })
+        assertEquals(1, requests.size)
+    }
+
     private fun subJson(
         id: String,
         deviceId: String,

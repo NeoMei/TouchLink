@@ -146,6 +146,9 @@ class EspAgentBleClient(private val context: Context) {
         _state.value == BleConnState.READY && device.address == mac && device.bondState == BluetoothDevice.BOND_BONDED
     }.getOrDefault(false)
 
+    fun lastPairedAddress(): String? =
+        config.getString("paired_mac", null)?.takeIf { BluetoothAdapter.checkBluetoothAddress(it) }
+
     fun rememberPaired(mac: String) {
         if (pairedWith(mac)) config.edit().putString("paired_mac", mac).apply()
     }

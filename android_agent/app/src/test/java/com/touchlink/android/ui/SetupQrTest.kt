@@ -34,4 +34,14 @@ class SetupQrTest {
         assertFalse(ok.copy(authFailed = true).confirmedNetwork(null))
         assertFalse(ok.copy(state = 1).confirmedNetwork(null))
     }
+
+    @Test fun receiptIsNotRemoteReadiness() {
+        assertEquals(SetupStage.PAIR, setupStage(false, true, false, true, true))
+        assertEquals(SetupStage.REGISTERING, setupStage(true, false, true, false, false))
+        assertEquals(SetupStage.RETRY, setupStage(true, false, false, false, false))
+        assertEquals(SetupStage.CLAIM, setupStage(true, true, false, false, true))
+        assertEquals(SetupStage.CONNECT, setupStage(true, true, false, true, false))
+        assertEquals(SetupStage.CONNECTING, setupStage(true, true, false, true, false, true))
+        assertEquals(SetupStage.ONLINE, setupStage(true, true, false, true, true))
+    }
 }

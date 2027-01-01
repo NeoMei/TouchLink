@@ -103,6 +103,7 @@ import com.touchlink.android.net.PlatformAuthConfig
 import com.touchlink.android.net.PlatformAuthExpiredException
 import com.touchlink.android.ui.EspWifiProvisionDialog
 import com.touchlink.android.ui.MyTasksAndPublishTab
+import com.touchlink.android.ui.SetupStage
 import com.touchlink.android.ui.QrProvisionPayload
 import com.touchlink.android.ui.RecordStudioTab
 import com.touchlink.android.ui.TaskMarketTab
@@ -131,8 +132,18 @@ data class EspProvisionUiRequest(
     val password: String = "",
     val autoScan: Boolean = false,
     val target: String = "",
+    val paired: Boolean = false,
+    val finishSetup: Boolean = false,
     val nonce: Int = 0,
 )
+
+private inline fun MutableStateFlow<EspProvisionUiRequest>.updateSetup(
+    mac: String,
+    update: (EspProvisionUiRequest) -> EspProvisionUiRequest,
+) {
+    val cur = value
+    if (cur.open && cur.target == mac) value = update(cur)
+}
 
 class MainActivity : ComponentActivity() {
     companion object {
@@ -344,6 +355,7 @@ class MainActivity : ComponentActivity() {
                         provisionReq.value = EspProvisionUiRequest()
                     },
                     onRequestScanQr = { launchQrScanner() },
+                    onResumeSetup = ::beginSetup,
                     onOpenBuyHardware = { openBuyHardwarePage() },
                     onRequestConnect = { requestBlePermissionsAndConnect() },
                     onRequestOverlay = { openOverlaySettings() },
@@ -473,6 +485,7 @@ private fun MainScreen(
     onOpenProvision: () -> Unit,
     onDismissProvision: () -> Unit,
     onRequestScanQr: () -> Unit,
+    onResumeSetup: (String) -> Unit,
     onOpenBuyHardware: () -> Unit,
     onRequestConnect: () -> Unit,
     onRequestOverlay: () -> Unit,
@@ -575,9 +588,9 @@ private fun MainScreen(
     val canOverlay = Settings.canDrawOverlays(context)
 
     // 4-Tab Platform state
-    var selectedTab by remember { mutableStateOf(0) } // 0:广场 1:录制 2:发单/我的 3:设备/钱包
+    var selectedTab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(0) } // 0:广场 1:录制 2:发单/我的 3:设备/钱包
     val scope = rememberCoroutineScope()
-    val apiClient = remember { PlatformApiClient { settingsStore.load() } }
+    val apiClient = remember { PlatformApiClient(installationKey = settingsStore::installationKey) { settingsStore.load() } }
 
     var authConfig by remember { mutableStateOf<PlatformAuthConfig?>(null) }
     var showLoginDialog by remember { mutableStateOf(false) }
@@ -837,7 +850,9 @@ private fun MainScreen(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (selectedTab == 0 && !remoteActive && !isRunning) {
+            val newPhone = selectedTab == 0 && !remoteActive && !isRunning && !wechatManagedProfile.active &&
+                !personalJwtExpired && currentSettings.sessionJwt.isBlank() && currentSettings.deviceToken.isBlank()
+            if (!newPhone && selectedTab == 0 && !remoteActive && !isRunning) {
                 Button(
                     onClick = onRequestScanQr,
                     modifier = Modifier.fillMaxWidth(),
@@ -1026,7 +1041,37 @@ private fun MainScreen(
             }
 
             when (selectedTab) {
-                0 -> TaskMarketTab(
+                0 -> if (newPhone) {
+                    val previous = ble.lastPairedAddress()
+                    Column(
+                        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 10.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Image(painterResource(R.drawable.touchlink_logo), null,
+                            modifier = Modifier.size(86.dp).clip(RoundedCornerShape(20.dp)))
+                        Text(
+                            if (previous == null) "连接你的 ESP32" else "继续设置 ESP32 · " + previous.takeLast(5).replace(":", ""),
+                            modifier = Modifier.padding(top = 24.dp, bottom = 10.dp),
+                            fontSize = 24.sp, fontWeight = FontWeight.Bold, color = TouchLinkColors.InkPrimary,
+                        )
+                        Text(if (previous == null) "给设备通电，扫描机身或屏幕上的二维码。" else "给上次配对的设备通电，无需重新扫码。",
+                            color = TouchLinkColors.InkSecondary, fontSize = 14.sp)
+                        Text("连接蓝牙后即可设置 Wi-Fi，手机会自动登记。",
+                            color = TouchLinkColors.InkSecondary, fontSize = 14.sp)
+                        Button(
+                            onClick = { if (previous == null) onRequestScanQr() else onResumeSetup(previous) },
+                            modifier = Modifier.fillMaxWidth().padding(top = 28.dp).height(52.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.BrandDark),
+                        ) {
+                            Text(if (previous == null) "扫码连接" else "继续连接", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        if (previous != null) {
+                            TextButton(onClick = onRequestScanQr) { Text("扫描其他设备", color = TouchLinkColors.BrandDark) }
+                        }
+                    }
+                } else TaskMarketTab(
                     isSignedIn = currentSettings.sessionJwt.isNotBlank(),
                     bounties = bounties,
                     scope = bountyScope,
@@ -1993,9 +2038,83 @@ private fun MainScreen(
 
     if (provReq.open && provReq.target.isNotEmpty()) {
         androidx.compose.runtime.key(provReq.target) {
-            com.touchlink.android.ui.DeviceSetupDialog(
-                ble, provReq, onRequestConnect, onRequestScanQr, onDismissProvision,
-            )
+            val mac = provReq.target
+            var retry by remember { mutableStateOf(0) }
+            var enrollment by remember { mutableStateOf("") }
+            var registering by remember { mutableStateOf(true) }
+            var enrollingLogin by remember { mutableStateOf(false) }
+            val hasDevice = currentSettings.deviceToken.isNotBlank()
+            LaunchedEffect(provReq.paired, retry, hasDevice) {
+                if (!provReq.paired || hasDevice) return@LaunchedEffect
+                registering = true
+                enrollment = ""
+                val initial = settingsStore.load()
+                try {
+                    val receipt = com.touchlink.android.net.registerWithRetry { apiClient.enrollPhone() }
+                    val fresh = settingsStore.load()
+                    if (receipt != null && provisionReqFlow.value.target == mac &&
+                        fresh.deviceId == initial.deviceId && fresh.deviceToken.isBlank() &&
+                        fresh.serverWsUrl == initial.serverWsUrl && fresh.wechatCsSubscriptionId.isBlank()
+                    ) {
+                        savePairedDevice(fresh.copy(deviceId = receipt))
+                        enrollment = receipt
+                    }
+                } finally {
+                    registering = false
+                }
+            }
+
+            if (!provReq.finishSetup) {
+                com.touchlink.android.ui.DeviceSetupDialog(
+                    ble, provReq, onRequestConnect, onRequestScanQr, onDismissProvision,
+                    onPaired = {
+                        provisionReqFlow.updateSetup(mac) { it.copy(paired = true) }
+                    },
+                    onReady = {
+                        provisionReqFlow.updateSetup(mac) { it.copy(finishSetup = true, ssid = "", password = "") }
+                    },
+                )
+            } else if (!showLoginDialog) {
+                val online = remoteActive && wsState == WsConnState.REGISTERED && hasDevice
+                val registered = hasDevice || (enrollment.isNotBlank() && currentSettings.deviceId == enrollment)
+                val connected = bleState == BleConnState.READY && ble.pairedWith(mac)
+                val stage = com.touchlink.android.ui.setupStage(connected, registered, registering, hasDevice, online,
+                    connecting = remoteActive && wsState in setOf(WsConnState.CONNECTING, WsConnState.CONNECTED),
+                )
+                com.touchlink.android.ui.PhoneEnrollmentDialog(
+                    stage, espWifi, currentSettings.deviceId.takeLast(6),
+                    dismiss = onDismissProvision,
+                    next = {
+                        when (stage) {
+                            SetupStage.PAIR -> {
+                                provisionReqFlow.updateSetup(mac) { it.copy(finishSetup = false) }
+                                onRequestConnect()
+                            }
+                            SetupStage.RETRY -> retry++
+                            SetupStage.CONNECTING, SetupStage.REGISTERING -> Unit
+                            SetupStage.CLAIM -> {
+                                enrollingLogin = true
+                                showLoginDialog = true
+                            }
+                            SetupStage.CONNECT -> onToggleRemote(true)
+                            SetupStage.ONLINE -> {
+                                val open = Intent(Intent.ACTION_VIEW, Uri.parse("https://superbots.quukk.com/"))
+                                runCatching { context.startActivity(open) }.onFailure {
+                                    Toast.makeText(context, "请在浏览器打开 superbots.quukk.com", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    },
+                )
+            }
+            LaunchedEffect(enrollingLogin, showLoginDialog, hasDevice) {
+                if (enrollingLogin && !showLoginDialog) {
+                    enrollingLogin = false
+                    if (hasDevice && currentSettings.deviceId == enrollment && ble.pairedWith(mac) && !remoteActive) {
+                        onToggleRemote(true)
+                    }
+                }
+            }
         }
     } else if (provReq.open) {
         EspWifiProvisionDialog(
