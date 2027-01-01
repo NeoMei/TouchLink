@@ -25,7 +25,7 @@ from app.services.superbots_events import EventOffer, EventStream, _ref
 from app.services.wechat_cs_channel import append_channel_event
 from test_wechat_device_assignment import (
     _create_cs_instance, _create_device, _grant_superbots, _login_user, _reset_pg_tables,
-    _ws_register, isolated_pg_url,
+    _ws_register, isolated_pg_url, live_pg_server,
 )
 
 ROOT = "/api/v1/services/wechat-cs"
@@ -147,7 +147,7 @@ def refs(item):
     return {key: item[key] for key in ("streamId", "seq", "eventId", "payloadRef", "proofRef")}
 
 
-async def append(db, sid, customer, *, kind="live", content="synthetic-text"):
+async def append(db, sid, customer, *, kind="live", content="synthetic-text", update_recency=True):
     async with db.session_factory() as session, session.begin():
         sub = await session.get(ServiceSubscription, sid)
         live = kind != "history"
@@ -164,10 +164,12 @@ async def append(db, sid, customer, *, kind="live", content="synthetic-text"):
         }
         if kind == "legacy":
             meta = {"auto_reply_allowed": True}
+        if not update_recency:
+            meta["_channel_inbound_seq"] = sub.event_seq + 1  # caller cannot assert a customer update
         event, _ = await append_channel_event(
             session, sub=sub, event_type="notification_hint" if kind == "hint" else "inbound_message",
             customer_id=customer, content_text=content, raw_summary="private-summary", source_msg_id="m_" + str(sub.event_seq),
-            direction="inbound", meta_json=meta,
+            direction="inbound", meta_json=meta, update_customer_recency=update_recency,
         )
         return event.seq
 
@@ -227,6 +229,7 @@ async def test_managed_ordered_pull_resolve_backfill_and_ack(server, monkeypatch
         assert history["kind"] == "backfill"
         historical = await post(client, auth, "resolve", refs(history))
         assert historical["readOnly"] and historical["proof"]["contactDigest"] == digest
+        assert "channelInboundSeq" not in historical["proof"]
         assert CONTACT not in str(historical)
         ack = {**stream, "ackSeq": start + 4}
         assert await post(client, auth, "ack", ack) == ack
@@ -440,3 +443,91 @@ async def test_pre_upgrade_idless_offer_stays_opaque_and_ackable(server):
         async with db.session_factory() as session, session.begin():
             (await session.get(WeChatCsInboundEvent, row.id)).content_text = "changed"
         await post(client, auth, "resolve", refs(old), 404)
+
+
+async def test_channel_sequence_is_the_original_customer_write_even_after_follow_up(server):
+    app, client, _, _ = server
+    db = app.state.db
+    async with authorized(server) as (auth, proof, sid, cid):
+        stream = {"streamId": (await post(client, auth, "open", proof))["streamId"]}
+        first = await append(db, sid, cid)
+        ignored = await append(db, sid, cid, update_recency=False)
+        # Identical text and an intervening event must not correlate the two writes.
+        last = await append(db, sid, cid)
+        async with db.session_factory() as session:
+            assert (await session.get(WeChatCsCustomer, cid)).last_inbound_seq == last
+        page = await post(client, auth, "pull", stream)
+        assert "channelInboundSeq" not in str(page)
+        assert [e["seq"] for e in page["events"]] == [first, ignored, last]
+        for event, expected in zip(page["events"], (first, None, last), strict=True):
+            assert event["kind"] == "inbound"
+            result = await post(client, auth, "resolve", refs(event))
+            if expected is None:
+                assert "channelInboundSeq" not in result["proof"]
+            else:
+                assert result["proof"]["channelInboundSeq"] == expected
+        await post(client, auth, "ack", {**stream, "ackSeq": last})
+        original = await post(client, auth, "resolve", refs(page["events"][0]))
+        assert original["readOnly"] and original["proof"]["channelInboundSeq"] == first
+        async with db.session_factory.begin() as session:
+            row = await session.scalar(select(WeChatCsInboundEvent).where(
+                WeChatCsInboundEvent.subscription_id == sid, WeChatCsInboundEvent.seq == first))
+            row.meta_json = {**row.meta_json, "_channel_inbound_seq": last}
+        await post(client, auth, "resolve", refs(page["events"][0]), 404)
+
+
+async def test_legacy_inbound_needs_exact_persisted_customer_match(server):
+    app, client, _, _ = server
+    db = app.state.db
+    async with authorized(server) as (auth, proof, sid, cid):
+        stream = {"streamId": (await post(client, auth, "open", proof))["streamId"]}
+        seq = await append(db, sid, cid)
+        async with db.session_factory.begin() as session:
+            row = await session.scalar(select(WeChatCsInboundEvent).where(
+                WeChatCsInboundEvent.subscription_id == sid, WeChatCsInboundEvent.seq == seq))
+            row.meta_json = {k: v for k, v in row.meta_json.items() if k != "_channel_inbound_seq"}
+        event, = (await post(client, auth, "pull", stream))["events"]
+        assert (await post(client, auth, "resolve", refs(event)))["proof"]["channelInboundSeq"] == seq
+        async with db.session_factory.begin() as session:
+            (await session.get(WeChatCsCustomer, cid)).last_inbound_at = None
+        assert "channelInboundSeq" not in (await post(client, auth, "resolve", refs(event)))["proof"]
+        await append(db, sid, cid)
+        assert "channelInboundSeq" not in (await post(client, auth, "resolve", refs(event)))["proof"]
+
+
+async def test_live_ws_original_sequence_enforces_dispatch_after_follow_up(live_pg_server, monkeypatch):
+    import test_dispatch as delivery
+
+    async with delivery.setup(live_pg_server, monkeypatch) as (client, auth, ws, cmd, db, _):
+        contact = await delivery.contact(ws)
+        async with db.session_factory() as session:
+            stream = {"streamId": await session.scalar(select(EventStream.id))}
+        payload = dict(
+            subscription_id=cmd["subscriptionId"], binding_version=cmd["bindingVersion"],
+            verified_wechat_id=delivery.LOGIN, wechat_clone_slot="primary", android_user_id=0,
+            stable_contact_id_verified=True, identity_confidence="verified_device", stable_contact_id=delivery.STABLE,
+            role="customer", observed_header_title="测试客户", source_proof="a11y_verified_live_chat",
+            content_text="重复问题", direction="inbound", is_group=False,
+            contact_verification_id=contact["contact_verification_id"],
+        )
+
+        async def inbound(key):
+            return await delivery.rpc(ws, "event.pushEventWithAck", type="WECHAT_CHAT_LIVE", payload=dict(
+                payload, dedupe_key=key, source_msg_id=key, occurred_at=utcnow().isoformat()))
+
+        first = await inbound("one")
+        last = await inbound("two")
+        assert first["accepted"] and last["accepted"] and first["seq"] < last["seq"]
+        assert "_channel_inbound_seq" not in first["event"]["meta"]
+        replay = await inbound("one")
+        assert replay["deduplicated"] and replay["seq"] == first["seq"]
+        page = await post(client, auth, "pull", stream)
+        messages = [await post(client, auth, "resolve", refs(event))
+                    for event in page["events"] if event["kind"] == "inbound"]
+        before, current = [m["proof"]["channelInboundSeq"] for m in messages]
+        assert (before, current) == (first["seq"], last["seq"])
+        stale = await delivery.post(client, auth, {**cmd, "lastInboundSeq": before})
+        assert stale.status_code == 409 and stale.json()["detail"] == "TARGET_STALE"
+        pending, frame = await delivery.submit(client, auth, {**cmd, "lastInboundSeq": current}, ws)
+        await delivery.answer(ws, frame, {"receipt": delivery.observation(frame)})
+        assert (await pending).json()["proof"]["kind"] == "observed"

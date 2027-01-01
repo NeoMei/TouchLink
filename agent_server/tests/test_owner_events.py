@@ -121,6 +121,7 @@ async def test_manual_evidence_and_original_echo(live_pg_server, monkeypatch):
             a = await resolve(c, auth, own)
             b = await resolve(c, auth, echo)
             assert a["readOnly"] and b["readOnly"] and a["payload"]["text"] == cmd["text"]
+            assert "channelInboundSeq" not in a["proof"] and "channelInboundSeq" not in b["proof"]
             assert a["proof"]["nativeRef"] == report["nativeRef"] and a["proof"]["fresh"]
             assert a["proof"]["takeoverVersion"] == 1 and a["proof"]["type"] == "verified_manual_outbound"
             assert b["payload"] is None and b["proof"]["nativeRef"] == native
