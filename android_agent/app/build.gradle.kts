@@ -10,6 +10,8 @@ val ppocrRecModelPath = providers.gradleProperty("touchlink.ppocrRecModelPath")
     .orNull
     ?.trim()
     .orEmpty()
+val enableLoginVerification = providers.gradleProperty("touchlink.loginVerification")
+    .orNull == "true"
 val enablePpOcrPilot = ppocrRecModelPath.isNotEmpty()
 val expectedPpOcrSha256 = "48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b"
 val generatedOcrAssetsDir = layout.buildDirectory.dir("generated/ppocrSecondPass/assets")
@@ -30,6 +32,7 @@ android {
         targetSdk = 35
         versionCode = 67
         versionName = "0.6.53"
+        buildConfigField("boolean", "LOGIN_VERIFICATION", enableLoginVerification.toString())
         buildConfigField("boolean", "PPOCR_ENABLED", enablePpOcrPilot.toString())
         if (requestedAbiFilters.isNotEmpty()) {
             ndk {

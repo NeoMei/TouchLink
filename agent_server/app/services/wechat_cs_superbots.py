@@ -14,6 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.security import generate_token, hash_secret
 from app.db.models import (
     Device,
+    LoginInventory,
+    LoginVerification,
     ServiceSubscription,
     User,
     WeChatCsChannelGrant,
@@ -197,7 +199,11 @@ async def cleanup_stale_superbots_records(session: AsyncSession, *, now: datetim
         )
         .execution_options(synchronize_session=False)
     )
+    await session.execute(delete(LoginVerification).where(LoginVerification.expires_at < auth_cutoff))
     grant_cutoff = cur - timedelta(days=GRANT_RETENTION_DAYS)
+    await session.execute(delete(LoginInventory).where(LoginInventory.grant_id.in_(
+        select(WeChatCsChannelGrant.id).where(WeChatCsChannelGrant.revoked_at < grant_cutoff),
+    )))
     await session.execute(
         delete(WeChatCsChannelGrant)
         .where(
