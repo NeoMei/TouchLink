@@ -211,6 +211,36 @@ async def test_notice_has_independent_gate_and_never_enters_customer_outbox(live
             assert len((await s.scalars(select(WeChatCsOperatorMessage))).all()) <= 1
 
 
+async def test_notice_cutover_fence_survives_pause_and_disabled_switch(live_pg_server, monkeypatch):
+    from test_superbots_cutover import configure, get, switch
+    monkeypatch.setattr(settings, "superbots_handoff_enabled", True)
+    monkeypatch.setattr(settings, "superbots_handoff_notices", True)
+    async with setup(live_pg_server, monkeypatch) as (c, auth, ws, base, db, _):
+        await configure(monkeypatch, ws, base, db)
+        _, step = await fixture(db, c, auth, base)
+        notice = {k: v for k, v in step.items() if k not in ("direction", "stepId", "lookupOnly")}
+        notice["noticeId"] = uuid4().hex
+
+        async def blocked(**kw):
+            response = await post(c, auth, {**notice, **kw}, "notices")
+            assert response.status_code == 409 and response.json()["detail"] == "CUTOVER_BLOCKED"
+
+        await blocked()
+        draining = await switch(c, auth, "draining", await get(c, auth))
+        draft = await switch(c, auth, "next_draft", draining)
+        await blocked(executionEpoch=draft["executionEpoch"])
+        active = await switch(c, auth, "next_auto", draft)
+        await blocked()
+        await blocked(executionEpoch=draft["executionEpoch"])
+        paused = await switch(c, auth, "paused", active)
+        await blocked(executionEpoch=active["executionEpoch"])
+        monkeypatch.setattr(settings, "superbots_cutover_enabled", False)
+        await blocked(executionEpoch=paused["executionEpoch"])
+        async with db.session_factory.begin() as s:
+            assert not (await s.scalar(select(HandoffReceipt)))
+            assert not (await s.scalar(select(WeChatCsOperatorMessage)))
+
+
 async def test_workbench_step_roundtrip(live_pg_server, monkeypatch):
     import os
     from pathlib import Path

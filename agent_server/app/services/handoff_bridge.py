@@ -13,6 +13,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.config import settings
 from app.core.security import hash_secret
 from app.db.models import Base, WeChatCsCustomer, WeChatCsOperatorMessage, WeChatCsOutboundMessage
+from app.services.cutover import check_dispatch
 from app.services.dispatch import REF, VERSION, Scope, authorize, digest
 from app.services.superbots_events import lock_source, lock_stream
 from app.services.wechat_cs_channel import apply_customer_takeover_or_release, dispatch_held, is_simulated_device
@@ -61,6 +62,8 @@ class Step(Target):
 
 
 class Notice(Target):
+    # A registered cutover requires the original epoch, including after rollback.
+    executionEpoch: VERSION | None = None
     noticeId: REF
     channel: Literal["operator"]
 
@@ -109,6 +112,8 @@ async def lookup(db, token, kind, key):
 async def _target(session, scope, hub, cmd):
     source = await lock_source(session, hub, scope.grant.token_hash)
     stream = await lock_stream(session, source, source.stream_id())
+    if isinstance(cmd, Notice):
+        await check_dispatch(session, hub, scope, stream, cmd.executionEpoch)
     sub, dev, g = scope.sub, scope.dev, cmd.guard
     peer = hub.get_session(dev.id)
     if (not peer or peer.paused or peer.login_cancel_params or not peer.reception.get("login_capable")
@@ -211,7 +216,8 @@ async def apply(db, hub, token, cmd: Step | Notice):
             return False
         try:
             current = await lock_source(session, hub, token)
-            await lock_stream(session, current, current.stream_id())
+            stream = await lock_stream(session, current, current.stream_id())
+            await check_dispatch(session, hub, current, stream, cmd.executionEpoch)
             live = await session.get(WeChatCsCustomer, customer.id, with_for_update=True)
             return bool(live and not live.human_takeover and live.stable_contact_verified and not live.is_group
                         and live.subscription_id == current.sub.id and live.stable_contact_id == cmd.customerRef[7:]
