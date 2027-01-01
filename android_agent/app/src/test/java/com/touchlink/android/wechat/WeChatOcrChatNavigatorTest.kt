@@ -6,6 +6,29 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WeChatOcrChatNavigatorTest {
+    @Test fun reconcileArrivalNeedsUniqueCorroboratedTitleAndExactInbound() {
+        val name = "客户"
+        val text = "这是刚刚到达的测试消息"
+        val digest = VerifiedOperatorCommand.digest(text)
+        val title = blk(name,447,60,549,92).copy(confidence=.61f,secondaryText=name,secondaryConfidence=.99f)
+        val tail = blk(text,182,851,616,881).copy(bubbleId="incoming", hasBubbleContainerProof=true,
+            bubbleBoundsNorm=intArrayOf(151,831,641,895), provenBubbleSide=1)
+        val screen = frameOf(title, tail, blk("按住说话",365,932,599,963))
+        fun matches(frame: WeChatOcrChatNavigator.WindowOcrFrame = screen, proof: String? = digest) =
+            WeChatOcrChatNavigator.reconcileArrival(frame, name, proof)
+        assertTrue(matches())
+        assertFalse(matches(proof=null))
+        assertFalse(matches(proof=digest.reversed()))
+        assertFalse(matches(screen.copy(osWindowUserMatchPrimary=false)))
+        assertFalse(matches(screen.copy(blocks=screen.blocks + title)))
+        assertFalse(matches(frameOf(title.copy(secondaryText="其他"),tail)))
+        assertFalse(matches(frameOf(title.copy(secondaryText=""),tail)))
+        assertFalse(matches(frameOf(title.copy(text="客户(3)"),tail)))
+        assertFalse(matches(frameOf(title,tail.copy(text=text+"改"))))
+        assertFalse(matches(frameOf(title,tail.copy(provenBubbleSide=2))))
+        assertFalse(matches(frameOf(title,tail.copy(hasBubbleContainerProof=false))))
+    }
+
     @Test fun reconcileUsesOnlyExactCorroboratedNonBubbleLabels() {
         val b = blk("客户", 182, 460, 271, 483)
         val low = b.copy(confidence = 0.61f)

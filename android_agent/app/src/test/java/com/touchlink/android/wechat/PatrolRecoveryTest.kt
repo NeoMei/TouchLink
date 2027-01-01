@@ -4,6 +4,45 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PatrolRecoveryTest {
+    @Test fun oldSelfWarningRequiresTwoMatchingCurrentInboundReads() {
+        val text = "再次核对的客户消息"
+        val hash = VerifiedOperatorCommand.digest(text)
+        val side = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
+        val last = WeChatChatBackfillVerifier.ParsedChatItem(text, side, "text", "",
+            intArrayOf(185, 820, 535, 889), hasBubbleContainerProof = true)
+        val self = last.copy(text = "之前的己方文字", side = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF,
+            hasCorroboratedConfidence = false, bounds = intArrayOf(455,560,805,710))
+        val parsed = WeChatChatBackfillVerifier.ParsedPrivateChatScreen(
+            ok = true, items = listOf(self, last), observedHeaderTitle = "客户", hasUncertainNoticeOrBubble = true,
+            uncertainDetail = WeChatChatBackfillVerifier.PrivateChatUncertainDetail.RIGHT_SELF_LOW_CONF)
+        val blocks = listOf(OcrLineBlock(self.text,self.bounds,provenBubbleSide=2),
+            OcrLineBlock(last.text,last.bounds,provenBubbleSide=1))
+        val first = WeChatOcrChatNavigator.WindowOcrFrame(15,"微信",true,emptyList(),blocks,readAtElapsed=5000)
+        val second = first.copy(readAtElapsed=7000)
+        fun check(prev: WeChatOcrChatNavigator.WindowOcrFrame = first,
+                  next: WeChatOcrChatNavigator.WindowOcrFrame = second,
+                  before: WeChatChatBackfillVerifier.ParsedPrivateChatScreen = parsed,
+                  after: WeChatChatBackfillVerifier.ParsedPrivateChatScreen = parsed,
+                  digest: String? = hash, currentInbound: Boolean = true) =
+            PatrolRecovery.confirmedRepeatedInbound(prev, next, before, after, "客户", text, digest, currentInbound)
+        assertTrue(check())
+        assertFalse(check(currentInbound = false))
+        assertFalse(check(digest = null))
+        assertFalse(check(digest = hash.reversed()))
+        assertFalse(check(next = first))
+        assertFalse(check(prev = first.copy(osWindowUserMatchPrimary = false)))
+        assertFalse(check(next = second.copy(windowId = 16)))
+        assertFalse(check(next = second.copy(readAtElapsed = 30000)))
+        assertFalse(check(next = second.copy(blocks = blocks + OcrLineBlock("新消息",intArrayOf(200,890,485,894)))))
+        for (bad in listOf(parsed.copy(isGroupDetected=true), parsed.copy(hasUncertainInboundBoundary=true),
+            parsed.copy(hasLowConfidenceInbound=true), parsed.copy(observedHeaderTitle="另一人"),
+            parsed.copy(items=listOf(self, last.copy(hasBubbleContainerProof=false))),
+            parsed.copy(items=listOf(self, last.copy(text=text+"改"))), parsed.copy(items=listOf(self, last, self)))) {
+            assertFalse(check(before = bad))
+            assertFalse(check(after = bad))
+        }
+    }
+
     @Test fun liveChatGetsFirstReadWithoutCarryingProofIntoAnotherRound() {
         val visits = ManagedContactReconcileTracker()
         val ids = listOf("operator", "customer")
