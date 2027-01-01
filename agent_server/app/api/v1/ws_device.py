@@ -14,6 +14,7 @@ from app.core.protocol import DeviceEventPush, DeviceHeartbeatParams, DeviceRegi
 from app.core.security import constant_time_equals, hash_secret
 from app.db.models import Device, infer_device_type, utcnow
 from app.gateway.ws_hub import RpcCallError
+from app.services.dispatch import CAP as DISPATCH_CAP
 from app.services.login_verification import CAPABILITY, REPORT, Evidence, accept_evidence, check_pending_prompt
 from app.services.wechat_cs_device_assignment import (
     MANAGED_PROFILE_CAPABILITY,
@@ -112,6 +113,9 @@ async def device_ws_endpoint(
                         reg.device_id == device_id and CAPABILITY in reg.capabilities and reg.android_api >= 29
                         and dev.pool_name.strip().lower() not in SHARED_POOL_NAMES | {"clean_hw"}
                         and dev.device_type not in ("esp32", "esp", "hardware")
+                    )
+                    session_obj.dispatch_registration_valid = (
+                        session_obj.login_registration_valid and DISPATCH_CAP in reg.capabilities
                     )
                     auth_ok = True
                     async with db.session_factory() as db_sess:

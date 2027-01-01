@@ -142,3 +142,55 @@ unset TEST_POSTGRES_URL
 cd agent_server
 python -m pytest -q tests/test_login_verification.py
 ```
+
+## SuperBots B04 微信单聊分件提交与原单查证
+
+执行默认关闭。配置生效需要重启服务，Android 开关只在构建时读取。
+
+- 前提是 B06 定向核验、[B03 受管事件流](SUPERBOTS_EVENTS.md) 和原来的单订阅设备授权。绑定事务成功且开流后结束手机核验提示，再进入已核实的主微信单聊。开流本身不授予执行权。
+- 服务端需同时开启 `SUPERBOTS_LOGIN_VERIFICATION`、`SUPERBOTS_ORDERED_EVENTS` 和 `SUPERBOTS_DISPATCH_ENABLED`，另配仅 SB 执行服务与 TL 持有的高熵独立密钥 `SUPERBOTS_DISPATCH_SECRET`（至少 32 字节，首尾不含空白）。不得放入客户端、数据库或日志。
+- Android 同时使用 `-Ptouchlink.loginVerification=true -Ptouchlink.dispatch=true`，注册和心跳须支持 `wechat_dispatch_v1`。手机复核当前登录、用户空间、联系人凭据、订阅、绑定、快照和有效期。文字走原有输入框全文与新气泡核对，附件沿用逐块校验、选择、确认和新卡片核对。任何阶段均不回退到其他设备或旧 RPC。
+- 回滚时先停止 SB 领单并关闭 TL 执行开关，保留原单、标识和证明表。手机本地记录保存在不参与备份的应用目录，提交前写入 unknown，观察到新气泡后原子替换。缺记录、断线、进程退出和仅有传输确认均不可推断为未发送。
+
+### SB 服务调用
+
+前缀 `/api/v1/services/wechat-cs/superbots`。两端点都需原订阅的 `Authorization: Bearer <tl_sb_…>`。禁止从前端透传任意签名参数或回报证据。端点不接收操作员 JWT、MCP 密钥或外部地址。响应禁止缓存。
+
+1. 仅在 `submit` 和首次成功的 `claimDelivery` 最外层事务都已提交、且 `replay === false` 时发起一次 `POST /deliveries`。SB 先按原计划复核任务和授权，服务端签名后立即提交。重放与恢复只查原单。
+2. 发送 UTF-8 JSON，携带 `X-SB-Timestamp`（Unix 秒，允许 60 秒偏差）和 `X-SB-Signature`。以下 TypeScript 中 `token` 不含 Bearer 前缀，`body` 是实际请求字节，摘要和签名都用小写 hex。签名串末尾无换行。
+
+```ts
+const hash = (s: string | Buffer) => createHash('sha256').update(s).digest('hex')
+const stamp = String(Math.floor(Date.now() / 1000))
+const signature = createHmac('sha256', secret)
+  .update(['POST /deliveries', stamp, hash(token), hash(body)].join('\n')).digest('hex')
+```
+
+| JSON 字段 | 受信来源 |
+| --- | --- |
+| `delivery`, `part` | 原样使用首次 claim 的结果。只接受 `wechat.direct`，从第 0 件开始按序提交 |
+| `tenantId`, `accountId`, `deviceId` | SB 固定租户、B06 正式账号（`app_` 加 `sha256(JSON.stringify([tenantId,'wechat',subjectRef]))`）、B06 的 `deviceRef` |
+| `challengeRef`, `requestId` | submit 原值，requestId 与 v14 client_request_id 相同 |
+| `sendId`, `partCount` | v14 原分件 sendId，计划总件数，最多 11 件 |
+| `subscriptionId`, `customerRef`, `lastInboundSeq` | 原计划 wechat.subscriptionId、稳定 `stable:…` 引用和 wechat.channelSeq。delivery.targetRef 必须是同一客户在 B03 的 target.ref |
+| `bindingVersion`, `takeoverVersion` | 原计划中的 TL 绑定版本、会话接管版本 |
+| `text` 或 `assetId` 与 `attachment` | 文字不超过 239 个 UTF-16 单元，精确 SHA-256。附件对象含 name、sha256、original 和 data（标准 Base64），最多 16 MiB，快照用 SB attachmentDigest 和原展示标签 |
+
+3. 超时、传输错误或重启后使用 `GET /deliveries/{operationId}/{part}`。停发后仍允许原授权查单。只对未决件向原绑定手机发只读查询。查不到单也不得重新发送。
+4. HTTP 200 返回 `{operationId, part, proof, blocked, conflictingProof?}`。用原受信设备身份调用 `registerProof(device, operationId, proof)`，随后只将 DeliveryEvidence 的九个字段交给 `reportDelivery`。可运行的 SB 端范例见 [dispatch_peer.mjs](tests/dispatch_peer.mjs)。
+5. `unknown/transport` 只查单，`not_executed/non_execution` 表示已确认没有执行，`observed/sender_ui` 仅证明发送方界面出现新气泡。仅最后一种且未冻结才允许下一件。矛盾证据保留首个终态并设置 blocked，存在 conflictingProof 时另行登记并上报，停止后续并转人工。返回 401/403 时停止使用该授权，404 表示未开启或原单不可见，409 表示上下文变化或已占用，413/422 表示数据不合规，429 表示限流。所有失败均禁止降级至 v14 重发。
+
+### 隔离联调
+
+从 TL 根目录运行，使用 JDK 17、Android SDK、可用的本地 PostgreSQL 工具和已安装开发依赖的 Python。将 SUPERBOTS_SOURCE 设为含已安装 Node 依赖的 SuperBots 仓库绝对路径（只读，Node 需支持直接加载 TypeScript）。未提供环境变量时跨运行时用例会跳过。测试只启动回环 HTTP/WS、临时 PG、Node 和编译后的 Kotlin，使用合成 UI 驱动结果，无需设备。
+
+```bash
+(cd android_agent && ./gradlew --offline -Ptouchlink.loginVerification=true -Ptouchlink.dispatch=true :app:testDebugUnitTest)
+classes="$PWD/android_agent/app/build/tmp/kotlin-classes"
+cache="${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1"
+jars=("$cache"/org.json/json/20240303/*/*.jar "$cache"/org.jetbrains.kotlin/kotlin-stdlib/2.0.21/*/*.jar "$cache"/org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm/1.9.0/*/*.jar)
+export TOUCHLINK_DISPATCH_JVM_CLASSPATH="$classes/debug:$classes/debugUnitTest:$(IFS=:; echo "${jars[*]}")"
+unset TEST_POSTGRES_URL
+cd agent_server
+python -m pytest -q tests/test_dispatch.py
+```

@@ -12,6 +12,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.WindowManager
+import com.touchlink.android.wechat.DispatchJournal
 import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.BuildConfig
 import com.touchlink.android.wechat.LoginVerification
@@ -1067,7 +1068,9 @@ class ServerWsClient(
             put("android_api", Build.VERSION.SDK_INT)
             put("screen_w", w)
             put("screen_h", h)
-            put("capabilities", JSONArray(caps))
+            put("capabilities", JSONArray(caps).apply {
+                if (BuildConfig.SB_DISPATCH) put(DispatchJournal.CAPABILITY)
+            })
             put("installed_packages", JSONArray(installed))
             put("esp32_ready", ble.state.value == BleConnState.READY)
             put("esp32_touch_ready", ble.espTouchReady.value)
@@ -1094,7 +1097,9 @@ class ServerWsClient(
                         "wechat.esp32PinyinDraft",
                         "wechat.esp32PinyinApproveSend",
                         "wechat.esp32PinyinCancel",
-                    ) + if (BuildConfig.LOGIN_VERIFICATION) listOf(LoginVerification.METHOD) else emptyList()
+                        DispatchJournal.LOOKUP,
+                    ) + (if (BuildConfig.LOGIN_VERIFICATION) listOf(LoginVerification.METHOD) else emptyList()) +
+                        (if (BuildConfig.SB_DISPATCH) listOf(DispatchJournal.TEXT, DispatchJournal.ATTACHMENT) else emptyList())
                 )
             )
         }
@@ -1185,7 +1190,9 @@ class ServerWsClient(
             put("wechat_scan_age_ms", age(AgentRuntime.lastWeChatScanElapsedMs))
             put("foreground_pkg", if (wechatBlocked) "" else rawFgPkg)
             put("a11y_enabled", AgentAccessibilityService.connected.value)
-            put("capabilities", JSONArray(caps))
+            put("capabilities", JSONArray(caps).apply {
+                if (BuildConfig.SB_DISPATCH) put(DispatchJournal.CAPABILITY)
+            })
             put("esp32_ready", ble.state.value == BleConnState.READY)
             put("esp32_touch_ready", ble.espTouchReady.value)
             put("esp32_battery", ble.espBatteryPercent.value)

@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     DateTime,
     ForeignKey,
@@ -695,6 +696,34 @@ class WeChatCsOutboundMessage(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class DispatchReceipt(Base):
+    """Immutable SB/v14 mapping and evidence. Never store the command payload or channel token."""
+
+    __tablename__ = "wechat_dispatch_receipts"
+    __table_args__ = (
+        UniqueConstraint("operation_id", "part", name="uq_dispatch_operation_part"),
+        UniqueConstraint("subscription_id", "send_id", name="uq_dispatch_legacy_send"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    operation_id: Mapped[str] = mapped_column(String(36))
+    part: Mapped[int] = mapped_column(Integer)
+    subscription_id: Mapped[str] = mapped_column(String(36), index=True)
+    grant_id: Mapped[str] = mapped_column(String(36), index=True)
+    outbound_id: Mapped[str] = mapped_column(String(36), ForeignKey("wechat_cs_outbound_messages.id"), unique=True)
+    send_id: Mapped[str] = mapped_column(String(128))
+    challenge_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    execution_epoch: Mapped[int] = mapped_column(BigInteger)
+    hold_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    batch_hash: Mapped[str] = mapped_column(String(64))
+    context_hash: Mapped[str] = mapped_column(String(64))
+    device_hash: Mapped[str] = mapped_column(String(64))
+    proof: Mapped[dict[str, Any]] = mapped_column(JSON)
+    native_ref: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
+    conflict: Mapped[bool] = mapped_column(Boolean, default=False)
+    conflicting_proof: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
 
 class WeChatCsRelaySession(Base):

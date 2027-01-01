@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1 import superbots_events
+from app.api.v1.dispatch import router as dispatch_router
 from app.core.auth import get_current_user, get_db_session
 from app.db.models import User
 from app.services.wechat_cs_superbots import (
@@ -22,6 +23,7 @@ from app.services.wechat_cs_superbots import (
 
 router = APIRouter(prefix="/api/v1/services/wechat-cs/superbots", tags=["wechat-cs-superbots"])
 router.include_router(superbots_events.router)
+router.include_router(dispatch_router)
 
 
 class DeviceAuthCreateRequest(BaseModel):

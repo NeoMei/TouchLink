@@ -14,6 +14,7 @@ from sqlalchemy.orm import attributes as orm_attributes
 
 from app.db.models import (
     Device,
+    DispatchReceipt,
     ServiceSubscription,
     WeChatCsCustomer,
     WeChatCsInboundEvent,
@@ -282,7 +283,8 @@ def serialize_outbound_message(msg: WeChatCsOutboundMessage) -> dict[str, Any]:
         "delivery_confidence": msg.delivery_confidence,
         "receipt_scope": "sender_ui_only",
         "recipient_delivery_status": "unknown",
-        "retry_allowed": not (msg.verification_json or {}).get("attachment") and msg.status == "failed" and msg.error_code not in ("TITLE_MISSING", "AMBIGUOUS_CUSTOMER", "IDENTITY_UNKNOWN"),
+        "retry_allowed": not {"attachment", "dispatch"}.intersection(msg.verification_json or {})
+        and msg.status == "failed" and msg.error_code not in ("TITLE_MISSING", "AMBIGUOUS_CUSTOMER", "IDENTITY_UNKNOWN"),
         "error_code": msg.error_code or "",
         "error_detail": msg.error_detail or "",
         "verification": msg.verification_json or {},
@@ -1980,6 +1982,20 @@ async def _escalate_safety_pause(
         await session.commit()
 
 
+async def dispatch_held(session, sub_id, customer_id, *, other_than=None) -> bool:
+    """Caller holds the subscription lock. A partial batch still owns its conversation."""
+    stmt = select(DispatchReceipt.id).join(
+        WeChatCsOutboundMessage, WeChatCsOutboundMessage.id == DispatchReceipt.outbound_id,
+    ).where(
+        DispatchReceipt.subscription_id == sub_id, WeChatCsOutboundMessage.customer_id == customer_id,
+        (WeChatCsOutboundMessage.status == "unknown") | DispatchReceipt.conflict |
+        (DispatchReceipt.hold_until > utcnow()),
+    )
+    if other_than is not None:
+        stmt = stmt.where(DispatchReceipt.operation_id != other_than)
+    return bool(await session.scalar(stmt.limit(1)))
+
+
 async def execute_idempotent_outbound_send(
     db,
     ws_hub,
@@ -2037,6 +2053,9 @@ async def execute_idempotent_outbound_send(
             )
             if existing is None:
                 return None
+            if (existing.verification_json or {}).get("dispatch"):
+                return {"ok": False, "error_code": "DISPATCH_LOOKUP_ONLY", "outbound": None,
+                        "idempotent_replay": True, "error_detail": "已由工作台提交，请查询原单"}
             if (existing.verification_json or {}).get("attachment") != media_proof.get("attachment"):
                 return {"ok": False, "error_code": "IDEMPOTENCY_CONFLICT", "outbound": None,
                         "idempotent_replay": False, "error_detail": "发送编号对应的客户或附件已变化"}
@@ -2060,11 +2079,15 @@ async def execute_idempotent_outbound_send(
                 return winner
             return None
 
+        # Both v14 and signed deliveries reserve under this same cross-process lock.
+        from app.config import settings
+        if settings.superbots_dispatch_enabled and session.get_bind().dialect.name == "sqlite":
+            await session.execute(text("BEGIN IMMEDIATE"))
+        db_sub = await session.get(ServiceSubscription, sub_id, with_for_update=True)
         replay = await _existing_reply()
         if replay is not None:
             return replay
 
-        db_sub = await session.get(ServiceSubscription, sub.id)
         if db_sub is None:
             return {
                 "ok": False,
@@ -2074,7 +2097,6 @@ async def execute_idempotent_outbound_send(
                 "outbound": None,
             }
 
-        from app.config import settings
         from app.services.wechat_cs_superbots import has_active_superbots_grant, has_pending_superbots_approval
         from app.services.wechat_operator_relay import get_operator_relay_config
 
@@ -2222,6 +2244,10 @@ async def execute_idempotent_outbound_send(
 
         if cust is None or resolve_err_code:
             return await _reject("failed", resolve_err_code or "STABLE_CONTACT_UNVERIFIED", resolve_err_detail or "目标客户未核实")
+
+        if await dispatch_held(session, sub_id, cust.id):
+            return {"ok": False, "error_code": "UNVERIFIED_SEND_PENDING", "outbound": None,
+                    "idempotent_replay": False, "error_detail": "工作台发送结果待核对，请查询原单"}
 
         # Pre-send Guard 2: Binding version check
         if expected_binding_version is not None and int(expected_binding_version) != cur_binding_ver:

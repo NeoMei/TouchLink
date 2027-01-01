@@ -865,6 +865,7 @@ internal object WeChatVerifiedSendOcr {
         val targetText = params.optString("target_text", "")
         val reqVerified = params.optBoolean("require_verified_stable_contact", true)
 
+        var enteredTap = false
         fun fail(code: String, detail: String, inputOk: Boolean = false, preTargetOk: Boolean = false, preTextOk: Boolean = false): JSONObject =
             JSONObject()
                 .put("ok", false)
@@ -873,6 +874,7 @@ internal object WeChatVerifiedSendOcr {
                 .put("pre_tap_target_verified", preTargetOk)
                 .put("pre_tap_text_verified", preTextOk)
                 .put("tap_send_ok", false)
+                .apply { if (params.has("dispatch") && !enteredTap) put("not_clicked", true) }
                 .put("post_send_ui_verdict", "not_sent")
                 .put("post_send_ui_visible", false)
                 .put("error_code", code)
@@ -953,6 +955,7 @@ internal object WeChatVerifiedSendOcr {
             .put("y", scy)
             .put("expected_stable_contact_id", contact.stableContactId)
             .put("require_verified_stable_contact", reqVerified)
+        enteredTap = true
         val tapRes = executeVerifiedOcrTap(svc, overlayGate, tapAction, ::sessionGuard, nowMsProvider)
         if (!tapRes.ok) {
             return fail(tapRes.errorCode.orEmpty().ifBlank { "PRE_SEND_TARGET_UNCONFIRMED" }, tapRes.detail, inputOk = true, preTargetOk = false, preTextOk = false)
@@ -1362,6 +1365,7 @@ internal object WeChatVerifiedSendOcr {
                 .sortedBy { it.bounds[3] }
             val baselineBottom = baselineGroups.lastOrNull()
             val baselineMatchCount = baselineGroups.count { VerifiedSendOcrPolicy.rightBubbleMatchesText(it.text, exactReply) }
+            verifyGuard()?.let { return it }
             val nowMs = System.currentTimeMillis()
             synchronized(sendStateLock) {
                 confirmedBubbleCredential = null

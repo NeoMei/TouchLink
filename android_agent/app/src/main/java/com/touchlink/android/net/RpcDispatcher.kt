@@ -3,6 +3,7 @@ package com.touchlink.android.net
 import android.content.Context
 import android.os.Build
 import com.touchlink.android.BuildConfig
+import com.touchlink.android.wechat.DispatchJournal
 import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.capture.ScreenCaptureManager
@@ -217,16 +218,18 @@ class RpcDispatcher(
             method == "action.batch" ||
             method == "action.read_list" ||
             method == "wechat.preparePrivateChat" ||
+            method == DispatchJournal.TEXT || method == DispatchJournal.ATTACHMENT ||
             method == "wechat.attachment" ||
             method == "wechat.verifiedSendReply" ||
             method == "wechat.esp32PinyinDraft" ||
             method == "wechat.esp32PinyinApproveSend" ||
             method == "wechat.esp32PinyinCancel"
-        val pickerBusy = method != "wechat.attachment" && com.touchlink.android.wechat.WeChatAttachmentSender.busy()
+        val pickerBusy = method != DispatchJournal.ATTACHMENT && method != "wechat.attachment" && com.touchlink.android.wechat.WeChatAttachmentSender.busy()
         if (isSerializedExec && (activeExecJob?.isActive == true || pickerBusy)) {
             AgentRuntime.log("RPC", "拒绝并发 $method：已有动作正在执行")
             if (reqId != null) {
-                if (method == "wechat.attachment" || method == "wechat.preparePrivateChat" || method == "wechat.verifiedSendReply" || method.startsWith("wechat.esp32Pinyin")) {
+                if (method == DispatchJournal.TEXT || method == DispatchJournal.ATTACHMENT ||
+                    method == "wechat.attachment" || method == "wechat.preparePrivateChat" || method == "wechat.verifiedSendReply" || method.startsWith("wechat.esp32Pinyin")) {
                     sendReply(rpcSuccess(reqId, JSONObject().put("ok", false).put("error_code", "BUSY")))
                 } else {
                     sendReply(rpcError(reqId, -32012, "BUSY: another action is already in flight"))
@@ -270,7 +273,7 @@ class RpcDispatcher(
                 "action.read_list",
                 "env.reset",
                 "wechat.preparePrivateChat",
-                "wechat.verifiedSendReply", "wechat.attachment",
+                "wechat.verifiedSendReply", "wechat.attachment", DispatchJournal.TEXT, DispatchJournal.ATTACHMENT,
                 "wechat.esp32PinyinDraft",
                 "wechat.esp32PinyinApproveSend",
                 "wechat.esp32PinyinCancel",
@@ -293,8 +296,9 @@ class RpcDispatcher(
                     "action.batch" -> handleBatch(params)
                     "action.read_list" -> handleReadList(params)
                     "env.reset" -> handleEnvReset(params)
+                    DispatchJournal.LOOKUP -> handleEsp32PinyinRpc(method, params)
                     "wechat.preparePrivateChat" -> handlePreparePrivateChat(params)
-                    "wechat.verifiedSendReply", "wechat.attachment",
+                    "wechat.verifiedSendReply", "wechat.attachment", DispatchJournal.TEXT, DispatchJournal.ATTACHMENT,
                     "wechat.esp32PinyinDraft",
                     "wechat.esp32PinyinApproveSend",
                     "wechat.esp32PinyinCancel",

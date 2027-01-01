@@ -15,7 +15,7 @@ import kotlin.math.abs
 
 /** Calls are serialized by RpcDispatcher. No chooser, cross-profile, clipboard or fixed-position sends. */
 internal object WeChatAttachmentSender {
-    private class State(val store: AttachmentStore, val owner: VerifiedContactSession, val notifications: Long) {
+    private class State(val store: AttachmentStore, val owner: VerifiedContactSession, val notifications: Long, val dispatch: JSONObject?) {
         var touched = SystemClock.elapsedRealtime()
         var ticket = ""
         var clicked = false
@@ -62,8 +62,9 @@ internal object WeChatAttachmentSender {
             ) return reject("ATTACHMENT_TARGET_UNVERIFIED")
             val job = active ?: run {
                 if (phase != "chunk" || p.optInt("offset", -1) != 0) return reject("TRANSFER_MISSING")
-                State(AttachmentStore(svc.applicationContext, id, p.getJSONObject("meta")), live, epoch.get()).also { active = it }
+                State(AttachmentStore(svc.applicationContext, id, p.getJSONObject("meta")), live, epoch.get(), p.optJSONObject("dispatch")).also { active = it }
             }
+            if (job.dispatch?.toString() != p.optJSONObject("dispatch")?.toString()) return reject("TRANSFER_MISMATCH")
             if (phase == "commit" && SystemClock.elapsedRealtime() - job.touched > 8_000) return reject("TICKET_EXPIRED")
             job.touched = SystemClock.elapsedRealtime()
             val picker = Picker(svc, gate, job)
@@ -176,6 +177,10 @@ internal object WeChatAttachmentSender {
             check(target.windowId == verifiedWindow())
             if (commit) {
                 check(job.window == target.windowId && engine.isAttachmentPicker(owner, target.windowId))
+                job.dispatch?.let {
+                    check(System.currentTimeMillis() < it.optLong("expiresMs") &&
+                        engine.attachmentContact()?.serverVerificationId == it.optString("contact"))
+                }
                 job.clicked = true
             }
             check(target.performAction(AccessibilityNodeInfo.ACTION_CLICK))

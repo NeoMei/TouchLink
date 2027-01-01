@@ -24,6 +24,7 @@ import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.touchlink.android.MainActivity
+import com.touchlink.android.wechat.DispatchJournal
 import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.capture.ScreenCaptureManager
 import com.touchlink.android.data.SettingsStore
@@ -3767,7 +3768,26 @@ class AgentForegroundService : Service() {
         }
     }
 
+    private val dispatchJournal by lazy { DispatchJournal(java.io.File(noBackupFilesDir, "dispatch")) }
+
     private suspend fun handleEsp32PinyinRpc(method: String, params: JSONObject): JSONObject {
+        if (method == DispatchJournal.LOOKUP) return dispatchJournal.lookup(params)
+        if (method == DispatchJournal.TEXT || method == DispatchJournal.ATTACHMENT) {
+            val attachment = method == DispatchJournal.ATTACHMENT
+            return dispatchJournal.handle(method, params, com.touchlink.android.BuildConfig.SB_DISPATCH, ready = {
+                val engine = WeChatIsolationController.engine
+                val live = if (attachment) engine.attachmentContact() else engine.getActiveVerifiedContact()
+                !AgentRuntime.devicePaused.value && AgentAccessibilityService.instance?.isDeviceInteractiveAndUnlocked() == true &&
+                    DispatchJournal.current(params, live)
+            }) {
+                runVerifiedRpc(if (attachment) "wechat.attachment" else "wechat.verifiedSendReply", params)
+            }
+        }
+        if (params.has("dispatch")) return JSONObject().put("ok", false).put("error_code", "INVALID_METHOD")
+        return runVerifiedRpc(method, params)
+    }
+
+    private suspend fun runVerifiedRpc(method: String, params: JSONObject): JSONObject {
         val svc = AgentAccessibilityService.instance
             ?: return JSONObject().put("ok", false).put("error_code", "A11Y_DISABLED")
         return when (method) {
@@ -3779,8 +3799,13 @@ class AgentForegroundService : Service() {
                         .put("text", params.optString("target_text", ""))
                         .put("expected_stable_contact_id", params.optString("expected_stable_contact_id", ""))
                         .put("require_verified_stable_contact", params.optBoolean("require_verified_stable_contact", true))
-                    val gd = WeChatIsolationController.engine.checkActionAllowed(actObj)
-                    if (!gd.allowed) {
+                    val engine = WeChatIsolationController.engine
+                    val gd = engine.checkActionAllowed(actObj)
+                    if (params.has("dispatch") && (!svc.isDeviceInteractiveAndUnlocked() ||
+                            !DispatchJournal.current(params, engine.getActiveVerifiedContact()))) {
+                        com.touchlink.android.exec.ExecResult(false, "ocr_verified",
+                            errorCode = "DISPATCH_STALE", detail = "出站授权或当前会话已变化")
+                    } else if (!gd.allowed) {
                         com.touchlink.android.exec.ExecResult(
                             false, "ocr_verified",
                             errorCode = gd.errorCode.ifBlank { "GUARD_BLOCKED" },
