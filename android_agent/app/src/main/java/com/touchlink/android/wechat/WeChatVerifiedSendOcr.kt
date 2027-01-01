@@ -1829,7 +1829,7 @@ internal object WeChatVerifiedSendOcr {
         return WeChatOcrChatNavigator.ReceiptReadback(name, box.toList(), text)
     }
 
-    private suspend fun recognizeRegion(
+    internal suspend fun recognizeRegion(
         bmp: Bitmap,
         x1: Int,
         y1: Int,

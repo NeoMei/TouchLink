@@ -61,16 +61,16 @@ internal object SocialTrial {
         if (!group && (prefs.contains(key) || now - p.after !in 0..86_400_000L ||
                 SystemClock.elapsedRealtime() < nextMoment)) return false
         return rpc.tryLocalTrial {
-            fun valid(): Boolean {
+            fun ownership(): Boolean {
                 val cur = WeChatIsolationController.getActiveManagedProfile()
                 return !AgentRuntime.devicePaused.value && AgentRuntime.remoteActive.value &&
                     AgentRuntime.wsState.value == WsConnState.REGISTERED &&
                     AgentAccessibilityService.instance === svc && available() &&
                     !rpc.isBusy() && p.bound(cur) && !cur.needsUnreadReconcile &&
                     !WeChatIsolationController.engine.hasPendingContactVerification() &&
-                    WeChatNotificationListenerService.connected.value && latest.get() === n
+                    WeChatNotificationListenerService.connected.value
             }
-            val run = Visit(svc, p, prefs, ::valid)
+            val run = Visit(svc, p, prefs, ::ownership) { latest.get() === n }
             try {
                 withTimeoutOrNull(32_000) {
                     if (group) {
@@ -95,14 +95,15 @@ internal object SocialTrial {
     private fun log(code: String) = AgentRuntime.log("SOCIAL_TEST", code)
 
     private class Visit(
-        val svc: AgentAccessibilityService, val p: TrialPolicy, val prefs: SharedPreferences, val valid: () -> Boolean,
+        val svc: AgentAccessibilityService, val p: TrialPolicy, val prefs: SharedPreferences,
+        val ownership: () -> Boolean, val fresh: () -> Boolean,
     ) {
         var stage = "home"
         private val nav = WeChatOcrChatNavigator
         private val engine = WeChatIsolationController.engine
 
-        private fun owned(id: Int): Boolean {
-            if (!valid() || nav.findSolePrimaryWeChatMeta(svc)?.first?.windowId != id) return false
+        private fun owned(id: Int, cleanup: Boolean = false): Boolean {
+            if (!ownership() || (!cleanup && !fresh()) || nav.findSolePrimaryWeChatMeta(svc)?.first?.windowId != id) return false
             val g = engine.checkScreenshotAllowed()
             val state = engine.snapshotUnreadEvidenceEngineState()
             return g.allowed && g.inAppAccountVerified && g.source == WeChatWindowSource.PRIMARY_VERIFIED &&
@@ -110,11 +111,42 @@ internal object SocialTrial {
                 !state.inAppAccountSwitched && !state.cloneOrChooserActive
         }
 
-        private suspend fun frame(id: Int? = null): WindowOcrFrame {
-            check(valid())
-            val f = checkNotNull(nav.captureSilentPrimaryWindowOcr(svc))
-            check((id == null || f.windowId == id) && owned(f.windowId))
+        private suspend fun frame(id: Int? = null, cleanup: Boolean = false): WindowOcrFrame {
+            check(ownership() && (cleanup || fresh()))
+            val f = nav.captureSilentPrimaryWindowOcr(svc)
+            if (f == null || (id != null && id != f.windowId) || !owned(f.windowId, cleanup)) {
+                log("capture_" + when {
+                    f == null -> "missing"
+                    id != null && f.windowId != id -> "changed"
+                    else -> "lost"
+                })
+                error("window not stable")
+            }
             return f
+        }
+
+        // Require an exact full title including member count. Some full screen
+        // OCR passes merge the title with the unread badge. Re-read the center
+        // strip of the same verified window independently at two resolutions.
+        private suspend fun groupFrame(id: Int? = null, cleanup: Boolean = false): WindowOcrFrame {
+            val f = frame(id, cleanup)
+            if (p.isGroup(f.blocks)) return f
+            val header = svc.withSingleWeChatWindowBitmap(f.windowId,
+                beforeShotCheck = { owned(f.windowId, cleanup) }) { bitmap ->
+                for (scale in 1..2) {
+                    val lines = WeChatVerifiedSendOcr.recognizeRegion(bitmap, bitmap.width / 5,
+                        bitmap.height * 45 / 1000, bitmap.width * 4 / 5, bitmap.height * 109 / 1000, scale)
+                    if (p.isGroup(lines)) return@withSingleWeChatWindowBitmap lines
+                }
+                emptyList()
+            }.orEmpty()
+            if (header.isEmpty()) {
+                val center = f.blocks.filter { it.cy in 45..106 && it.cx in 250..750 }
+                log("title_missing count=" + center.size + " width=" + center.sumOf { it.label.length })
+                return f
+            }
+            check(owned(f.windowId, cleanup))
+            return f.copy(blocks = f.blocks.filterNot { it.cy in 45..106 && it.cx in 250..750 } + header)
         }
 
         private suspend fun tap(f: WindowOcrFrame, x: Int, y: Int, transition: Boolean = false) {
@@ -148,12 +180,13 @@ internal object SocialTrial {
             check(abs(row.cy - again.cy) < 5)
             tap(second, again.cx, again.cy, true)
             stage = "group_title"
-            val a = frame()
+            val a = groupFrame()
             check(p.isGroup(a.blocks))
-            val b = frame(a.windowId)
+            val b = groupFrame(a.windowId)
             check(p.isGroup(b.blocks))
             val incoming = b.blocks.count { it.provenBubbleSide == 1 }
-            log("group_read lines=$incoming")
+            val authors = b.blocks.count { it.label == p.author.compactText() && it.boundsNorm[0] in 125..225 }
+            log("group_read lines=$incoming labels=$authors")
             if (n == null || !n.mention || !p.matches(a.blocks, n) || !p.matches(b.blocks, n)) {
                 if (n?.mention == true) log("notice_mismatch")
                 back(b.windowId)
@@ -168,19 +201,19 @@ internal object SocialTrial {
             check(input.first in 200..600 && input.second in 886..972)
             tap(b, input.first, input.second)
             val text = "收到，群聊测试成功"
-            editAndSend(b.windowId, text, { p.matches(it.blocks, n) }, {
+            editAndSend(b.windowId, text, true, { p.matches(it.blocks, n) }, {
                 System.currentTimeMillis() - n.posted in 0..90_000L &&
                     n.posted > prefs.getLong("through", 0L) &&
                     prefs.edit().putLong("through", n.posted).putString("last", n.fingerprint).commit()
             })
-            val end = frame(b.windowId)
+            val end = groupFrame(b.windowId)
             check(p.isGroup(end.blocks))
             log(if (end.blocks.any { it.provenBubbleSide == 2 && it.label == text }) "group_visible" else "group_unknown")
             if (svc.inspectImeVisibleForReconcile() && owned(end.windowId)) {
                 svc.performGlobalNamedAction("back")
                 delay(620)
             }
-            if (p.isGroup(frame(b.windowId).blocks)) back(b.windowId)
+            if (p.isGroup(groupFrame(b.windowId).blocks)) back(b.windowId)
         }
 
         private fun timeline(f: WindowOcrFrame): Boolean = f.activity in setOf(
@@ -188,18 +221,24 @@ internal object SocialTrial {
         )
 
         private fun discover(lines: Lines) = lines.count { it.label == "发现" && it.cy in 45..110 &&
-            it.cx in 400..600 } == 1 && lines.any { it.label in listOf("扫一扫", "视频号") && it.cy in 168..780 }
+            it.cx in 400..600 } == 1 && lines.any { it.label in listOf("扫一扫", "视频号", "小程序", "看一看", "直播") && it.cy in 168..825 }
 
         suspend fun moments(home: WindowOcrFrame, key: String) {
             stage = "discover"
             val tab = home.blocks.single { it.label == "发现" && it.cy in 899..992 && it.cx in 540..680 }
             tap(home, tab.cx, tab.cy)
             val menu = frame()
+            stage = "discover_header"
+            if (!discover(menu.blocks)) log("discover_labels tab=" +
+                menu.blocks.count { it.label == "发现" } + " tools=" +
+                menu.blocks.count { it.label in listOf("扫一扫","视频号","小程序","看一看","直播") })
             check(discover(menu.blocks))
+            stage = "discover_entry"
             val entry = menu.blocks.single { it.label == "朋友圈" && it.boundsNorm[0] in 95..221 && it.cy in 113..250 }
             stage = "timeline"
             tap(menu, entry.cx, entry.cy, true)
             val a = frame()
+            stage = "timeline_activity"
             check(timeline(a))
             val stamp = p.moment(a.blocks, System.currentTimeMillis())
             val times = a.blocks.count { it.label.endsWith("前") && it.boundsNorm[0] in 145..218 }
@@ -219,7 +258,7 @@ internal object SocialTrial {
                 stage = "comment"
                 tap(c, comment.cx, comment.cy)
                 val text = "收到，朋友圈测试成功"
-                editAndSend(b.windowId, text, { timeline(it) && p.moment(it.blocks, System.currentTimeMillis()) != null }, {
+                editAndSend(b.windowId, text, false, { timeline(it) && p.moment(it.blocks, System.currentTimeMillis()) != null }, {
                     !prefs.contains(key) && prefs.edit().putLong(key, System.currentTimeMillis()).commit()
                 })
                 val result = frame(b.windowId)
@@ -248,20 +287,23 @@ internal object SocialTrial {
             } == true
 
         private suspend fun editAndSend(
-            id: Int, text: String, target: (WindowOcrFrame) -> Boolean, reserve: () -> Boolean,
+            id: Int, text: String, group: Boolean, target: (WindowOcrFrame) -> Boolean, reserve: () -> Boolean,
         ) {
+            suspend fun editorFrame() = if (group) groupFrame(id) else frame(id)
             stage = "focus"
-            check(target(frame(id)) && svc.focusedInputExactlyMatches("") && owned(id))
-            val edit = svc.commitTextToFocusedInput(text, requireEmpty = true, stillOwned = { owned(id) })
-            stage = "input"
-            check(edit.optBoolean("verifiedBySurrounding"))
+            check(target(editorFrame()) && svc.focusedInputExactlyMatches("") && owned(id))
             var attempted = false
+            var inserted = false
             try {
+                stage = "input"
+                val edit = svc.commitTextToFocusedInput(text, requireEmpty = true, stillOwned = { owned(id) })
+                inserted = edit.optBoolean("commitInvoked")
+                check(edit.optBoolean("verifiedBySurrounding"))
                 stage = "button"
-                val a = frame(id)
+                val a = editorFrame()
                 check(target(a))
                 val first = checkNotNull(p.send(a.blocks, text))
-                val b = frame(id)
+                val b = editorFrame()
                 check(target(b))
                 val button = checkNotNull(p.send(b.blocks, text))
                 check(abs(button.cx - first.cx) < 4 && abs(button.cy - first.cy) < 4)
@@ -280,8 +322,15 @@ internal object SocialTrial {
                 tap(b, button.cx, button.cy)
                 log("tap_dispatched")
             } finally {
-                if (!attempted && owned(id) && target(frame(id))) {
-                    svc.clearFocusedInputAndVerify(text) { owned(id) }
+                // A newer notification invalidates dispatch, not the editor we
+                // already wrote. Only clear our exact text on the same verified target.
+                if (inserted && !attempted && owned(id, cleanup = true)) {
+                    val stillTarget = if (group) p.isGroup(groupFrame(id, cleanup = true).blocks)
+                        else target(frame(id, cleanup = true))
+                    if (stillTarget) {
+                        val cleared = svc.clearFocusedInputAndVerify(text) { owned(id, cleanup = true) }
+                        log(if (cleared) "draft_removed" else "draft_unverified")
+                    }
                 }
             }
         }
