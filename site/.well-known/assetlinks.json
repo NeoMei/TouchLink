@@ -1,0 +1,14 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.touchlink.android",
+      "sha256_cert_fingerprints": [
+        "2B:62:5C:60:E3:67:8F:11:DA:B0:C5:EB:FC:D5:0F:9F:F6:64:33:41:1B:7D:E5:7D:F8:9A:06:7B:09:F5:C5:3A"
+      ]
+    }
+  }
+]

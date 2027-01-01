@@ -1,6 +1,9 @@
 package com.touchlink.android
 
 import android.Manifest
+import android.content.pm.PackageManager
+import android.bluetooth.BluetoothAdapter
+import android.widget.Toast
 import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
@@ -127,6 +130,7 @@ data class EspProvisionUiRequest(
     val ssid: String = "",
     val password: String = "",
     val autoScan: Boolean = false,
+    val target: String = "",
     val nonce: Int = 0,
 )
 
@@ -186,7 +190,6 @@ class MainActivity : ComponentActivity() {
     private fun handleScannedQrText(raw: String) {
         when (val parsed = parseProvisionQr(raw)) {
             is QrProvisionPayload.WifiCredentials -> {
-                AgentRuntime.log("QR", "已扫码识别 Wi-Fi: ${parsed.ssid}")
                 val cur = provisionReq.value
                 provisionReq.value = cur.copy(
                     open = true,
@@ -197,33 +200,58 @@ class MainActivity : ComponentActivity() {
                 )
             }
             is QrProvisionPayload.EspPairTarget -> {
-                AgentRuntime.log("QR", "已扫码识别硬件背面码: ${parsed.bleName} (${parsed.mac})，自动配对蓝牙并准备配网...")
-                AgentRuntime.ble(this).connectByMacOrName(parsed.mac, parsed.bleName)
-                val cur = provisionReq.value
-                provisionReq.value = cur.copy(open = true, autoScan = true, nonce = cur.nonce + 1)
+                beginSetup(parsed.mac)
             }
-            null -> {
-                AgentRuntime.log("QR", "未识别的二维码内容，支持灵指硬件背面二维码或标准 WIFI: 二维码")
-            }
+            null -> Toast.makeText(this, "请扫描灵指设备码或 Wi-Fi 分享码", Toast.LENGTH_LONG).show()
         }
+    }
+
+    private fun beginSetup(mac: String) {
+        val ble = AgentRuntime.ble(this)
+        if ((AgentRuntime.remoteActive.value || AgentRuntime.isRunning.value) && !ble.matchesAddress(mac)) {
+            Toast.makeText(this, "请先暂停远程托管和当前任务，再更换硬件", Toast.LENGTH_LONG).show()
+            return
+        }
+        provisionReq.value = EspProvisionUiRequest(open = true, target = mac, autoScan = true, nonce = provisionReq.value.nonce + 1)
+        requestBlePermissionsAndConnect()
     }
 
     private fun handleDeepLinkIntent(inIntent: Intent?) {
         val data = inIntent?.data ?: return
-        if (data.scheme.equals("touchlink", ignoreCase = true) && data.host.equals("setup", ignoreCase = true)) {
-            handleScannedQrText(data.toString())
+        val mac = com.touchlink.android.ui.parseSetupAddress(data.toString())
+        if (mac == null) {
+            Toast.makeText(this, "请在 App 内扫描硬件上的设备码", Toast.LENGTH_LONG).show()
+            return
         }
+        beginSetup(mac)
+    }
+
+    private val postNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    private val enableBluetooth = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (it.resultCode == RESULT_OK) connectRequestedHardware()
+        else Toast.makeText(this, "打开蓝牙后可继续连接", Toast.LENGTH_LONG).show()
+    }
+
+    private fun connectRequestedHardware() {
+        val ble = AgentRuntime.ble(this)
+        val mac = provisionReq.value.target
+        runCatching {
+            if (!ble.bluetoothEnabled()) {
+                enableBluetooth.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+            } else if (mac.isNotBlank()) {
+                ble.connectAddress(mac)
+            } else {
+                ble.connectOrScan()
+            }
+        }.onFailure { Toast.makeText(this, "请确认蓝牙权限与设备状态后重试", Toast.LENGTH_LONG).show() }
     }
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        val denied = results.filterValues { !it }.keys
-        if (denied.isEmpty()) {
-            AgentRuntime.ble(this).connectOrScan()
-        } else {
-            AgentRuntime.log("SYS", "缺少权限: ${denied.joinToString()}")
-        }
+    ) {
+        if (hasBlePermissions()) connectRequestedHardware()
+        else Toast.makeText(this, "请允许蓝牙权限后点「连接 ESP32」重试", Toast.LENGTH_LONG).show()
     }
 
     private val captureLauncher = registerForActivityResult(
@@ -249,7 +277,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleLaunchExtras(inIntent: Intent?) {
-        if (inIntent == null) return
+        if (inIntent == null || inIntent.data != null) return
         if (inIntent.getBooleanExtra("auto_start_remote", false) && !AgentRuntime.remoteActive.value) {
             val svc = Intent(this, AgentForegroundService::class.java).apply {
                 action = AgentForegroundService.ACTION_START_REMOTE
@@ -281,10 +309,17 @@ class MainActivity : ComponentActivity() {
         settingsStore = SettingsStore(this)
         WeChatIsolationController.syncSettings(settingsStore.load())
         firstStart = savedInstanceState == null
-        if (AgentRuntime.ble(this).state.value == BleConnState.DISCONNECTED) {
-            requestBlePermissionsAndConnect()
+        val previousMac = savedInstanceState?.getString("setup_mac").orEmpty()
+        if (previousMac.isNotBlank()) {
+            provisionReq.value = EspProvisionUiRequest(open = true, target = previousMac, autoScan = true)
+        } else if (firstStart && intent?.data != null) {
+            handleDeepLinkIntent(intent)
+        } else if (intent?.data == null && hasBlePermissions() &&
+            AgentRuntime.ble(this).state.value == BleConnState.DISCONNECTED &&
+            settingsStore.load().deviceToken.isNotBlank()
+        ) {
+            runCatching { AgentRuntime.ble(this).connectOrScan() }
         }
-        handleDeepLinkIntent(intent)
         handleLaunchExtras(intent)
 
         @Suppress("DEPRECATION")
@@ -306,7 +341,7 @@ class MainActivity : ComponentActivity() {
                         provisionReq.value = cur.copy(open = true, nonce = cur.nonce + 1)
                     },
                     onDismissProvision = {
-                        provisionReq.value = provisionReq.value.copy(open = false)
+                        provisionReq.value = EspProvisionUiRequest()
                     },
                     onRequestScanQr = { launchQrScanner() },
                     onOpenBuyHardware = { openBuyHardwarePage() },
@@ -314,6 +349,9 @@ class MainActivity : ComponentActivity() {
                     onRequestOverlay = { openOverlaySettings() },
                     onOpenA11ySettings = { openAccessibilitySettings() },
                     onToggleRemote = { enable ->
+                        if (enable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                        ) postNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
                         val act = if (enable) {
                             AgentForegroundService.ACTION_START_REMOTE
                         } else {
@@ -349,19 +387,19 @@ class MainActivity : ComponentActivity() {
         handleLaunchExtras(intent)
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("setup_mac", provisionReq.value.target)
+    }
+
+    private fun blePermissions() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+    } else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+
+    private fun hasBlePermissions() = blePermissions().all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+
     private fun requestBlePermissionsAndConnect() {
-        val perms = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                add(Manifest.permission.BLUETOOTH_SCAN)
-                add(Manifest.permission.BLUETOOTH_CONNECT)
-            } else {
-                add(Manifest.permission.ACCESS_FINE_LOCATION)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                add(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }.toTypedArray()
-        permLauncher.launch(perms)
+        if (hasBlePermissions()) connectRequestedHardware() else permLauncher.launch(blePermissions())
     }
 
     private fun openOverlaySettings() {
@@ -799,6 +837,16 @@ private fun MainScreen(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            if (selectedTab == 0 && !remoteActive && !isRunning) {
+                Button(
+                    onClick = onRequestScanQr,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.BrandMint),
+                ) {
+                    Text("扫码连接 ESP32 · 配置 Wi-Fi", fontWeight = FontWeight.SemiBold)
+                }
+            }
             if (personalJwtExpired) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -1943,7 +1991,13 @@ private fun MainScreen(
         }
     }
 
-    if (provReq.open) {
+    if (provReq.open && provReq.target.isNotEmpty()) {
+        androidx.compose.runtime.key(provReq.target) {
+            com.touchlink.android.ui.DeviceSetupDialog(
+                ble, provReq, onRequestConnect, onRequestScanQr, onDismissProvision,
+            )
+        }
+    } else if (provReq.open) {
         EspWifiProvisionDialog(
             ble = ble,
             initialSsid = provReq.ssid,
