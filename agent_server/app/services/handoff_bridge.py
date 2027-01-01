@@ -7,14 +7,14 @@ from typing import Annotated, Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import String, select
+from sqlalchemy import ForeignKey, String, select
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.config import settings
 from app.core.security import hash_secret
 from app.db.models import Base, WeChatCsCustomer, WeChatCsOperatorMessage, WeChatCsOutboundMessage
-from app.services.cutover import check_dispatch
-from app.services.dispatch import REF, VERSION, Scope, authorize, digest
+from app.services.cutover import auto_allowed, check_dispatch
+from app.services.dispatch import REF, VERSION, ClaimedPart, Scope, authorize, digest
 from app.services.superbots_events import lock_source, lock_stream
 from app.services.wechat_cs_channel import apply_customer_takeover_or_release, dispatch_held, is_simulated_device
 from app.services.wechat_operator_relay import get_operator_relay_config, send_operator_receipt
@@ -81,6 +81,44 @@ class HandoffReceipt(Base):
 
 def _device(scope: Scope):
     return hash_secret(scope.dev.id + ":" + scope.dev.token_hash)
+
+
+class ManagerControl(Base):
+    """Only a verified take under the enabled release can authorize a manager reply."""
+    __tablename__ = "superbots_manager_controls"
+    proof_ref: Mapped[str] = mapped_column(ForeignKey("superbots_handoff_receipts.proof"), primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+
+
+def _manager_identity(scope, customer, tenant, account, handoff, manager, epoch, execution):
+    cfg = get_operator_relay_config(scope.sub)
+    return digest([scope.grant.id, _device(scope), tenant, account, handoff, manager, epoch, execution,
+                   scope.sub.id, scope.sub.binding_version, customer.id, customer.stable_contact_id,
+                   customer.takeover_version, customer.assigned_owner, cfg["operator_id"],
+                   cfg["operator_wechat_id"], cfg["relay_binding_version"]])
+
+
+async def check_manager_reply(session, scope: Scope, cmd: ClaimedPart, customer):
+    # Both reserve and the post-queue guard already hold the subscription and
+    # customer locks and have checked the current B35 epoch, ACK and inbound.
+    m = cmd.manager
+    cfg = get_operator_relay_config(scope.sub)
+    if (not m or not settings.superbots_handoff_enabled or not settings.superbots_manager_replies
+            or not auto_allowed(scope.sub.id) or not customer.human_takeover
+            or not cfg["enabled"] or cfg["binding_state"] != "bound"
+            or not cfg["stable_contact_id_verified"] or cfg["identity_confidence"] != "verified_device"):
+        raise HTTPException(409, "MANAGER_UNAVAILABLE")
+    saved = await session.scalar(select(ManagerControl.fingerprint).join(
+        HandoffReceipt, HandoffReceipt.proof == ManagerControl.proof_ref,
+    ).where(
+        ManagerControl.proof_ref == m.proofRef, HandoffReceipt.kind == "steps",
+        HandoffReceipt.controller == "human", HandoffReceipt.grant_id == scope.grant.id,
+        HandoffReceipt.device_hash == _device(scope),
+    ).with_for_update())
+    if not saved or saved != _manager_identity(scope, customer, cmd.tenantId, cmd.accountId,
+                                              m.handoffId, m.managerId, cmd.delivery.epoch,
+                                              cmd.delivery.executionEpoch):
+        raise HTTPException(409, "MANAGER_CHANGED")
 
 
 def _notice_source(row):
@@ -206,6 +244,11 @@ async def apply(db, hub, token, cmd: Step | Notice):
         session.add(row)
         await session.flush()
         if isinstance(cmd, Step):
+            if (cmd.direction == "take" and settings.superbots_manager_replies
+                    and auto_allowed(scope.sub.id)):
+                session.add(ManagerControl(proof_ref=row.proof, fingerprint=_manager_identity(
+                    scope, customer, cmd.tenantId, cmd.accountId, cmd.handoffId,
+                    cmd.managerId, cmd.guard.epoch, cmd.executionEpoch)))
             return await _view(session, scope, row)
         source = _notice_source(row)
     # Commit the single attempt before invoking the existing verified operator-only
