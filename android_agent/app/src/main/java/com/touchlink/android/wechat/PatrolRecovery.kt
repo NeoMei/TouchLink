@@ -287,6 +287,32 @@ internal object PatrolRecovery {
         proof: String?,
     ): Boolean = diagnoseAnchoredManualSelfTail(parsed, blocks, preview, proof).isEmpty()
 
+    // Read-only proof for older OCR uncertainty. Never use this to enqueue an
+    // inbound event. The server binds the ordered digests to the reconciliation epoch.
+    fun confirmedInboundSequence(
+        parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen, blocks: List<OcrLineBlock>, proof: String?,
+    ): Boolean {
+        if (proof.isNullOrBlank() || !parsed.ok || parsed.isGroupDetected || parsed.hasUncertainInboundBoundary ||
+            blocks.isEmpty() || WeChatChatBackfillVerifier.hasNotAtBottomOcrEvidence(blocks)
+        ) return false
+        val rows = parsed.items.filterNot { it.isSystemNotice }.takeLast(3)
+        if (rows.size != 3 || rows.any {
+                it.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND || it.msgType != "text" ||
+                    it.text.isBlank() || !it.hasBubbleContainerProof || it.bounds.size != 4
+            } || rows.zipWithNext().any { (a, b) -> a.bounds[3] >= b.bounds[1] } ||
+            rows.map { it.text.trim() }.distinct().size != 3 ||
+            !rows.last().hasCorroboratedConfidence || rows.last().bounds[3] !in 770..895
+        ) return false
+        val bottom = rows.last().bounds[3]
+        if (blocks.any { b ->
+                val m = b.historyMediaBoundaryObservation
+                b.boundsNorm.size != 4 || b.boundsNorm[1] in (bottom + 1)..895 ||
+                    (m != null && (m.status != HistoryMediaBoundaryStatus.NONE || m.hasUnexplainedContentBelowMedia))
+            }) return false
+        val ordered = rows.joinToString("") { VerifiedOperatorCommand.digest(it.text.trim()) }
+        return VerifiedOperatorCommand.digest(ordered) == proof
+    }
+
     fun reliableTail(
         parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
         blocks: List<OcrLineBlock>,
