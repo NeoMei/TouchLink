@@ -1186,7 +1186,22 @@ internal object WeChatOcrChatNavigator {
         return PrimaryScreenKind.SubPage(frame)
     }
 
-    // Read-only reconciliation after uniqueSearchResult verified the stable ID and display name.
+    internal fun preparationProof(
+        profile: WeChatManagedProfileState, req: PreparePrivateChatRequest, verificationId: String,
+    ): String? {
+        if (!profile.active || profile.needsUnreadReconcile || profile.cloneSlot != "primary" ||
+            profile.subscriptionId != req.subscriptionId || profile.bindingVersion != req.bindingVersion ||
+            profile.wechatId != req.verifiedWechatId || req.role != ContactVerificationRole.CUSTOMER ||
+            verificationId.isBlank() || req.stableContactId.isBlank()) return null
+        val seed = profile.permanentVerifiedContacts.singleOrNull {
+            it.displayName == req.displayName || it.stableContactId == req.stableContactId
+        } ?: return null
+        if (seed.contactVerificationId != verificationId || seed.stableContactId != req.stableContactId ||
+            seed.displayName != req.displayName || seed.liveRole != "customer") return null
+        return profile.knownContactTailDigests[seed.stableContactId]
+    }
+
+    // Only after uniqueSearchResult verified the stable ID and display name.
     // Require two matching headers, a corroborated settled read and the exact server LIVE proof.
     internal fun confirmedSearchArrival(
         first: WindowOcrFrame, second: WindowOcrFrame, name: String, proof: String?,
@@ -1224,7 +1239,7 @@ internal object WeChatOcrChatNavigator {
         svc: AgentAccessibilityService,
         targetDisplayName: String,
         targetStableContactId: String,
-        reconcileLiveProof: String? = null,
+        expectedLiveDigest: String? = null,
         checkStop: suspend () -> String? = { null },
     ): NavigationOutcome {
         val cleanName = targetDisplayName.trim()
@@ -1423,7 +1438,7 @@ internal object WeChatOcrChatNavigator {
                 findSolePrimaryWeChatMeta(svc)?.first?.windowId == finalFrame.windowId
             ) {
                 val settled = captureSilentPrimaryWindowOcr(svc,
-                    ocrTimeoutMs = if (reconcileLiveProof != null) 12_000L else 5_500L)
+                    ocrTimeoutMs = if (expectedLiveDigest != null) 12_000L else 5_500L)
                 if (settled == null) AgentRuntime.log("AUTO_DUTY", "patrol_arrival err=RECHECK_UNAVAILABLE")
                 checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
                 if (settled != null && settled.windowId == finalFrame.windowId &&
@@ -1432,22 +1447,9 @@ internal object WeChatOcrChatNavigator {
                     val kind = classifyScreen(settled, expectedTitleHint = cleanName)
                     val strict = kind is PrimaryScreenKind.PrivateChat && trustedTitle(settled, kind.chatTitle, cleanName)
                     val live = !strict && kind !is PrimaryScreenKind.GroupChat &&
-                        confirmedSearchArrival(finalFrame, settled, cleanName, reconcileLiveProof)
-                    if (!strict && reconcileLiveProof != null) {
+                        confirmedSearchArrival(finalFrame, settled, cleanName, expectedLiveDigest)
+                    if (!strict && expectedLiveDigest != null) {
                         AgentRuntime.log("AUTO_DUTY", "patrol_arrival private=${kind is PrimaryScreenKind.PrivateChat} live=$live")
-                        if (!live) for (sample in listOf(finalFrame,settled)) {
-                            val s = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(sample.blocks,cleanName)
-                            val head = sample.blocks.singleOrNull { b -> b.boundsNorm.size == 4 && b.centerY() in 48..104 &&
-                                (b.boundsNorm[0] + b.boundsNorm[2]) / 2 in 370..630 && b.text.isNotBlank() }
-                            val row = s.items.lastOrNull()
-                            val text = row?.text?.trim().orEmpty()
-                            val extras = sample.blocks.filter { it.boundsNorm.size == 4 && it.boundsNorm[3] >= 866 && it.boundsNorm[1] < 891 }
-                            AgentRuntime.log("AUTO_DUTY", "patrol_sample n=${head?.confidence} exact=${head?.text?.trim()==cleanName} " +
-                                "title=${s.observedHeaderTitle==cleanName} proof=${PatrolRecovery.confirmedLiveText(s,sample.blocks,text,reconcileLiveProof)} " +
-                                "end=${row?.bounds?.joinToString(",")} prev=${s.items.dropLast(1).lastOrNull()?.bounds?.joinToString(",")} " +
-                                "boxes=${extras.take(5).map{it.provenBubbleSide to it.bubbleId.isEmpty()}} " +
-                                "pill=${WeChatChatBackfillVerifier.hasNotAtBottomOcrEvidence(sample.blocks)}")
-                        }
                     }
                     if (strict || live) {
                         return NavigationOutcome(true, windowId = settled.windowId, frame = settled)

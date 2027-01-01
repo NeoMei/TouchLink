@@ -63,6 +63,26 @@ class WeChatOcrChatNavigatorTest {
     }
 
     @Test
+    fun sendPreparationOnlyUsesCurrentUniqueCustomerProof() {
+        val proof = VerifiedOperatorCommand.digest("新的来信")
+        val seed = ManagedPermanentContactSeed("v","id","客户","customer")
+        val req = PreparePrivateChatRequest("sub",2,"owner","id","客户",ContactVerificationRole.CUSTOMER)
+        val profile = WeChatManagedProfileState(active=true, subscriptionId="sub", bindingVersion=2,
+            cloneSlot="primary", wechatId="owner", permanentVerifiedContacts=listOf(seed),
+            knownContactTailDigests=mapOf("id" to proof))
+        fun check(p:WeChatManagedProfileState=profile,r:PreparePrivateChatRequest=req,v:String="v") =
+            WeChatOcrChatNavigator.preparationProof(p,r,v)
+        assertEquals(proof,check())
+        assertEquals(null,check(profile.copy(cloneSlot="clone")))
+        assertEquals(null,check(profile.copy(bindingVersion=3)))
+        assertEquals(null,check(profile.copy(wechatId="other")))
+        assertEquals(null,check(profile.copy(needsUnreadReconcile=true)))
+        assertEquals(null,check(profile.copy(permanentVerifiedContacts=listOf(seed,seed.copy(stableContactId="other")))))
+        assertEquals(null,check(r=req.copy(role=ContactVerificationRole.MANAGER)))
+        assertEquals(null,check(v="other"))
+    }
+
+    @Test
     fun liveProofRequiresMatchingChatAndWindowInBothCaptures() {
         val text = "这是刚刚到达的测试消息"
         val digest = VerifiedOperatorCommand.digest(text)
