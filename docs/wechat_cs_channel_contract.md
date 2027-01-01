@@ -287,4 +287,4 @@ SuperBots 持有素材。TouchLink 只接收本次发送所需的单件内容。
 
 在 agent_server 目录运行 `python -m pytest tests/test_unified_optimal_send.py`。已安装 SuperBots 依赖时，可运行 `PYTHONPATH=. python tests/check_superbots_attachments.py /path/to/SuperBots`。跨仓程序使用本地 HTTP、隔离数据库和模拟手机。
 
-真机仅使用两端受控账号，先关闭真实客户自动接待并确认设备独占。分别核对原图开关、PDF 与 Office 文件名和内容、视频播放、多图顺序、插入同名文件、客户中途改口、人工接管、断线、屏幕锁定和临时文件清理。发完后连续接收两条文字，确认无漏收、无自回复。未完成接收端验证前保持人工审核。
+真机仅使用两端受控账号，先关闭真实客户自动接待并确认设备独占。分别核对带 EXIF 旋转或镜像的竖拍照片、原图开关、PDF 与 Office 文件名和内容、视频播放、多图顺序、插入同名文件、客户中途改口、人工接管、断线、屏幕锁定和临时文件清理。发完后连续接收两条文字，确认无漏收、无自回复。未完成接收端验证前保持人工审核。

@@ -42,6 +42,13 @@ internal object AttachmentPolicy {
             (meta.windowId == ownerWindow || (picker && meta.osWindowUserMatchPrimary == true)) &&
             !WeChatInAppAccountDetector.hasCloneTitleMarker(meta.windowTitle)
 
+    fun previewSampleSize(width: Int, height: Int): Int {
+        require(width in 1..16384 && height in 1..16384)
+        var sampleSize = 1
+        while (maxOf(width, height) > 1024 * sampleSize) sampleSize *= 2
+        return sampleSize
+    }
+
     // Compare RGB samples, ignoring the border, compression noise and the centre video play button.
     fun matches(ref: IntArray, dst: IntArray): Boolean {
         if (ref.size != 256 || dst.size != ref.size) return false

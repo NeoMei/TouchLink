@@ -3,7 +3,7 @@ package com.touchlink.android.wechat
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Rect
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -58,14 +58,13 @@ internal class AttachmentStore(private val context: Context, val id: String, met
                 return requireNotNull(r.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 640, 640))
             } finally { r.release() }
         }
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.path, opts)
-        require(opts.outMimeType == mime && opts.outWidth in 1..16384 && opts.outHeight in 1..16384)
-        opts.inJustDecodeBounds = false
-        while (maxOf(opts.outWidth, opts.outHeight) / opts.inSampleSize.coerceAtLeast(1) > 1024) {
-            opts.inSampleSize = opts.inSampleSize.coerceAtLeast(1) * 2
+        // ImageDecoder applies the encoded EXIF rotation and mirror before returning the
+        // preview. The original file is still streamed byte-for-byte into MediaStore.
+        return ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
+            require(info.mimeType == mime && !info.isAnimated)
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE // required for getPixel()
+            decoder.setTargetSampleSize(AttachmentPolicy.previewSampleSize(info.size.width, info.size.height))
         }
-        return requireNotNull(BitmapFactory.decodeFile(file.path, opts))
     }
 
     fun publish() {

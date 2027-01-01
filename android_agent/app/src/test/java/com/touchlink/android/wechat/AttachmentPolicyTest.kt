@@ -46,6 +46,15 @@ class AttachmentPolicyTest {
         }
     }
 
+    @Test fun previewDecodeLimitIsIndependentOfPhotoOrientation() {
+        assertEquals(4, AttachmentPolicy.previewSampleSize(4032, 3024))
+        assertEquals(4, AttachmentPolicy.previewSampleSize(3024, 4032))
+        assertEquals(1, AttachmentPolicy.previewSampleSize(600, 1024))
+        assertEquals(2, AttachmentPolicy.previewSampleSize(1025, 600))
+        assertTrue(runCatching { AttachmentPolicy.previewSampleSize(0, 100) }.isFailure)
+        assertTrue(runCatching { AttachmentPolicy.previewSampleSize(100, 16385) }.isFailure)
+    }
+
     @Test fun rejectsBlankAndDifferentPreviews() {
         val pixels = IntArray(256) { it * 0x010101 }
         assertTrue(AttachmentPolicy.matches(pixels, pixels.copyOf()))
