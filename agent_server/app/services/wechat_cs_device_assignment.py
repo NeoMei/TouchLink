@@ -18,6 +18,7 @@ from app.db.models import (
     WeChatCsChannelGrant,
     WeChatCsCustomer,
     WeChatCsManagedDeviceAssignment,
+    WeChatCsInboundEvent,
     WeChatCsOperatorCommand,
     WeChatCsOutboundMessage,
     WeChatCsRelaySession,
@@ -510,6 +511,57 @@ async def disable_managed_device_assignment(
         return _serialize_assignment_status(sub=sub, row=row, elig=elig)
 
 
+async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscription,
+                                       customer_ids: list[str]) -> dict[str, str]:
+    """Read the terminal three observations, never skip over an intervening hint or import."""
+    from sqlalchemy import func
+    cust, ev = WeChatCsCustomer, WeChatCsInboundEvent
+    ranked = select(
+        ev.id, func.row_number().over(partition_by=ev.customer_id, order_by=ev.seq.desc()).label("pos")
+    ).where(
+        ev.subscription_id == sub.id,
+        ev.event_type.in_(("notification_hint", "unread_detected", "inbound_message")),
+    ).subquery()
+    records = await session.execute(
+        select(cust, ev).join_from(cust, ev, ev.customer_id == cust.id).join(ranked, ranked.c.id == ev.id)
+        .where(
+            ranked.c.pos <= 3, cust.subscription_id == sub.id, cust.user_id == sub.user_id,
+            cust.stable_contact_verified.is_(True), cust.stable_contact_binding_version == sub.binding_version,
+            cust.is_group.is_(False), cust.human_takeover.is_(False), cust.stable_contact_id.in_(customer_ids),
+            cust.last_inbound_at.is_not(None), cust.last_message_at == cust.last_inbound_at,
+        ).order_by(ev.seq.asc())
+    )
+    groups: dict[str, list[WeChatCsInboundEvent]] = {}
+    result = {}
+    for customer, event in records:
+        sid = customer.stable_contact_id
+        group = groups.setdefault(sid, [])
+        group.append(event)
+        if len(group) != 3 or event.seq != customer.last_inbound_seq or event.content_text != customer.last_incoming_text:
+            continue
+        texts = []
+        for row in group:
+            meta = row.meta_json or {}
+            if not (
+                row.event_type == "inbound_message" and row.direction == "inbound" and row.msg_type == "text"
+                and row.user_id == sub.user_id and row.customer_id == customer.id and not row.is_group
+                and row.device_id == sub.bound_device_id and row.wechat_clone_slot == sub.wechat_clone_slot == "primary"
+                and row.channel_type == "device_wechat" and row.binding_version == sub.binding_version
+                and not row.needs_read_confirm and row.content_text.strip() and isinstance(meta, dict)
+                and meta.get("role") == "customer" and meta.get("stable_contact_id") == sid
+                and meta.get("stable_contact_id_verified") is True
+                and meta.get("takeover_version") == customer.takeover_version
+                and meta.get("source_proof") == "media_projection_verified_live_chat"
+                and not meta.get("history_backfill") and not meta.get("is_history")
+            ):
+                break
+            texts.append(row.content_text.strip())
+        if len(texts) == 3 and len(set(texts)) == 3:
+            joined = "".join(hashlib.sha256(t.encode()).hexdigest() for t in texts)
+            result["inbound:" + sid] = hashlib.sha256(joined.encode()).hexdigest()
+    return result
+
+
 async def reconcile_tail_proofs(session: AsyncSession, sub: ServiceSubscription) -> dict[str, str]:
     """Bind terminal observations to the current device. Never return command text."""
     if not sub.needs_unread_reconcile:
@@ -522,6 +574,7 @@ async def reconcile_tail_proofs(session: AsyncSession, sub: ServiceSubscription)
     proofs: dict[str, str] = {}
     customer_ids = [c["stable_contact_id"] for c in contacts if c["live_role"] == "customer"]
     if customer_ids:
+        proofs.update(await _confirmed_inbound_sequences(session, sub, customer_ids))
         customer, sent = WeChatCsCustomer, WeChatCsOutboundMessage
         rows = await session.execute(
             select(customer.stable_contact_id, sent.reply_text)

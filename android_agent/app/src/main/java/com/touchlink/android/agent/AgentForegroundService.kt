@@ -5628,7 +5628,20 @@ class AgentForegroundService : Service() {
             val tail = visibleBubbles.lastOrNull()
             val matchesKnownTail = tail != null && tail.hasCorroboratedConfidence && serverTail.isNotEmpty() &&
                 PatrolRecovery.matchesServerTail(tail.text, serverTail, tailDigest) && !hasExplicitTrigger
-            if (newlyDeliveredCount > 0 || matchesKnownTail) markCustomerReconciledIfApplicable()
+            val inboundProof = profile.reconcileTailProofs["inbound:$sid"]
+            val confirmedSequence = matchesKnownTail && candidates.isEmpty() && !hasExplicitTrigger &&
+                !hasFreshNotif && sameRound() && PatrolRecovery.confirmedInboundSequence(
+                    parsedBubbles, frame.blocks, inboundProof,
+                )
+            if (newlyDeliveredCount > 0 || matchesKnownTail) {
+                markCustomerReconciledIfApplicable(wrappedReceipt = confirmedSequence)
+            }
+            if (autoEnteredForReconcile && managedReconcileTracker.hasUnresolvedVisitFor(sid)) {
+                AgentRuntime.log("AUTO_DUTY", "patrol_customer_pending tail=$matchesKnownTail " +
+                    "explicit=$hasExplicitTrigger sequence=${inboundProof != null} confirmed=$confirmedSequence " +
+                    "unc=${parsedBubbles.uncertainDetail} n=${visibleBubbles.size} " +
+                    "end=${tail?.bounds?.getOrNull(3)}")
+            }
             val needMoreReconcileVisits = managedReconcileTracker.isActive() &&
                 !managedReconcileTracker.isComplete(expectedReconcileIds)
             val shouldReturnForClean = PatrolRecovery.mayReturnHome(

@@ -381,3 +381,53 @@ async def test_terminal_evidence_is_bound_to_latest_round_reply_and_binding():
         )
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_inbound_tail_requires_current_uninterrupted_verified_round():
+    from app.db.models import WeChatCsInboundEvent
+    db = DatabaseManager("sqlite+aiosqlite:///:memory:")
+    await db.init_db()
+    try:
+        async with db.session_factory() as session:
+            sub = ServiceSubscription(
+                id="s", user_id="u", service_code="wechat_cs", status="active", channel_type="device_wechat",
+                bound_device_id="dev_rec", binding_version=2, wechat_id="neomei", wechat_clone_slot="primary",
+                needs_unread_reconcile=True, channel_config_json=_base_perm_config(),
+            )
+            now = datetime.now(timezone.utc)
+            texts = ["第一条客户消息", "第二条客户消息", "第三条客户消息"]
+            cust = WeChatCsCustomer(
+                subscription_id="s", user_id="u", id="c", customer_name="test", stable_contact_id="quukk2026",
+                stable_contact_binding_version=2, stable_contact_verified=True, last_message_at=now,
+                last_inbound_at=now, last_inbound_seq=3, takeover_version=7, last_incoming_text=texts[-1],
+            )
+            def event(seq, text):
+                return WeChatCsInboundEvent(
+                    subscription_id="s", user_id="u", customer_id="c", device_id="dev_rec", seq=seq,
+                    binding_version=2, event_type="inbound_message", content_text=text, meta_json={
+                        "role": "customer", "takeover_version": 7, "stable_contact_id": "quukk2026",
+                        "stable_contact_id_verified": True, "source_proof": "media_projection_verified_live_chat",
+                    })
+            events = [event(i+1, text) for i, text in enumerate(texts)]
+            session.add_all([User(id="u", username="test"), Device(id="dev_rec", owner_user_id="u", token_hash="test"),
+                             sub, cust, *events])
+            await session.commit()
+            proof = await reconcile_tail_proofs(session, sub)
+            expected = hashlib.sha256("".join(hashlib.sha256(x.encode()).hexdigest() for x in texts).encode()).hexdigest()
+            assert proof["inbound:quukk2026"] == expected
+            for obj, field, bad in [(events[1], "device_id", "foreign"), (cust, "takeover_version", 8),
+                                    (events[0], "meta_json", dict(events[0].meta_json, is_history=True)),
+                                    (cust, "human_takeover", True), (cust, "last_inbound_seq", 4)]:
+                before = getattr(obj, field)
+                setattr(obj, field, bad)
+                await session.flush()
+                assert "inbound:quukk2026" not in await reconcile_tail_proofs(session, sub)
+                setattr(obj, field, before)
+            hint = event(4, "hint")
+            hint.event_type = "notification_hint"
+            session.add(hint)
+            await session.flush()
+            assert "inbound:quukk2026" not in await reconcile_tail_proofs(session, sub)
+    finally:
+        await db.close()

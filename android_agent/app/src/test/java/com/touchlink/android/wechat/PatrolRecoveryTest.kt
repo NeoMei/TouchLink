@@ -4,6 +4,32 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PatrolRecoveryTest {
+    @Test fun verifiedInboundSequenceRequiresExactOrderAndNothingNewer() {
+        val items = listOf("第一条客户消息", "第二条客户消息", "第三条客户消息").mapIndexed { i, text ->
+            WeChatChatBackfillVerifier.ParsedChatItem(
+                text, WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND, "text", "",
+                intArrayOf(185, 540+i*130, 510, 565+i*130),
+                hasBubbleContainerProof = true, hasCorroboratedConfidence = i != 0,
+            )
+        }
+        val blocks = items.map { OcrLineBlock(it.text, it.bounds) }
+        val proof = VerifiedOperatorCommand.digest(items.joinToString("") { VerifiedOperatorCommand.digest(it.text) })
+        val frame = WeChatChatBackfillVerifier.ParsedPrivateChatScreen(
+            ok = true, items = items, hasLowConfidenceInbound = true,
+        )
+        fun check(f: WeChatChatBackfillVerifier.ParsedPrivateChatScreen = frame, b: List<OcrLineBlock> = blocks,
+                  p: String? = proof) = PatrolRecovery.confirmedInboundSequence(f, b, p)
+        assertTrue(check())
+        assertFalse(check(p = null))
+        assertFalse(check(p = proof.reversed()))
+        assertFalse(check(frame.copy(isGroupDetected = true)))
+        assertFalse(check(frame.copy(hasUncertainInboundBoundary = true)))
+        assertFalse(check(frame.copy(items = items.reversed())))
+        assertFalse(check(frame.copy(items = items.drop(1))))
+        assertFalse(check(frame.copy(items = items.dropLast(1)+items.last().copy(hasCorroboratedConfidence=false))))
+        assertFalse(check(b = blocks+OcrLineBlock("新消息", intArrayOf(200,840,540,860))))
+    }
+
     @Test fun fallbackRequiresIdleVerifiedSurfaceAndDoesNotRefreshOldNotifications() {
         fun allowed(pkgs: List<String>, age: Long = 61_000L, bound: Boolean = true) =
             PatrolRecovery.canStartIdleScan(pkgs, "own", "home", age, bound)
