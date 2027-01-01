@@ -3,6 +3,7 @@ package com.touchlink.android.wechat
 import android.content.pm.ApplicationInfo
 import android.os.Process
 import android.os.SystemClock
+import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.touchlink.android.a11y.AgentAccessibilityService
@@ -19,7 +20,9 @@ internal object PrimaryWeChatLaunch {
     // Inspect the actual focused application here instead of treating an empty list as idle.
     private fun foreground(svc: AgentAccessibilityService): AccessibilityNodeInfo? {
         val windows = svc.windows
-        if (windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }) return null
+        if (windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } &&
+            svc.inspectImeVisibleForReconcile()
+        ) return null
         val win = windows.singleOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION } ?: return null
         if (!win.isActive || !win.isFocused || win.id <= 0) return null
         return win.root?.takeIf { it.windowId == win.id }
@@ -56,19 +59,30 @@ internal object PrimaryWeChatLaunch {
         return Choice(root.windowId, title, labels) to rows.first()
     }
 
+    // Click and text events are delivered even when touch exploration is off.
+    // Only observe the event type. Do not read or retain the input.
+    internal fun interruptsSelection(eventType: Int) = when (eventType) {
+        AccessibilityEvent.TYPE_VIEW_CLICKED, AccessibilityEvent.TYPE_VIEW_LONG_CLICKED,
+        AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED, AccessibilityEvent.TYPE_TOUCH_INTERACTION_START -> true
+        else -> false
+    }
+
     suspend fun open(
         svc: AgentAccessibilityService, home: String?, stillCurrent: () -> Boolean,
         notification: (() -> Boolean)? = null,
     ): Result {
-        val touch = svc.touchVersion
+        val input = svc.selectionInputVersion
+        var clicked = false
         val start = SystemClock.elapsedRealtime()
         fun elapsed() = SystemClock.elapsedRealtime() - start
-        fun allowed() = svc === AgentAccessibilityService.instance && svc.touchVersion == touch &&
+        // Our own ACTION_CLICK can also emit VIEW_CLICKED. After the single click
+        // we only observe the destination. There is no second selection attempt.
+        fun allowed() = svc === AgentAccessibilityService.instance && (clicked || svc.selectionInputVersion == input) &&
             svc.isDeviceInteractiveAndUnlocked() && stillCurrent() && elapsed() in 0L..TIMEOUT_MS
         if (Process.myUid() / 100_000 != 0 || !allowed()) return Result.BLOCKED
         val origin = foreground(svc) ?: return Result.DEFERRED
         val packages = listOf(origin.packageName?.toString().orEmpty())
-        if (!PatrolRecovery.idleForeground(packages, svc.packageName, home)) return Result.DEFERRED
+        if (!PatrolRecovery.idleForeground(packages, svc.packageName, home) || !allowed()) return Result.DEFERRED
         var launched = false
         val chat = PatrolRecovery.openFromIdle(
             packages, svc.packageName, home, notification != null,
@@ -78,7 +92,6 @@ internal object PrimaryWeChatLaunch {
         if (!chat && !launched) return Result.BLOCKED
 
         var prior: Choice? = null
-        var clicked = false
         var sawWeChat = false
         while (elapsed() < TIMEOUT_MS) {
             delay(150)

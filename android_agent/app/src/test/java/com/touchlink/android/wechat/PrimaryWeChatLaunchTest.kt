@@ -1,11 +1,20 @@
 package com.touchlink.android.wechat
 
+import android.view.accessibility.AccessibilityEvent
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PrimaryWeChatLaunchTest {
     private val pair = PrimaryWeChatLaunch.Choice(42, "选择打开的应用", listOf("微信", "另一账号"))
+
+    @Test fun clicksAndEditsInterruptEvenWithoutTouchExploration() {
+        assertTrue(PrimaryWeChatLaunch.interruptsSelection(AccessibilityEvent.TYPE_VIEW_CLICKED))
+        assertTrue(PrimaryWeChatLaunch.interruptsSelection(AccessibilityEvent.TYPE_VIEW_LONG_CLICKED))
+        assertTrue(PrimaryWeChatLaunch.interruptsSelection(AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED))
+        assertTrue(PrimaryWeChatLaunch.interruptsSelection(AccessibilityEvent.TYPE_TOUCH_INTERACTION_START))
+        assertFalse(PrimaryWeChatLaunch.interruptsSelection(AccessibilityEvent.TYPE_WINDOWS_CHANGED))
+    }
 
     @Test fun onlyAFreshSystemDialogWithTwoIdenticalObservationsMayBeSelected() {
         assertTrue(PrimaryWeChatLaunch.maySelect(pair, pair, 8, 500, true))
