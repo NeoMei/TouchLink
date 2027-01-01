@@ -1,6 +1,15 @@
 package com.touchlink.android.wechat
 
 import com.touchlink.android.a11y.UiNodeSummary
+import com.touchlink.android.capture.ScreenCaptureManager
+import com.touchlink.android.exec.A11yExecutor
+import com.touchlink.android.exec.BatchRunner
+import com.touchlink.android.exec.Esp32Executor
+import com.touchlink.android.exec.HybridActionRouter
+import com.touchlink.android.exec.IntentExecutor
+import com.touchlink.android.exec.ObservationCollector
+import com.touchlink.android.net.RpcDispatcher
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -99,6 +108,29 @@ class LoginVerificationTest {
         assertEquals(hash("proof:$challenge:$account"), check.read(input, challenge).digest)
         assertEquals("IDENTITY_CHANGED", check.read(me(window = 11), challenge).error)
         assertEquals("IDENTITY_CHANGED", check.read(me("wx_changed_017"), challenge).error)
+    }
+
+    @Test fun confirmedPromptBlocksPatrolAndRemoteActionsUntilOwnerCloses() = runBlocking {
+        val app = android.app.Application()
+        val capture = ScreenCaptureManager(app)
+        val router = HybridActionRouter(IntentExecutor(app), A11yExecutor(), Esp32Executor(app))
+        val observer = ObservationCollector(app, capture, null)
+        val dispatcher = RpcDispatcher(app, this, router, BatchRunner(router, observer), observer, capture) { _, _, _ -> }
+        val ticket = parse(command())!!
+        assertTrue(dispatcher.reserveLoginPrompt(ticket))
+        ticket.event("acknowledged")
+        ticket.event("returning")
+        ticket.event("confirmed", digest = ticket.read(me(), challenge).digest)
+        dispatcher.releaseLoginPrompt(Any())
+        assertTrue(dispatcher.isBusyOrRecentlyActive(5_500))
+        assertFalse(dispatcher.reserveLoginPrompt(Any()))
+        for (method in listOf("action.exec", "observe.snapshot", "env.reset", "wechat.preparePrivateChat")) {
+            var response: JSONObject? = null
+            dispatcher.dispatchAsync("rpc", method, JSONObject()) { response = it }
+            assertEquals(-32012, response!!.getJSONObject("error").getInt("code"))
+        }
+        dispatcher.releaseLoginPrompt(ticket)
+        assertFalse(dispatcher.isBusy())
     }
 
     @Test fun freshNonceAndOrderedEvidenceNeverSerializeAccount() {

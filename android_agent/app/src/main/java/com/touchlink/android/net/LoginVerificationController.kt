@@ -232,7 +232,7 @@ internal class LoginVerificationController(
                 open.visibility = View.GONE
                 confirm.visibility = View.GONE
                 deny.text = "结束核验（不改变已有绑定）"
-                dispatcher.releaseLoginPrompt(p)
+                // The proof still requires this Me tab. Only close() may resume RPCs and patrol.
             }
         }
         p.panel = panel
