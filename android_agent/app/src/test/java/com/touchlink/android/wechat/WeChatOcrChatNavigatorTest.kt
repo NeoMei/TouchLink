@@ -6,6 +6,28 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WeChatOcrChatNavigatorTest {
+    @Test fun recentMiniProgramDrawerIsNotAChatOrATabTarget() {
+        val nav = WeChatOcrChatNavigator
+        val drawer = frameOf(
+            blk("最近使用的小程序", 41, 211, 322, 237),
+            blk("微信", 450, 943, 539, 969),
+        ).copy(activity = "com.tencent.mm.ui.LauncherUI")
+        assertTrue(nav.isMiniProgramDrawer(drawer.blocks))
+        assertTrue(nav.classifyScreen(drawer) is WeChatOcrChatNavigator.PrimaryScreenKind.SubPage)
+        assertEquals(null, nav.homeUnreadTab(drawer.blocks))
+        val tabs = listOf(blk("微信", 92, 951, 159, 977), blk("通讯录", 325, 951, 418, 977),
+            blk("发现", 594, 951, 654, 977), blk("我", 856, 951, 891, 977))
+        val home = listOf(blk("微信(8)", 440, 65, 560, 92)) + tabs
+        assertFalse(nav.isMiniProgramDrawer(home + drawer.blocks.first()))
+        assertEquals(tabs.first(), nav.homeUnreadTab(home))
+        assertEquals(null, nav.homeUnreadTab(home + tabs.first()))
+        assertEquals(null, nav.homeUnreadTab(home.drop(2)))
+        assertEquals(null, nav.homeUnreadTab(home.drop(2) + tabs.first().copy(confidence = 0.25f)))
+        assertTrue(nav.classifyScreen(drawer.copy(blocks = drawer.blocks + home)) is
+            WeChatOcrChatNavigator.PrimaryScreenKind.SubPage)
+        assertEquals(null, nav.homeUnreadTab(drawer.blocks + home))
+    }
+
 
     private fun blk(text: String, left: Int, top: Int, right: Int, bottom: Int): OcrLineBlock {
         return OcrLineBlock(
