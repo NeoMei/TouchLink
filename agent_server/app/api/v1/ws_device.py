@@ -109,6 +109,11 @@ async def device_ws_endpoint(
             try:
                 if method == "device.register":
                     reg = DeviceRegisterParams.model_validate(params)
+                    session_obj.registered_readers = tuple(
+                        c for c in reg.capabilities if c.startswith("passive_")
+                        and reg.device_id == device_id and reg.device_type == "phone" and reg.android_api >= 29
+                    )
+                    session_obj.reception.pop("readers", None)
                     session_obj.login_registration_valid = (
                         reg.device_id == device_id and CAPABILITY in reg.capabilities and reg.android_api >= 29
                         and dev.pool_name.strip().lower() not in SHARED_POOL_NAMES | {"clean_hw"}
@@ -249,6 +254,7 @@ async def device_ws_endpoint(
                         session_obj.monitor_due = 0
                     session_obj.reception_mono = time.monotonic()
                     session_obj.reception = {
+                        "readers": tuple(c for c in hb.capabilities if c.startswith("passive_")),
                         "window_ocr": hb.wechat_window_ocr,
                         "listener_enabled": hb.wechat_listener_enabled,
                         "listener_connected": hb.wechat_listener_connected,
