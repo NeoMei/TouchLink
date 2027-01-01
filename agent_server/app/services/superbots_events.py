@@ -191,7 +191,7 @@ def _capture(ev: WeChatCsInboundEvent, source: Source, stream: EventStream) -> s
         if m.get("source_proof") == "dispatch_receipt" and m.get("operation_id"):
             return "echo"
     if not (ev.event_type == "inbound_message" and ev.direction == "inbound" and not ev.is_group
-            and ev.customer_id and ev.source_msg_id and ev.content_text.strip() and not ev.needs_read_confirm
+            and ev.customer_id and (ev.source_msg_id or ev.id) and ev.content_text.strip() and not ev.needs_read_confirm
             and m.get("real_device") is True and m.get("identity_confidence") == "verified_device"
             and m.get("stable_contact_id_verified") is True and isinstance(m.get("stable_contact_id"), str)
             and m["stable_contact_id"].strip() and m["stable_contact_id"] != source.grant.wechat_id
@@ -211,7 +211,8 @@ def _capture(ev: WeChatCsInboundEvent, source: Source, stream: EventStream) -> s
             and m.get("role") == "customer" and m.get("contact_verification_id")
             and isinstance(proof, str) and proof in LIVE_PROOF_TO_SOURCE_MODE
             and LIVE_PROOF_TO_SOURCE_MODE[proof] == mode):
-        if (m.get("history_backfill") is False and m.get("is_history") is False
+        # A local row ID can join old history, never authorize live reception.
+        if (ev.source_msg_id and m.get("history_backfill") is False and m.get("is_history") is False
                 and _as_utc(ev.occurred_at) >= _as_utc(stream.opened_at)):
             return "inbound"
         return "backfill"
@@ -229,10 +230,10 @@ _EVIDENCE_FIELDS = (
 )
 
 
-def _envelope(ev: WeChatCsInboundEvent, source: Source, stream: EventStream) -> dict:
+def _envelope(ev: WeChatCsInboundEvent, source: Source, stream: EventStream, *, placeholder=False) -> dict:
     identity = source.identity()
     identity.pop("deviceRef")
-    kind = _capture(ev, source, stream)
+    kind = "capabilities" if placeholder else _capture(ev, source, stream)
     m = ev.meta_json or {}
     # Bind both references to the exact row, position, recipient and evidence.
     # The page exposes no device numbers, customer names, summaries or body.
@@ -275,6 +276,11 @@ async def _page(session, source, stream, after: int, end: int, *, offer: bool = 
         item = _envelope(ev, source, stream)
         digest = _ref("offer", item)
         if ev.seq <= stream.offered_seq:
+            # Before originDigest, ID-less rows were offered as placeholders.
+            # Preserve that exact envelope without promoting it or skipping the hash check.
+            if not ev.source_msg_id and item["kind"] == "backfill" and offered.get(ev.seq) != digest:
+                item = _envelope(ev, source, stream, placeholder=True)
+                digest = _ref("offer", item)
             if offered.get(ev.seq) != digest:
                 break
         elif offer:
@@ -352,12 +358,15 @@ async def resolve(session, source, stream, seq: int, event_id: str, payload_ref:
     contact_digest = hashlib.sha256(
         f"{stream.id}:stable:{customer.stable_contact_id}".encode("utf-8")
     ).hexdigest()
+    origin_digest = hashlib.sha256(
+        f"{stream.id}:origin:{ev.source_msg_id or ev.id}".encode("utf-8")
+    ).hexdigest()
     data.update(
         readOnly=not live,
         payload={"text": ev.content_text, "messageType": ev.msg_type},
         proof={"type": m["source_proof"], "occurredAt": _as_utc(ev.occurred_at).isoformat(),
                "deviceRef": source.identity()["deviceRef"], "target": item["target"],
-               "contactDigest": contact_digest},
+               "contactDigest": contact_digest, "originDigest": origin_digest},
     )
     if item["kind"] in ("own", "echo"):
         if not settings.superbots_owner_events:
