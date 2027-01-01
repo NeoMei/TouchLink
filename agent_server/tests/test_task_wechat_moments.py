@@ -40,3 +40,17 @@ def test_moments_scope(patch):
     assert expected == {**result(), "publisherPostRef": "$native", "viewerPostRef": "$native"}
     with pytest.raises(HTTPException):
         rule.check(m, "nativeSubject", {**facts(), **patch})
+
+
+async def test_verify_original_before_reservation_and_commit():
+    cmd = SimpleNamespace(tenantId="team", accountId="app", subjectRef="nativeSubject",
+                          manual=SimpleNamespace(accountId="app", **manual()))
+    permit = SimpleNamespace(facts=facts())
+    plan = await rule.verify(None, None, None, cmd, permit, reserve=True)
+    assert plan.expected == {**result(), "publisherPostRef": "$native", "viewerPostRef": "$native"}
+    assert plan.occupancy == digest(["team", "app", rule.action, "nativeSubject"])
+    assert plan.legacy is None
+    assert plan == await rule.verify(None, None, None, cmd, permit, reserve=False)
+    permit.facts.update(exactScope=False)
+    with pytest.raises(HTTPException):
+        await rule.verify(None, None, None, cmd, permit, reserve=False)

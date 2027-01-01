@@ -1,9 +1,16 @@
 """B31 uses publication and audience capabilities independent of chat."""
 import re
+from typing import NamedTuple
 
 from fastapi import HTTPException
 
 from app.services.dispatch import digest
+
+
+class MomentsPlan(NamedTuple):
+    expected: dict
+    occupancy: str
+    legacy: None = None
 
 
 class WechatMoments:
@@ -30,6 +37,5 @@ class WechatMoments:
                     publishedAudienceDigest=scope, visibleAudienceDigest=scope)
 
     async def verify(self, session, hub, credential, cmd, permit, *, reserve):
-        from app.services.task_actions import Plan
         expected = self.check(cmd.manual, cmd.subjectRef, permit.facts)
-        return Plan(expected, digest([cmd.tenantId, cmd.accountId, self.action, cmd.subjectRef]))
+        return MomentsPlan(expected, digest([cmd.tenantId, cmd.accountId, self.action, cmd.subjectRef]))
