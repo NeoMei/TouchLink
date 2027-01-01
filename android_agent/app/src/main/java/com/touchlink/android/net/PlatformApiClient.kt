@@ -115,7 +115,10 @@ data class WeChatCsBindResult(
 /**
  * Unified HTTP client for TouchLink Server platform APIs + UniHub Native Device Auth & Top-Up APIs.
  */
-class PlatformApiClient(private val settingsProvider: () -> AgentSettings) {
+class PlatformApiClient(
+    private val installationKey: (() -> String)? = null,
+    private val settingsProvider: () -> AgentSettings,
+) {
     private val http = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
@@ -151,6 +154,9 @@ class PlatformApiClient(private val settingsProvider: () -> AgentSettings) {
                 }
             }.getOrDefault(JSONObject())
             if (!resp.isSuccessful) {
+                if (resp.code in 500..599 && url.endsWith("/api/v1/auth/phone-enrollment")) {
+                    throw java.io.IOException("暂时无法登记手机")
+                }
                 if (resp.code == 401 && !bearer.isNullOrBlank()) {
                     throw PlatformAuthExpiredException(resp.code)
                 }
@@ -547,17 +553,53 @@ class PlatformApiClient(private val settingsProvider: () -> AgentSettings) {
         return exchangeUniHubTokenWithServer(uhToken)
     }
 
+    private fun setupBase(): String {
+        val base = baseUrl()
+        check(base == "https://touchlink.quukk.com" || Regex("http://127[.]0[.]0[.]1:[0-9]+").matches(base)) {
+            "自建服务请使用原有的设备登录方式"
+        }
+        return base
+    }
+
+    suspend fun enrollPhone(): String {
+        val key = checkNotNull(installationKey).invoke()
+        val response = callJson(
+            url = setupBase() + "/api/v1/auth/phone-enrollment", method = "POST",
+            body = JSONObject().put("installation_key", key),
+        )
+        val id = response.optString("device_id")
+        check(Regex("tl-qr-[0-9a-f]{32}").matches(id) &&
+            response.optString("state") in setOf("pending_owner", "registered")) {
+            "未收到有效的手机登记回执"
+        }
+        return id
+    }
+
     suspend fun exchangeUniHubTokenWithServer(unihubAccessToken: String): AuthLoginResult {
         val cur = settingsProvider()
+        val fromSetup = cur.deviceId.startsWith("tl-qr-")
+        val base = if (fromSetup) setupBase() else baseUrl()
+        if (fromSetup && cur.deviceToken.isBlank()) {
+            // Refresh a receipt that might have expired while the phone was offline.
+            check(enrollPhone() == cur.deviceId) { "请在原手机上重新扫码" }
+        }
         val res = callJson(
-            url = "${baseUrl()}/api/v1/auth/unihub/device-exchange",
+            url = base + "/api/v1/auth/unihub/device-exchange",
             method = "POST",
             body = JSONObject()
                 .put("unihub_access_token", unihubAccessToken)
+                .apply { if (fromSetup) put("installation_key", checkNotNull(installationKey).invoke()) }
                 .put("device_id", cur.deviceId)
                 .put("model_name", "${Build.MANUFACTURER} ${Build.MODEL}")
                 .put("auto_provision_device", true),
         )
+        if (fromSetup) {
+            val device = res.optJSONObject("device")
+            check(device != null && device.optString("device_id") == cur.deviceId &&
+                device.optString("device_token").isNotBlank() && res.optString("access_token").isNotBlank()) {
+                "归属确认未完成，请重新登录"
+            }
+        }
         return parseAuthResult(res, unihubAccessToken)
     }
 

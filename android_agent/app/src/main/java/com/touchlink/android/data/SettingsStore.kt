@@ -12,6 +12,16 @@ import java.util.UUID
 class SettingsStore(context: Context) {
     private val prefs = context.getSharedPreferences("touchlink_prefs", Context.MODE_PRIVATE)
 
+    // Private to this installation. Never put the proof in a URL, device model or diagnostics.
+    @Synchronized
+    fun installationKey(): String {
+        val saved = prefs.getString("qr_installation_key", null)
+        if (saved != null) return saved
+        val key = (UUID.randomUUID().toString() + UUID.randomUUID().toString()).replace("-", "")
+        check(prefs.edit().putString("qr_installation_key", key).commit())
+        return key
+    }
+
     fun load(): AgentSettings {
         val runModeName = prefs.getString("run_mode", RunMode.REMOTE_SERVER.name)
         val runMode = runCatching { RunMode.valueOf(runModeName ?: "") }
