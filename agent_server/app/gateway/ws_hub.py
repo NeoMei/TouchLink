@@ -61,6 +61,7 @@ class DeviceSession:
     last_flushed_snapshot: tuple[Any, ...] = field(default_factory=tuple)
     pending_rpcs: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    registered_readers: tuple[str, ...] = ()
     login_registration_valid: bool = False
     dispatch_registration_valid: bool = False
     login_cancel_params: dict[str, Any] | None = None
