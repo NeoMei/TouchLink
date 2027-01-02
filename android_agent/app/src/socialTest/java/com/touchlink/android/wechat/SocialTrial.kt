@@ -39,7 +39,7 @@ internal object SocialTrial {
         val o = context.assets.open("social-test.json").bufferedReader().use { JSONObject(it.readText()) }
         return TrialPolicy(o.getString("binding"), o.getString("alias"), o.getString("group"),
             o.getInt("members"), o.getString("author"), o.getString("marker"), o.getLong("after"),
-            o.optLong("detailAt"), o.optString("detailSignature"))
+            o.optLong("detailAt"), o.optString("detailSignature"), o.optString("detailRaster"))
     }
 
     fun isDetail(activity: String) = activity == "com.tencent.mm.plugin.sns.ui.SnsCommentDetailUI"
@@ -78,7 +78,7 @@ internal object SocialTrial {
         val key = "moment-" + (p.author + "\n" + p.marker).trialDigest()
         if (!group && (prefs.contains(key) || now - p.after !in 0..86_400_000L ||
                 (!detail && (p.detailAt != 0L || SystemClock.elapsedRealtime() < nextMoment)))) return false
-        if (detail && !p.pinnedDetail(home.blocks, now)) {
+        if (detail && !p.detailCandidate(home.blocks, now)) {
             log("detail_not_matched labels=" + home.blocks.count { it.cy in 115..217 })
             return false
         }
@@ -242,7 +242,7 @@ internal object SocialTrial {
         }
 
         private suspend fun pinned(f: WindowOcrFrame, cleanup: Boolean = false): Boolean {
-            if (!isDetail(f.activity) || !p.pinnedDetail(f.blocks, System.currentTimeMillis())) return false
+            if (!isDetail(f.activity) || !p.detailCandidate(f.blocks, System.currentTimeMillis())) return false
             val matches = svc.withSingleWeChatWindowBitmap(f.windowId,
                 beforeShotCheck = { owned(f.windowId, cleanup) }) { bmp ->
                 val digest = java.security.MessageDigest.getInstance("SHA-256")
@@ -251,7 +251,20 @@ internal object SocialTrial {
                     val rgb = android.graphics.Color.red(v) + android.graphics.Color.green(v) + android.graphics.Color.blue(v)
                     digest.update((if (rgb < 550) 1 else 0).toByte())
                 }
-                digest.digest().joinToString("") { "%02x".format(it) } == p.detailSignature
+                if (digest.digest().joinToString("") { "%02x".format(it) } != p.detailSignature) {
+                    log("detail_signature_mismatch")
+                    return@withSingleWeChatWindowBitmap false
+                }
+                val raster = if (p.detailRaster.isNotEmpty()) {
+                    val top = bmp.height * 55 / 1000
+                    val rows = bmp.height * 410 / 1000 - top
+                    val pixels = IntArray(rows * bmp.width)
+                    bmp.getPixels(pixels, 0, bmp.width, 0, top, bmp.width, rows)
+                    p.rasterDigest(bmp.width, bmp.height, pixels)
+                } else null
+                p.pinnedDetail(f.blocks, System.currentTimeMillis(), raster).also {
+                    if (!it) log("detail_raster_mismatch")
+                }
             }
             return matches == true && owned(f.windowId, cleanup) && isDetail(svc.getObservedWeChatActivityForWindow(f.windowId))
         }
@@ -262,9 +275,11 @@ internal object SocialTrial {
             check(!prefs.contains(key) && !svc.inspectImeVisibleForReconcile() && pinned(first))
             val a = frame(id)
             check(pinned(a))
+            stage = "detail_editor"
             val box = checkNotNull(a.blocks.singleOrNull {
                 it.label.trimEnd('：', ':') == "发表评论" && it.boundsNorm[0] in 40..120 && it.cy in 895..975
             })
+            stage = "detail_send_label"
             check(a.blocks.count { it.label == "发送" && it.cx in 810..960 && abs(it.cy - box.cy) < 16 } == 1)
             log("detail_verified")
             tap(a, box.cx, box.cy)

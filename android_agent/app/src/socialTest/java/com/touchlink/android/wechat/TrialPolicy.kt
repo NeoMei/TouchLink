@@ -21,7 +21,7 @@ internal data class GroupNotice(
 internal data class TrialPolicy(
     val binding: String, val alias: String, val group: String, val members: Int,
     val author: String, val marker: String, val after: Long,
-    val detailAt: Long = 0L, val detailSignature: String = "",
+    val detailAt: Long = 0L, val detailSignature: String = "", val detailRaster: String = "",
 ) {
     init {
         require(binding.matches(Regex("[a-f0-9]{64}")) && members in 3..500 && after > 0)
@@ -30,20 +30,43 @@ internal data class TrialPolicy(
     }
     // The operator verifies the original post in WeChat first. A detail pin is
     // local to the build, to this calendar day and to this exact rendered post.
-    fun pinnedDetail(lines: Lines, now: Long): Boolean {
+    fun detailCandidate(lines: Lines, now: Long): Boolean {
         if (detailAt <= after || detailAt > now || now - after !in 0..86_400_000L ||
             !detailSignature.matches(Regex("[a-f0-9]{64}"))) return false
         val zone = java.time.ZoneId.systemDefault()
         val post = java.time.Instant.ofEpochMilli(detailAt).atZone(zone)
         if (post.toLocalDate() != java.time.Instant.ofEpochMilli(now).atZone(zone).toLocalDate()) return false
+        if (lines.any { it.cy in 220..405 && it.boundsNorm[0] < 850 && it.label.isNotEmpty() }) return false
+        if (detailRaster.isNotEmpty()) {
+            // Candidate only. Never treat OCR geometry as proof of identity.
+            return detailRaster.matches(Regex("[a-f0-9]{64}")) && lines.count { it.cy in 115..217 } >= 3
+        }
         val time = java.time.format.DateTimeFormatter.ofPattern("HH:mm", java.util.Locale.ROOT).format(post)
         fun one(s: String, left: IntRange, y: IntRange) = lines.count {
             it.boundsNorm[0] in left && it.cy in y && it.label.replace('：', ':') == s
         } == 1
         return one("详情", 410..495, 58..95) && one(author.compactText(), 140..190, 119..148) &&
-            one(marker.compactText(), 140..190, 150..179) && one(time, 140..190, 182..216) &&
-            lines.none { it.cy in 220..405 && it.boundsNorm[0] < 850 && it.label.isNotEmpty() }
+            one(marker.compactText(), 140..190, 150..179) && one(time, 140..190, 182..216)
     }
+
+    // A raster pin is a separate, exact local proof. It covers the entire strip,
+    // including the original avatar, timestamp, and empty comment area.
+    fun rasterDigest(width: Int, height: Int, argb: IntArray): String {
+        require(width > 0 && height > 0 && argb.size == width * (height * 410 / 1000 - height * 55 / 1000))
+        val md = MessageDigest.getInstance("SHA-256")
+        for (field in listOf("detail-v1", binding, author, marker, detailAt, detailSignature, width, height)) {
+            val bytes = field.toString().toByteArray()
+            md.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.size).array())
+            md.update(bytes)
+        }
+        val bytes = java.nio.ByteBuffer.allocate(argb.size * 4)
+        bytes.asIntBuffer().put(argb)
+        md.update(bytes.array())
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun pinnedDetail(lines: Lines, now: Long, observedRaster: String? = null): Boolean =
+        detailCandidate(lines, now) && (detailRaster.isEmpty() || observedRaster == detailRaster)
 
     private val mention = Regex("(?:^|[\\s\\p{Z}])[@＠]" + Regex.escape(alias) + "(?=$|[\\s\\p{Z}，。！？、,!?：:])")
     private val name = group.compactText()

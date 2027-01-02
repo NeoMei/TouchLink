@@ -105,6 +105,28 @@ class TrialPolicyTest {
         assertFalse(scope.copy(detailAt=stamp+60_000).pinnedDetail(good,checked))
     }
 
+    @Test fun detailRasterNeedsEveryPixelAndItsBoundScopeEvenWhenTextLooksRight() {
+        val stamp = java.time.LocalDateTime.of(2027, 1, 5, 9, 45)
+            .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val base = p.copy(after = stamp - 60_000, detailAt = stamp, detailSignature = "a".repeat(64))
+        val pixels = IntArray(2 * 355) { it }
+        val digest = base.rasterDigest(2, 1000, pixels)
+        val scope = base.copy(detailRaster = digest)
+        val lines = listOf(line("详情",450,79), line(scope.author,156,135),
+            line(scope.marker,156,165), line("09:45",153,199))
+        assertFalse(scope.pinnedDetail(lines, stamp))
+        assertTrue(scope.pinnedDetail(lines, stamp, digest))
+        assertTrue(scope.pinnedDetail(lines.dropLast(1) + line("09:4S",153,199), stamp, digest))
+        assertFalse(scope.pinnedDetail(lines + line("已有评论",180,310), stamp, digest))
+        assertFalse(scope.pinnedDetail(lines, stamp + 86_400_000, digest))
+        for (other in listOf(scope.copy(author="另一人"), scope.copy(marker="测试 4321"),
+                scope.copy(binding="b".repeat(64)), scope.copy(detailAt=stamp - 1))) {
+            assertFalse(other.pinnedDetail(lines, stamp, other.rasterDigest(2, 1000, pixels)))
+        }
+        pixels[0] = pixels[0] xor 1
+        assertFalse(scope.pinnedDetail(lines, stamp, scope.rasterDigest(2, 1000, pixels)))
+    }
+
     @Test fun firstDiscoverEntryMustBeAnExactAndUniqueLabel() {
         val label = line("朋友圈",137,139,width=131)
         assertSame(label, p.entry(listOf(label)))
