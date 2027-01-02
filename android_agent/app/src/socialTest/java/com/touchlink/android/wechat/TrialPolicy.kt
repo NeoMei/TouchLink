@@ -22,7 +22,7 @@ internal data class TrialPolicy(
     val binding: String, val alias: String, val group: String, val members: Int,
     val author: String, val marker: String, val after: Long,
     val detailAt: Long = 0L, val detailSignature: String = "", val detailRaster: String = "",
-    val emptyEditorRaster: String = "",
+    val emptyEditorRaster: String = "", val filledEditorRasters: Set<String> = emptySet(),
 ) {
     init {
         require(binding.matches(Regex("[a-f0-9]{64}")) && members in 3..500 && after > 0)
@@ -75,6 +75,51 @@ internal data class TrialPolicy(
     fun verifiedEmptyEditor(observed: String): Boolean =
         detailRaster.matches(Regex("[a-f0-9]{64}")) && emptyEditorRaster.matches(Regex("[a-f0-9]{64}")) &&
             observed == emptyEditorRaster
+
+    // Both the text and the whole button (including its glyphs) have to
+    // match one of the two checked cursor phases. No masked or ignored pixels.
+    fun filledDigest(width: Int, height: Int, argb: IntArray, text: String): String {
+        val rows = height * 608 / 1000 - height * 556 / 1000
+        require(width > 0 && height > 0 && argb.size == width * rows)
+        val md = MessageDigest.getInstance("SHA-256")
+        for (field in listOf("filled-editor-v1", binding, detailRaster, emptyEditorRaster, text, width, height)) {
+            val bytes = field.toString().toByteArray()
+            md.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.size).array())
+            md.update(bytes)
+        }
+        val bytes = java.nio.ByteBuffer.allocate(argb.size * 4)
+        bytes.asIntBuffer().put(argb)
+        md.update(bytes.array())
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun filledButton(width: Int, height: Int, pixels: IntArray, text: String): Pair<Int, Int>? {
+        if (detailRaster.isBlank() || emptyEditorRaster.isBlank() || filledEditorRasters.size !in 1..2 ||
+            filledDigest(width, height, pixels, text) !in filledEditorRasters) return null
+        val top = height * 556 / 1000
+        val rows = pixels.size / width
+        var x1 = width
+        var y1 = rows
+        var x2 = -1
+        var y2 = -1
+        var green = 0
+        for (y in 0 until rows) for (x in width * 4 / 5 until width) {
+            val c = pixels[y * width + x]
+            val g = (c ushr 8) and 255
+            if (g > 130 && g - ((c ushr 16) and 255) > 80) {
+                x1 = minOf(x1, x)
+                x2 = maxOf(x2, x)
+                y1 = minOf(y1, y)
+                y2 = maxOf(y2, y)
+                green++
+            }
+        }
+        if ((x2 - x1) * 1000 / width !in 110..180 || (y2 - y1) * 1000 / height !in 26..45 ||
+            green * 10 < (x2 + 1 - x1) * (y2 + 1 - y1) * 6) return null
+        val x = (x1 + x2) * 500 / width
+        val y = (y1 + y2 + 2 * top) * 500 / height
+        return if (x in 865..940 && y in 566..598) x to y else null
+    }
 
     private val mention = Regex("(?:^|[\\s\\p{Z}])[@＠]" + Regex.escape(alias) + "(?=$|[\\s\\p{Z}，。！？、,!?：:])")
     private val name = group.compactText()

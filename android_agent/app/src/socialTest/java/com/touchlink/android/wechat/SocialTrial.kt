@@ -40,7 +40,8 @@ internal object SocialTrial {
         return TrialPolicy(o.getString("binding"), o.getString("alias"), o.getString("group"),
             o.getInt("members"), o.getString("author"), o.getString("marker"), o.getLong("after"),
             o.optLong("detailAt"), o.optString("detailSignature"), o.optString("detailRaster"),
-            o.optString("emptyEditorRaster"))
+            o.optString("emptyEditorRaster"),
+            o.optString("filledEditorRasters").split(',').filter { it.isNotEmpty() }.toSet())
     }
 
     fun isDetail(activity: String) = activity == "com.tencent.mm.plugin.sns.ui.SnsCommentDetailUI"
@@ -242,30 +243,42 @@ internal object SocialTrial {
             if (p.isGroup(groupFrame(b.windowId).blocks)) back(b.windowId)
         }
 
+        private fun pinMatches(f: WindowOcrFrame, bmp: android.graphics.Bitmap): Boolean {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            for (y in 117 until 215 step 2) for (x in 20 until 850 step 2) {
+                val v = bmp.getPixel(x * bmp.width / 1000, y * bmp.height / 1000)
+                val rgb = android.graphics.Color.red(v) + android.graphics.Color.green(v) + android.graphics.Color.blue(v)
+                digest.update((if (rgb < 550) 1 else 0).toByte())
+            }
+            if (digest.digest().joinToString("") { "%02x".format(it) } != p.detailSignature) {
+                log("detail_signature_mismatch")
+                return false
+            }
+            val raster = if (p.detailRaster.isNotEmpty()) {
+                val top = bmp.height * 55 / 1000
+                val rows = bmp.height * 410 / 1000 - top
+                val pixels = IntArray(rows * bmp.width)
+                bmp.getPixels(pixels, 0, bmp.width, 0, top, bmp.width, rows)
+                p.rasterDigest(bmp.width, bmp.height, pixels)
+            } else null
+            return p.pinnedDetail(f.blocks, System.currentTimeMillis(), raster).also {
+                if (!it) log("detail_raster_mismatch")
+            }
+        }
+
+        private fun filledPoint(bmp: android.graphics.Bitmap, text: String): Pair<Int, Int>? {
+            val top = bmp.height * 556 / 1000
+            val rows = bmp.height * 608 / 1000 - top
+            val pixels = IntArray(rows * bmp.width)
+            bmp.getPixels(pixels, 0, bmp.width, 0, top, bmp.width, rows)
+            return p.filledButton(bmp.width, bmp.height, pixels, text)
+        }
+
         private suspend fun pinned(f: WindowOcrFrame, cleanup: Boolean = false): Boolean {
             if (!isDetail(f.activity) || !p.detailCandidate(f.blocks, System.currentTimeMillis())) return false
             val matches = svc.withSingleWeChatWindowBitmap(f.windowId,
                 beforeShotCheck = { owned(f.windowId, cleanup) }) { bmp ->
-                val digest = java.security.MessageDigest.getInstance("SHA-256")
-                for (y in 117 until 215 step 2) for (x in 20 until 850 step 2) {
-                    val v = bmp.getPixel(x * bmp.width / 1000, y * bmp.height / 1000)
-                    val rgb = android.graphics.Color.red(v) + android.graphics.Color.green(v) + android.graphics.Color.blue(v)
-                    digest.update((if (rgb < 550) 1 else 0).toByte())
-                }
-                if (digest.digest().joinToString("") { "%02x".format(it) } != p.detailSignature) {
-                    log("detail_signature_mismatch")
-                    return@withSingleWeChatWindowBitmap false
-                }
-                val raster = if (p.detailRaster.isNotEmpty()) {
-                    val top = bmp.height * 55 / 1000
-                    val rows = bmp.height * 410 / 1000 - top
-                    val pixels = IntArray(rows * bmp.width)
-                    bmp.getPixels(pixels, 0, bmp.width, 0, top, bmp.width, rows)
-                    p.rasterDigest(bmp.width, bmp.height, pixels)
-                } else null
-                p.pinnedDetail(f.blocks, System.currentTimeMillis(), raster).also {
-                    if (!it) log("detail_raster_mismatch")
-                }
+                pinMatches(f, bmp)
             }
             return matches == true && owned(f.windowId, cleanup) && isDetail(svc.getObservedWeChatActivityForWindow(f.windowId))
         }
@@ -426,29 +439,36 @@ internal object SocialTrial {
                 stage = "button"
                 val a = editorFrame()
                 check(target(a, false))
-                // The IME still has to read back the exact, unmodified string.
-                // Chinese and ASCII commas can be indistinguishable to the OCR.
-                fun buttonFor(f: WindowOcrFrame): OcrLineBlock? {
-                    if (!isDetail(f.activity)) return p.send(f.blocks, text)
-                    val lines = f.blocks.map { it.copy(text = it.text.replace(',', '，')) }
-                    return p.send(lines, text)
+                suspend fun buttonFor(f: WindowOcrFrame): Pair<Int, Int>? {
+                    if (!isDetail(f.activity) || p.filledEditorRasters.isEmpty()) {
+                        return p.send(f.blocks, text)?.let { it.cx to it.cy }
+                    }
+                    if (!svc.focusedInputExactlyMatches(text)) return null
+                    return svc.withSingleWeChatWindowBitmap(id, beforeShotCheck = { owned(id) }) { bmp ->
+                        if (pinMatches(f, bmp)) filledPoint(bmp, text) else null
+                    }
                 }
                 stage = "button_label"
                 val first = checkNotNull(buttonFor(a))
                 val b = editorFrame()
                 check(target(b, false))
-                val button = checkNotNull(buttonFor(b))
+                val (cx, cy) = checkNotNull(buttonFor(b))
                 stage = "button_color"
-                check(abs(button.cx - first.cx) < 4 && abs(button.cy - first.cy) < 4)
+                check(abs(cx - first.first) < 4 && abs(cy - first.second) < 4)
                 val green = svc.withSingleWeChatWindowBitmap(id, beforeShotCheck = { owned(id) }) { bmp ->
+                    // Prove target, exact filled editor and button on this same last frame.
+                    if (isDetail(b.activity) && (!pinMatches(b, bmp) ||
+                        (p.filledEditorRasters.isNotEmpty() && filledPoint(bmp, text) != (cx to cy)))) {
+                        return@withSingleWeChatWindowBitmap false
+                    }
                     (-52..52 step 4).count { dx ->
-                        val pixel = bmp.getPixel((button.cx + dx) * bmp.width / 1000, button.cy * bmp.height / 1000)
+                        val pixel = bmp.getPixel((cx + dx) * bmp.width / 1000, cy * bmp.height / 1000)
                         android.graphics.Color.green(pixel) > 130 &&
                             android.graphics.Color.green(pixel) - android.graphics.Color.red(pixel) > 80
                     } >= 9
                 }
                 check(green == true && svc.focusedInputExactlyMatches(text) && owned(id))
-                if (isDetail(b.activity)) check(pinned(b))
+                if (isDetail(b.activity)) check(isDetail(svc.getObservedWeChatActivityForWindow(id)))
                 stage = "reserve"
                 parent.ensureActive()
                 check(SystemClock.elapsedRealtime() - b.readAtElapsed in 0..5_500L && reserve())
@@ -456,7 +476,7 @@ internal object SocialTrial {
                 check(owned(id) && svc.focusedInputExactlyMatches(text) && owned(id))
                 stage = "dispatch_unknown"
                 attempted = true
-                check(svc.dispatchNormTap(button.cx, button.cy, durationMs = 72))
+                check(svc.dispatchNormTap(cx, cy, durationMs = 72))
                 log("tap_dispatched")
                 delay(760)
             } finally {

@@ -138,6 +138,23 @@ class TrialPolicyTest {
         assertFalse(scope.verifiedEmptyEditor(p.rasterDigest(2, 1000, pixels, editor = true)))
     }
 
+    @Test fun exactEditorRequiresTextPixelsAndGreenBoundsInEachCursorPhase() {
+        val a = IntArray(100 * 52)
+        for (y in 8..44) for (x in 83..97) a[y * 100 + x] = 0xff07c160.toInt()
+        val b = a.copyOf().also { it[48]++ }
+        val base = p.copy(detailRaster="a".repeat(64), emptyEditorRaster="b".repeat(64))
+        fun digest(data: IntArray) = base.filledDigest(100, 1000, data, "测试")
+        val scope = base.copy(filledEditorRasters = setOf(digest(a), digest(b)))
+        assertEquals(900 to 582, scope.filledButton(100, 1000, a, "测试"))
+        assertEquals(900 to 582, scope.filledButton(100, 1000, b, "测试"))
+        assertNull(scope.filledButton(100, 1000, a, "其他"))
+        assertNull(base.filledButton(100, 1000, a, "测试"))
+        a[50]++
+        assertNull(scope.filledButton(100, 1000, a, "测试"))
+        a.fill(0)
+        assertNull(base.copy(filledEditorRasters=setOf(digest(a))).filledButton(100, 1000, a, "测试"))
+    }
+
     @Test fun firstDiscoverEntryMustBeAnExactAndUniqueLabel() {
         val label = line("朋友圈",137,139,width=131)
         assertSame(label, p.entry(listOf(label)))
