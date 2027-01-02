@@ -815,14 +815,17 @@ async def test_synthetic_media_tail_proofs_bind_verified_card_bubbles_and_fail_c
             ])
             await session.commit()
 
+            def canon(s: str) -> str:
+                return s.replace("\n", "").replace("\r", "").replace("\t", "").replace(" ", "").translate(
+                    str.maketrans("，。！？：；（）【】、～〜", ",.!?:;()[],~~")
+                )
+
             def seq_digest(items: list[str]) -> str:
-                return hashlib.sha256("".join(hashlib.sha256(t.encode()).hexdigest() for t in items).encode()).hexdigest()
+                return hashlib.sha256("".join(hashlib.sha256(canon(t).encode()).hexdigest() for t in items).encode()).hexdigest()
 
             proofs = await reconcile_tail_proofs(session, sub)
             assert proofs["media_summary:quukk2026"] == hashlib.sha256(summary.encode()).hexdigest()
-            assert proofs["media_self:quukk2026"] == hashlib.sha256(
-                reply_txt.translate(str.maketrans("，？！～〜", ",?!~~")).encode()
-            ).hexdigest()
+            assert proofs["media_self:quukk2026"] == hashlib.sha256(canon(reply_txt).encode()).hexdigest()
             expected_seq = seq_digest(["视频卡片标题第一行测试", "视频卡片正文描述第二行测试内容", "w 测试博主"])
             assert proofs["media_seq:quukk2026:0"] == expected_seq
             assert "media_seq:quukk2026:1" not in proofs

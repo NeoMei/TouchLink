@@ -917,7 +917,9 @@ class PatrolRecoveryTest {
             hasBubbleContainerProof = false, hasCorroboratedConfidence = false,
         )
         fun seqDigest(vararg texts: String): String =
-            VerifiedOperatorCommand.digest(texts.joinToString("") { VerifiedOperatorCommand.digest(it.trim()) })
+            VerifiedOperatorCommand.digest(
+                texts.joinToString("") { VerifiedOperatorCommand.digest(PatrolRecovery.canonicalMediaText(it)) }
+            )
 
         val b1Variant = b1.copy(text = "视频卡片标题第一行测式")
         val seqProofs = setOf(
@@ -1009,7 +1011,41 @@ class PatrolRecoveryTest {
         val midAmb = avatar.copy(bounds = intArrayOf(200, 800, 420, 845))
         assertFalse(check(f = parsed.copy(items = listOf(selfItem, b1, b2, midAmb, b3))))
 
-        // Rejects missing/NONE media coverage, non-neutral bottom whitespace, unexplained pixels, missing input bar, lower media, or duplicate candidates.
+        // Whitespace and fullwidth/halfwidth punctuation OCR variance on self anchor or card lines matches canonically.
+        val spacedSelf = selfItem.copy(text = "您刚发来的消息已收到 ~ 稍后为您确认")
+        val spacedB3 = b3.copy(text = "w测试博主")
+        assertTrue(check(f = parsed.copy(items = listOf(spacedSelf, b1, b2, spacedB3))))
+
+        // Boxed card containers flush against pixel-measured input bar (mStat=NONE, neutral pixel gap verified, gap<=35, all boxed) pass,
+        // while any non-neutral gap, wide gap, missing input bar, or unboxed line rejects.
+        val flushB3 = b3.copy(bounds = intArrayOf(180, 845, 420, 890), hasBubbleContainerProof = true)
+        val flushItems = listOf(selfItem, b1, b2, flushB3)
+        val noneFlushMedia = HistoryMediaBoundaryObservation(
+            HistoryMediaBoundaryStatus.NONE, 0, 1080, 2376, intArrayOf(), intArrayOf(),
+            intArrayOf(), intArrayOf(), true, 16, intArrayOf(), intArrayOf(),
+            hasUnexplainedContentBelowMedia = false, hasInputBarStructure = true,
+            inputBarTopPx = (2376 * 910) / 1000, coveredSelfTopNorm = null,
+        )
+        val flushBlocks = flushItems.mapIndexed { idx, it ->
+            OcrLineBlock(it.text, it.bounds, historyMediaBoundaryObservation = if (idx == 0) noneFlushMedia else null)
+        }
+        assertTrue(check(f = parsed.copy(items = flushItems), bl = flushBlocks))
+        val nonNeutralFlush = noneFlushMedia.copy(hasNeutralBottomWhitespace = false)
+        assertFalse(check(
+            f = parsed.copy(items = flushItems),
+            bl = listOf(flushBlocks.first().copy(historyMediaBoundaryObservation = nonNeutralFlush)) + flushBlocks.drop(1),
+        ))
+        assertFalse(check(
+            f = parsed.copy(items = listOf(selfItem, b1, b2, flushB3.copy(hasBubbleContainerProof = false))),
+            bl = flushBlocks,
+        ))
+        val wideGapMedia = noneFlushMedia.copy(inputBarTopPx = (2376 * 960) / 1000)
+        assertFalse(check(
+            f = parsed.copy(items = flushItems),
+            bl = listOf(flushBlocks.first().copy(historyMediaBoundaryObservation = wideGapMedia)) + flushBlocks.drop(1),
+        ))
+
+        // Rejects missing/NONE non-flush media coverage, non-neutral bottom whitespace, unexplained pixels, missing input bar, lower media, or duplicate candidates.
         val noMediaBlocks = items.map { OcrLineBlock(it.text, it.bounds) }
         assertFalse(check(bl = noMediaBlocks))
         val noneMedia = cardMedia.copy(status = HistoryMediaBoundaryStatus.NONE)

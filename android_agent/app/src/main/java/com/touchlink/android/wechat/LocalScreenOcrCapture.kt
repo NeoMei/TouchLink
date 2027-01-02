@@ -5830,6 +5830,47 @@ object LocalScreenOcrCapture {
         }
 
         if (validCandidates.isEmpty()) {
+            val inputTopPx = bar.credibleInputTopPx ?: 0
+            var noneNeutralBottom = false
+            var noneBottomWsPx = 0
+            if (hasInputBarStructure && inputTopPx > 0 && !isCancelled()) {
+                val maxBubbleBottomNorm = blocks.filter { b ->
+                    b.boundsNorm.size == 4 && b.boundsNorm[1] >= 140 && b.boundsNorm[3] <= 895
+                }.maxOfOrNull { b ->
+                    val bb = b.bubbleBoundsNorm
+                    if (bb != null && bb.size == 4 && bb[3] in b.boundsNorm[3]..910) bb[3] else b.boundsNorm[3]
+                } ?: -1
+                if (maxBubbleBottomNorm in 700..910) {
+                    val gapStartPx = fromNormY(maxBubbleBottomNorm) + max(6, heightPx / 250)
+                    val gapEndPx = inputTopPx - max(3, heightPx / 600)
+                    if (gapStartPx > gapEndPx) {
+                        noneNeutralBottom = true
+                        noneBottomWsPx = (inputTopPx - fromNormY(maxBubbleBottomNorm)).coerceAtLeast(0)
+                    } else {
+                        val stepY = max(2, heightPx / 600)
+                        val stepX = max(4, widthPx / 180)
+                        val xLeft = fromNormX(25)
+                        val xRight = fromNormX(975)
+                        var sawNonCanvas = false
+                        var py = gapStartPx
+                        while (py <= gapEndPx && !sawNonCanvas && !isCancelled()) {
+                            var px = xLeft
+                            while (px <= xRight) {
+                                if (!isCanvas(pixelReader(px, py))) {
+                                    sawNonCanvas = true
+                                    break
+                                }
+                                px += stepX
+                            }
+                            py += stepY
+                        }
+                        if (!sawNonCanvas && !isCancelled()) {
+                            noneNeutralBottom = true
+                            noneBottomWsPx = (gapEndPx - gapStartPx + 1).coerceAtLeast(0)
+                        }
+                    }
+                }
+            }
             val probe = measProbe.copy(
                 stage = bestRejectStage,
                 reason = bestRejectReason,
@@ -5844,12 +5885,12 @@ object LocalScreenOcrCapture {
                 mediaBoundsPx = IntArray(0),
                 avatarBoundsNorm = IntArray(0),
                 mediaBoundsNorm = IntArray(0),
-                hasNeutralBottomWhitespace = false,
-                bottomWhitespacePx = 0,
+                hasNeutralBottomWhitespace = noneNeutralBottom,
+                bottomWhitespacePx = noneBottomWsPx,
                 avatarInnerSamples = IntArray(0),
                 mediaInnerSamples = IntArray(0),
                 hasInputBarStructure = hasInputBarStructure,
-                inputBarTopPx = bar.credibleInputTopPx ?: 0,
+                inputBarTopPx = inputTopPx,
                 rejectReasonCode = "NO_MEDIA_CANDIDATE",
                 baselineProbe = probe,
             ) to probe

@@ -526,8 +526,16 @@ def _is_synthetic_rich_media_summary(text: str) -> bool:
     return bool(_SYNTHETIC_RICH_MEDIA_SUMMARY_RE.match((text or "").strip()))
 
 
+_MEDIA_CANONICAL_PUNCT = str.maketrans("，。！？：；（）【】、～〜", ",.!?:;()[],~~")
+
+
+def _canonical_media_text(text: str) -> str:
+    cleaned = (text or "").replace("\n", "").replace("\r", "").replace("\t", "").replace(" ", "")
+    return cleaned.translate(_MEDIA_CANONICAL_PUNCT)
+
+
 def _sequence_digest(texts: list[str]) -> str:
-    joined = "".join(hashlib.sha256(t.encode()).hexdigest() for t in texts)
+    joined = "".join(hashlib.sha256(_canonical_media_text(t).encode()).hexdigest() for t in texts)
     return hashlib.sha256(joined.encode()).hexdigest()
 
 
@@ -535,13 +543,6 @@ def _ocr_line_variant_match(a: str, b: str) -> bool:
     if a == b or len(a) < 8 or len(b) < 8 or abs(len(a) - len(b)) > 3:
         return False
     return difflib.SequenceMatcher(None, a, b).ratio() >= 0.85
-
-
-_SELF_ANCHOR_PUNCT = str.maketrans("，？！～〜", ",?!~~")
-
-
-def _canonical_self_anchor(text: str) -> str:
-    return (text or "").strip().translate(_SELF_ANCHOR_PUNCT)
 
 
 def _matches_notification(summary: str, text: str) -> bool:
@@ -803,12 +804,12 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
                         seq_digests.append(dig)
                     if len(seq_digests) >= _MAX_MEDIA_SEQ_PROOFS:
                         break
-                if seq_digests and last_reply is not None and _canonical_self_anchor(last_reply.reply_text):
+                if seq_digests and last_reply is not None and _canonical_media_text(last_reply.reply_text):
                     result["media_summary:" + sid] = hashlib.sha256(event.content_text.strip().encode()).hexdigest()
                     for idx, dig in enumerate(seq_digests):
                         result[f"media_seq:{sid}:{idx}"] = dig
                     result["media_self:" + sid] = hashlib.sha256(
-                        _canonical_self_anchor(last_reply.reply_text).encode()
+                        _canonical_media_text(last_reply.reply_text).encode()
                     ).hexdigest()
     return result
 
