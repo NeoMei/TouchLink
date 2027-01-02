@@ -87,6 +87,93 @@ internal object AttachmentPolicy {
     fun isSingleSendLabel(text: String): Boolean =
         normalizeOcrLabel(text) == "发送(1)"
 
+    private val PREVIEW_ORIGINAL_STANDALONE_RE =
+        Regex("""^[○◯◎〇Oo0●◉✓✔√]?原图(?:\([0-9.]+[KMGT]?B?\))?$""")
+
+    private val PREVIEW_SELECT_STANDALONE_RE =
+        Regex("""^[○◯◎〇Oo0●◉✓✔√]?选[择中]$""")
+
+    private val PREVIEW_TOOLBAR_TOKENS = listOf("编辑", "原图", "选择", "选中", "发送(1)", "发送", "预览", "完成", "取消")
+
+    private val STORAGE_PERMISSION_HINTS = listOf(
+        "所有文件访问权限",
+        "文件访问权限",
+        "访问手机文件",
+        "存储权限",
+        "开启权限",
+        "去设置",
+        "允许微信访问",
+    )
+
+    fun isStoragePermissionPromptText(text: String): Boolean {
+        val clean = normalizeOcrLabel(text)
+        return clean.isNotEmpty() && STORAGE_PERMISSION_HINTS.any { clean.contains(it) }
+    }
+
+    /**
+     * Locates the tight normalized [x1, y1, x2, y2] sub-box of "原图" inside a preview bottom-bar OCR block,
+     * tolerating leading checkbox glyphs (○/O/0), size suffixes like "原图(34KB)", or merged short toolbar lines.
+     */
+    fun findPreviewOriginalBoundsNorm(text: String, boundsNorm: IntArray): IntArray? {
+        if (boundsNorm.size != 4 || boundsNorm[2] <= boundsNorm[0] || boundsNorm[3] <= boundsNorm[1]) return null
+        val clean = normalizeOcrLabel(text)
+        if (clean.isEmpty() || clean.length > 24) return null
+        val idx = clean.indexOf("原图")
+        if (idx < 0 || clean.indexOf("原图", idx + 2) >= 0) return null
+        val standalone = PREVIEW_ORIGINAL_STANDALONE_RE.matches(clean)
+        if (!standalone) {
+            val remainder = clean
+                .replace(Regex("""\([0-9.]+[KMGT]?B?\)"""), "")
+                .let { s -> PREVIEW_TOOLBAR_TOKENS.fold(s) { acc, tok -> acc.replace(tok, "") } }
+                .trim { it in "○◯◎〇Oo0●◉✓✔√|·•/-" }
+            if (remainder.isNotEmpty()) return null
+        }
+        val span = boundsNorm[2] - boundsNorm[0]
+        val subX1 = (boundsNorm[0] + (span * idx) / clean.length).coerceIn(boundsNorm[0], boundsNorm[2] - 1)
+        val subX2 = (boundsNorm[0] + (span * (idx + 2)) / clean.length).coerceIn(subX1 + 1, boundsNorm[2])
+        return intArrayOf(subX1, boundsNorm[1], subX2, boundsNorm[3])
+    }
+
+    /**
+     * Locates the tap center (cx, cy) for "选择"/"选中" on the right half (cx > 580) of a preview toolbar.
+     */
+    fun findPreviewSelectPointNorm(text: String, boundsNorm: IntArray): Pair<Int, Int>? {
+        if (boundsNorm.size != 4 || boundsNorm[2] <= boundsNorm[0] || boundsNorm[3] <= boundsNorm[1]) return null
+        val clean = normalizeOcrLabel(text)
+        if (clean.isEmpty() || clean.length > 24) return null
+        val cy = (boundsNorm[1] + boundsNorm[3]) / 2
+        if (PREVIEW_SELECT_STANDALONE_RE.matches(clean)) {
+            val cx = (boundsNorm[0] + boundsNorm[2]) / 2
+            return if (cx > 580) cx to cy else null
+        }
+        val pt = findInlineLabelCenterNorm(clean, boundsNorm, "选择")
+            ?: findInlineLabelCenterNorm(clean, boundsNorm, "选中")
+            ?: return null
+        return if (pt.first > 580) pt else null
+    }
+
+    /**
+     * Locates the tight normalized [x1, y1, x2, y2] bounds of "发送(1)" on the right half (cx > 580)
+     * of a preview or file-picker toolbar, strictly rejecting uncounted "发送" or multi-count "发送(2)".
+     */
+    fun findSingleSendBoundsNorm(text: String, boundsNorm: IntArray): IntArray? {
+        if (boundsNorm.size != 4 || boundsNorm[2] <= boundsNorm[0] || boundsNorm[3] <= boundsNorm[1]) return null
+        val clean = normalizeOcrLabel(text)
+        if (clean.isEmpty() || clean.length > 24) return null
+        val target = "发送(1)"
+        if (clean == target) {
+            val cx = (boundsNorm[0] + boundsNorm[2]) / 2
+            return if (cx > 580) boundsNorm.copyOf() else null
+        }
+        val idx = clean.indexOf(target)
+        if (idx < 0 || clean.indexOf(target, idx + target.length) >= 0) return null
+        val span = boundsNorm[2] - boundsNorm[0]
+        val subX1 = (boundsNorm[0] + (span * idx) / clean.length).coerceIn(boundsNorm[0], boundsNorm[2] - 1)
+        val subX2 = (boundsNorm[0] + (span * (idx + target.length)) / clean.length).coerceIn(subX1 + 1, boundsNorm[2])
+        val cx = (subX1 + subX2) / 2
+        return if (cx > 580) intArrayOf(subX1, boundsNorm[1], subX2, boundsNorm[3]) else null
+    }
+
     fun matchesFolderLabel(text: String, folder: String): Boolean {
         if (!Regex("""^TL[0-9a-f]{12}$""").matches(folder)) return false
         val m = FOLDER_SUFFIX_RE.matchEntire(text.trim()) ?: return false

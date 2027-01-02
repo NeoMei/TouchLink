@@ -109,6 +109,37 @@ class AttachmentPolicyTest {
         assertNotNull(slot0)
         assertEquals(110, slot0!!.first)
         assertTrue(slot0.second in 370..410)
+
+        val origExact = AttachmentPolicy.findPreviewOriginalBoundsNorm("原图", intArrayOf(460, 915, 540, 950))
+        assertArrayEquals(intArrayOf(460, 915, 540, 950), origExact)
+        val origCircle = AttachmentPolicy.findPreviewOriginalBoundsNorm("○ 原图(34KB)", intArrayOf(410, 915, 590, 950))
+        assertNotNull(origCircle)
+        assertTrue(origCircle!![0] > 420 && origCircle[2] < 540)
+        val origMerged = AttachmentPolicy.findPreviewOriginalBoundsNorm("编辑 ○原图 选择", intArrayOf(50, 915, 950, 950))
+        assertNotNull(origMerged)
+        assertTrue(origMerged!![0] in 350..500 && origMerged[2] in 500..700)
+        assertNull(AttachmentPolicy.findPreviewOriginalBoundsNorm("这是一段包含原图字样的普通聊天文本", intArrayOf(50, 915, 950, 950)))
+
+        val selRight = AttachmentPolicy.findPreviewSelectPointNorm("○ 选择", intArrayOf(780, 915, 940, 950))
+        assertNotNull(selRight)
+        assertTrue(selRight!!.first > 780)
+        val selMerged = AttachmentPolicy.findPreviewSelectPointNorm("编辑 ○原图 选择", intArrayOf(50, 915, 950, 950))
+        assertNotNull(selMerged)
+        assertTrue(selMerged!!.first > 700)
+        assertNull(AttachmentPolicy.findPreviewSelectPointNorm("选择", intArrayOf(100, 915, 220, 950)))
+
+        val send1 = AttachmentPolicy.findSingleSendBoundsNorm("发送(1)", intArrayOf(780, 55, 950, 105))
+        assertArrayEquals(intArrayOf(780, 55, 950, 105), send1)
+        val send1Merged = AttachmentPolicy.findSingleSendBoundsNorm("○原图 发送（1）", intArrayOf(440, 915, 960, 955))
+        assertNotNull(send1Merged)
+        assertTrue((send1Merged!![0] + send1Merged[2]) / 2 > 700)
+        assertNull(AttachmentPolicy.findSingleSendBoundsNorm("发送", intArrayOf(780, 55, 950, 105)))
+        assertNull(AttachmentPolicy.findSingleSendBoundsNorm("发送(2)", intArrayOf(780, 55, 950, 105)))
+        assertNull(AttachmentPolicy.findSingleSendBoundsNorm("发送(1)", intArrayOf(100, 55, 250, 105)))
+
+        assertTrue(AttachmentPolicy.isStoragePermissionPromptText("请开启所有文件访问权限"))
+        assertTrue(AttachmentPolicy.isStoragePermissionPromptText("去设置"))
+        assertFalse(AttachmentPolicy.isStoragePermissionPromptText("Download"))
     }
 
     @Test fun visualLocatorsEnforceGeometryAndSingleItemConstraints() {
