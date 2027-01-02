@@ -875,6 +875,59 @@ class WeChatOcrChatNavigatorTest {
             "com.tencent.mm.plugin.fts.ui.FTSMainUI",
         )
         assertEquals(n, hit)
+
+        // Live FTS case: ML Kit reads "Q quukk2026" while PP-OCRv4 reads "quukk2026",
+        // and crop-normalized "微信号:quukk2026" carries secondary "微信号：quukk2026".
+        val qCross = blk("Q quukk2026", 86, 62, 472, 92).copy(
+            confidence = 0.62f, secondaryText = "quukk2026", secondaryConfidence = 0.96f,
+        )
+        val idCross = blk("微信号:quukk2026", 178, 218, 536, 232).copy(
+            confidence = 0.74f, secondaryText = "微信号：quukk2026", secondaryConfidence = 0.96f,
+            mlkitCropCorroborated = true,
+        )
+        val statusClock = blk("19:29", 40, 48, 220, 72)
+        val crossHit = WeChatOcrChatNavigator.uniqueSearchResult(
+            listOf(statusClock, qCross, n, idCross, blk("查找账号:quukk2026", 60, 283, 633, 304)),
+            "酷客",
+            "quukk2026",
+            "com.tencent.mm.plugin.fts.ui.FTSMainUI",
+        )
+        assertEquals(n, crossHit)
+
+        val idMissingColon = blk("微信号quukk2026", 178, 218, 536, 232).copy(
+            confidence = 0.62f, secondaryText = "微信号:quukk2026", secondaryConfidence = 0.96f,
+        )
+        assertEquals(
+            n,
+            WeChatOcrChatNavigator.uniqueSearchResult(
+                listOf(qCross, n, idMissingColon),
+                "酷客",
+                "quukk2026",
+                "com.tencent.mm.plugin.fts.ui.FTSMainUI",
+            ),
+        )
+
+        // Conflicting IDs between primary and secondary must still fail closed.
+        val idConflict = idCross.copy(secondaryText = "微信号：other2026")
+        assertEquals(
+            null,
+            WeChatOcrChatNavigator.uniqueSearchResult(
+                listOf(qCross, n, idConflict),
+                "酷客",
+                "quukk2026",
+                "com.tencent.mm.plugin.fts.ui.FTSMainUI",
+            ),
+        )
+        val qConflict = qCross.copy(secondaryText = "other2026")
+        assertEquals(
+            null,
+            WeChatOcrChatNavigator.uniqueSearchResult(
+                listOf(qConflict, n, idCross),
+                "酷客",
+                "quukk2026",
+                "com.tencent.mm.plugin.fts.ui.FTSMainUI",
+            ),
+        )
     }
 
     @Test fun homePreviewMatchesSyntheticMediaPrefixWithoutSpuriousTrigger() {
