@@ -274,6 +274,11 @@ class TrialPolicyTest {
             photoStamp.cy,
             "收到，朋友圈测试成功",
         ))
+        assertFalse(scope.timelineCommentVisible(
+            listOf(photoStamp, line("小明: 旧评论", 160, 610), line("小张: 收到，朋友圈测试成功", 160, 646)),
+            photoStamp.cy,
+            "收到，朋友圈测试成功",
+        ))
     }
 
     @Test fun semanticDetailWorksWithoutFixedRasterAndMatchesSplitLineWithPhotoOffset() {

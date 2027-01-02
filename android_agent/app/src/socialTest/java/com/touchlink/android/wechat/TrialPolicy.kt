@@ -295,6 +295,7 @@ internal data class TrialPolicy(
         val authorCompact = alias.compactText()
         val area = lines.filter { it.cy in (stampY + 12)..minOf(965, stampY + 260) && it.boundsNorm[0] in 130..290 && it.label.isNotEmpty() }
             .sortedBy { it.cy }
+        val newAuthorLine = Regex("""^[^:：\n]{1,24}[:：].*""")
         for (idx in area.indices) {
             val first = area[idx]
             val colonSingle = first.label.startsWith("$authorCompact:") || first.label.startsWith("$authorCompact：")
@@ -302,7 +303,7 @@ internal data class TrialPolicy(
             if (!colonSingle && !exactAuthorOnly) continue
             val firstClean = if (exactAuthorOnly) "" else first.label.substring(authorCompact.length + 1)
             if (firstClean.isNotEmpty() &&
-                VerifiedSendOcrPolicy.canonicalForCompare(firstClean).contains(expectedBody)) {
+                VerifiedSendOcrPolicy.canonicalForCompare(firstClean) == expectedBody) {
                 return true
             }
             val combined = StringBuilder(firstClean)
@@ -310,11 +311,14 @@ internal data class TrialPolicy(
             for (nextIdx in (idx + 1) until area.size) {
                 val next = area[nextIdx]
                 if (next.cy - prevCy !in 14..52) break
+                if (next.label == authorCompact || newAuthorLine.matches(next.label)) break
                 combined.append(next.label)
                 prevCy = next.cy
-                if (VerifiedSendOcrPolicy.canonicalForCompare(combined.toString()).contains(expectedBody)) {
+                val canonicalCombined = VerifiedSendOcrPolicy.canonicalForCompare(combined.toString())
+                if (canonicalCombined == expectedBody) {
                     return true
                 }
+                if (!expectedBody.startsWith(canonicalCombined)) break
             }
         }
         return false
