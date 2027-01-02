@@ -328,8 +328,8 @@ object WsManagedProfileProtocol {
                                 add("live:$id")
                                 add("media_summary:$id")
                                 add("media_self:$id")
-                                for (idx in 0 until com.touchlink.android.wechat.PatrolRecovery.MAX_MEDIA_BUBBLE_PROOFS) {
-                                    add("media_bubble:$id:$idx")
+                                for (idx in 0 until com.touchlink.android.wechat.PatrolRecovery.MAX_MEDIA_SEQ_PROOFS) {
+                                    add("media_seq:$id:$idx")
                                 }
                             }
                         } else {

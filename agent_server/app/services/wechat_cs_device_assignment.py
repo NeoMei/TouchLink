@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import re
@@ -516,11 +517,24 @@ _OCR_PUNCTUATION = str.maketrans("，？！", ",?!")
 _SYNTHETIC_RICH_MEDIA_SUMMARY_RE = re.compile(
     r"^客户发来消息：\[(视频号|视频|图片|动画表情|语音|音乐|链接|小程序|文件|位置|聊天记录|名片|直播)\]"
 )
-_MAX_MEDIA_BUBBLE_PROOFS = 6
+_MAX_MEDIA_SEQ_PROOFS = 2
+_MAX_MEDIA_BURST_ITEMS = 6
+_MEDIA_BURST_GAP_SEC = 5.0
 
 
 def _is_synthetic_rich_media_summary(text: str) -> bool:
     return bool(_SYNTHETIC_RICH_MEDIA_SUMMARY_RE.match((text or "").strip()))
+
+
+def _sequence_digest(texts: list[str]) -> str:
+    joined = "".join(hashlib.sha256(t.encode()).hexdigest() for t in texts)
+    return hashlib.sha256(joined.encode()).hexdigest()
+
+
+def _ocr_line_variant_match(a: str, b: str) -> bool:
+    if a == b or len(a) < 8 or len(b) < 8 or abs(len(a) - len(b)) > 3:
+        return False
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.85
 
 
 def _matches_notification(summary: str, text: str) -> bool:
@@ -675,14 +689,13 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
                 recent_q = recent_q.where(ev.created_at > last_reply.completed_at)
             recent_rows = (await session.scalars(recent_q)).all()
             stripped_media = event.content_text.strip().removeprefix("客户发来消息：")
-            distinct_card_texts: list[str] = []
-            seen_card_texts: set[str] = set()
+            card_rows_desc: list[WeChatCsInboundEvent] = []
             blocked_by_unconfirmed = False
             for row in recent_rows:
                 if row.seq == event.seq:
                     continue
                 if row.event_type == "unread_detected":
-                    if not distinct_card_texts:
+                    if not card_rows_desc:
                         blocked_by_unconfirmed = True
                     break
                 if row.event_type == "notification_hint":
@@ -701,7 +714,7 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
                         and (row.raw_summary or "").strip() == stripped_media
                     )
                     if not same_media_hint:
-                        if not distinct_card_texts:
+                        if not card_rows_desc:
                             blocked_by_unconfirmed = True
                         break
                     continue
@@ -713,23 +726,62 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
                         and type(rmeta.get("android_user_id")) is int
                         and rmeta["android_user_id"] == 0
                     ):
-                        if not distinct_card_texts:
+                        if not card_rows_desc:
                             blocked_by_unconfirmed = True
                         break
                     txt = row.content_text.strip()
                     if _is_synthetic_rich_media_summary(txt):
                         continue
-                    if txt not in seen_card_texts:
-                        seen_card_texts.add(txt)
-                        distinct_card_texts.append(txt)
-                        if len(distinct_card_texts) >= _MAX_MEDIA_BUBBLE_PROOFS:
-                            break
-            if not blocked_by_unconfirmed and distinct_card_texts:
-                result["media_summary:" + sid] = hashlib.sha256(event.content_text.strip().encode()).hexdigest()
-                for idx, txt in enumerate(distinct_card_texts):
-                    result[f"media_bubble:{sid}:{idx}"] = hashlib.sha256(txt.encode()).hexdigest()
-                if last_reply is not None and (last_reply.reply_text or "").strip():
-                    result["media_self:" + sid] = hashlib.sha256(last_reply.reply_text.strip().encode()).hexdigest()
+                    card_rows_desc.append(row)
+            if not blocked_by_unconfirmed and card_rows_desc:
+                card_rows_asc = list(reversed(card_rows_desc))
+                bursts: list[list[str]] = []
+                prev_ts: datetime | None = None
+                for row in card_rows_asc:
+                    txt = row.content_text.strip()
+                    cur_ts = _as_utc(row.created_at)
+                    if (
+                        bursts
+                        and prev_ts is not None
+                        and cur_ts is not None
+                        and 0.0 <= (cur_ts - prev_ts).total_seconds() <= _MEDIA_BURST_GAP_SEC
+                        and len(bursts[-1]) < _MAX_MEDIA_BURST_ITEMS
+                    ):
+                        bursts[-1].append(txt)
+                    else:
+                        bursts.append([txt])
+                    prev_ts = cur_ts
+                current_seq = list(bursts[0])
+                candidate_seqs: list[list[str]] = [list(current_seq)]
+                for burst in bursts[1:]:
+                    if len(burst) == 1 and len(current_seq) >= 2:
+                        match_indices = [
+                            i for i, existing in enumerate(current_seq)
+                            if _ocr_line_variant_match(existing, burst[0])
+                        ]
+                        if len(match_indices) == 1:
+                            replaced = list(current_seq)
+                            replaced[match_indices[0]] = burst[0]
+                            candidate_seqs = [replaced, list(current_seq)]
+                            current_seq = replaced
+                            continue
+                    current_seq = list(burst)
+                    candidate_seqs = [list(current_seq)]
+                seq_digests: list[str] = []
+                for seq_texts in candidate_seqs:
+                    if not seq_texts or len(seq_texts) > _MAX_MEDIA_BURST_ITEMS:
+                        continue
+                    dig = _sequence_digest(seq_texts)
+                    if dig not in seq_digests:
+                        seq_digests.append(dig)
+                    if len(seq_digests) >= _MAX_MEDIA_SEQ_PROOFS:
+                        break
+                if seq_digests:
+                    result["media_summary:" + sid] = hashlib.sha256(event.content_text.strip().encode()).hexdigest()
+                    for idx, dig in enumerate(seq_digests):
+                        result[f"media_seq:{sid}:{idx}"] = dig
+                    if last_reply is not None and (last_reply.reply_text or "").strip():
+                        result["media_self:" + sid] = hashlib.sha256(last_reply.reply_text.strip().encode()).hexdigest()
     return result
 
 

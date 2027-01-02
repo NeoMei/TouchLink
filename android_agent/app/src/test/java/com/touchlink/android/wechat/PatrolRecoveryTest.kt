@@ -916,10 +916,13 @@ class PatrolRecoveryTest {
             "w 测试博主", left, "text", "", intArrayOf(180, 810, 420, 855),
             hasBubbleContainerProof = false, hasCorroboratedConfidence = false,
         )
-        val bubbleProofs = setOf(
-            VerifiedOperatorCommand.digest(b1.text),
-            VerifiedOperatorCommand.digest(b2.text),
-            VerifiedOperatorCommand.digest(b3.text),
+        fun seqDigest(vararg texts: String): String =
+            VerifiedOperatorCommand.digest(texts.joinToString("") { VerifiedOperatorCommand.digest(it.trim()) })
+
+        val b1Variant = b1.copy(text = "视频卡片标题第一行测式")
+        val seqProofs = setOf(
+            seqDigest(b1.text, b2.text, b3.text),
+            seqDigest(b1Variant.text, b2.text, b3.text),
         )
         val items = listOf(selfItem, b1, b2, b3)
         val cardMedia = HistoryMediaBoundaryObservation(
@@ -941,12 +944,20 @@ class PatrolRecoveryTest {
             bl: List<OcrLineBlock> = blocks,
             sTail: String = summary,
             sProof: String? = summaryProof,
-            bProofs: Set<String> = bubbleProofs,
+            sProofs: Set<String> = seqProofs,
             rProof: String? = selfProof,
             tDigest: String? = summaryProof,
-        ) = PatrolRecovery.confirmedSyntheticMediaTail(f, bl, sTail, sProof, bProofs, rProof, tDigest)
+        ) = PatrolRecovery.confirmedSyntheticMediaTail(f, bl, sTail, sProof, sProofs, rProof, tDigest)
 
         assertTrue(check())
+        // Verified 1-line OCR drift variant sequence also matches.
+        assertTrue(check(f = parsed.copy(items = listOf(selfItem, b1Variant, b2, b3))))
+        // Appended duplicate, inline duplicate, reordered, and truncated sequences MUST all fail closed.
+        val dupTail = b1.copy(bounds = intArrayOf(180, 860, 660, 892))
+        assertFalse(check(f = parsed.copy(items = listOf(selfItem, b1, b2, b3, dupTail))))
+        assertFalse(check(f = parsed.copy(items = listOf(selfItem, b1, b1.copy(bounds = intArrayOf(180, 585, 660, 605)), b2, b3))))
+        assertFalse(check(f = parsed.copy(items = listOf(selfItem, b1, b3.copy(bounds = intArrayOf(180, 610, 420, 655)), b2.copy(bounds = intArrayOf(180, 680, 680, 855))))))
+        assertFalse(check(f = parsed.copy(items = listOf(selfItem, b1, b2.copy(bounds = intArrayOf(180, 680, 680, 855))))))
         // Long (>160 code points) synthetic summary preview binds to the full-tail server digest.
         val longFullSummary = "客户发来消息：[视频号] " + "测".repeat(175)
         val longPreview = longFullSummary.take(160)
@@ -965,7 +976,7 @@ class PatrolRecoveryTest {
         // Rejects non-synthetic tail, wrong digest, missing proofs, or group chats.
         assertFalse(check(sTail = "普通文本消息", sProof = VerifiedOperatorCommand.digest("普通文本消息")))
         assertFalse(check(sProof = summaryProof.reversed()))
-        assertFalse(check(bProofs = emptySet()))
+        assertFalse(check(sProofs = emptySet()))
         assertFalse(check(f = parsed.copy(isGroupDetected = true)))
 
         // Rejects ANY new/unverified inbound message below or above the card.
@@ -997,10 +1008,12 @@ class PatrolRecoveryTest {
         // Single-bubble match requires corroborated container + matching preceding self proof when provided.
         val singleItem = b1.copy(bounds = intArrayOf(180, 810, 660, 860))
         val singleBlocks = listOf(OcrLineBlock(selfItem.text, selfItem.bounds), OcrLineBlock(singleItem.text, singleItem.bounds))
-        assertTrue(check(f = parsed.copy(items = listOf(selfItem, singleItem)), bl = singleBlocks))
+        val singleSeqProofs = setOf(seqDigest(singleItem.text))
+        assertTrue(check(f = parsed.copy(items = listOf(selfItem, singleItem)), bl = singleBlocks, sProofs = singleSeqProofs))
         assertFalse(check(
             f = parsed.copy(items = listOf(selfItem.copy(text = "另一条回复"), singleItem)),
             bl = singleBlocks,
+            sProofs = singleSeqProofs,
         ))
     }
 }

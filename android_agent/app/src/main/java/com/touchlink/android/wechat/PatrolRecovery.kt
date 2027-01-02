@@ -478,7 +478,7 @@ internal object PatrolRecovery {
         return VerifiedOperatorCommand.digest(ordered) == proof
     }
 
-    const val MAX_MEDIA_BUBBLE_PROOFS = 6
+    const val MAX_MEDIA_SEQ_PROOFS = 2
     private val SYNTHETIC_MEDIA_SUMMARY_RE =
         Regex("""^客户发来消息：\[(视频号|视频|图片|动画表情|语音|音乐|链接|小程序|文件|位置|聊天记录|名片|直播)\]""")
 
@@ -486,6 +486,7 @@ internal object PatrolRecovery {
      * Read-only reconciliation proof when the server's latest confirmed inbound event is a
      * TouchLink synthetic rich-media summary (e.g. "客户发来消息：[视频号] ...") whose underlying
      * card OCR bubbles were already ingested in verified live chat after the last outgoing reply.
+     * Binds to exact trailing sequence order, count, and multiplicity via SHA-256 sequence digests.
      * Never used to enqueue or synthesize any inbound event; strictly passive reconcile only.
      */
     fun confirmedSyntheticMediaTail(
@@ -493,7 +494,7 @@ internal object PatrolRecovery {
         blocks: List<OcrLineBlock>,
         serverTail: String,
         mediaSummaryProof: String?,
-        mediaBubbleProofs: Set<String>,
+        mediaSeqProofs: Set<String>,
         mediaSelfProof: String? = null,
         tailDigest: String? = null,
     ): Boolean {
@@ -503,7 +504,7 @@ internal object PatrolRecovery {
                 (!tailDigest.isNullOrBlank() &&
                     tailDigest == mediaSummaryProof &&
                     cleanSummary.codePointCount(0, cleanSummary.length) >= 160)
-        if (mediaSummaryProof.isNullOrBlank() || mediaBubbleProofs.isEmpty() ||
+        if (mediaSummaryProof.isNullOrBlank() || mediaSeqProofs.isEmpty() ||
             !SYNTHETIC_MEDIA_SUMMARY_RE.containsMatchIn(cleanSummary) ||
             !summaryMatches ||
             !parsed.ok || parsed.isGroupDetected || blocks.isEmpty() ||
@@ -535,7 +536,8 @@ internal object PatrolRecovery {
         if (trailing.isEmpty()) return false
         if (trailing.zipWithNext().any { (a, b) -> a.bounds[1] > b.bounds[1] }) return false
         val digests = trailing.map { VerifiedOperatorCommand.digest(it.text.trim()) }
-        if (digests.any { it !in mediaBubbleProofs }) return false
+        val sequenceDigest = VerifiedOperatorCommand.digest(digests.joinToString(""))
+        if (sequenceDigest !in mediaSeqProofs) return false
         if (trailing.size == 1) {
             val sole = trailing[0]
             if (!sole.hasBubbleContainerProof || !sole.hasCorroboratedConfidence) return false

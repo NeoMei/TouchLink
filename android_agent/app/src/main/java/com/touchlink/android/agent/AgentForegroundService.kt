@@ -5882,8 +5882,8 @@ class AgentForegroundService : Service() {
 
             val mediaSummaryProof = profile.reconcileTailProofs["media_summary:$sid"]
             val mediaSelfProof = profile.reconcileTailProofs["media_self:$sid"]
-            val mediaBubbleProofs = (0 until PatrolRecovery.MAX_MEDIA_BUBBLE_PROOFS)
-                .mapNotNull { profile.reconcileTailProofs["media_bubble:$sid:$it"] }
+            val mediaSeqProofs = (0 until PatrolRecovery.MAX_MEDIA_SEQ_PROOFS)
+                .mapNotNull { profile.reconcileTailProofs["media_seq:$sid:$it"] }
                 .toSet()
             val confirmedMediaTail = autoEnteredForReconcile && !hasExplicitTrigger && !hasFreshNotif &&
                 pendingPrimaryNotifications.isEmpty() && sameRound() &&
@@ -5892,7 +5892,7 @@ class AgentForegroundService : Service() {
                     blocks = frame.blocks,
                     serverTail = serverTail,
                     mediaSummaryProof = mediaSummaryProof,
-                    mediaBubbleProofs = mediaBubbleProofs,
+                    mediaSeqProofs = mediaSeqProofs,
                     mediaSelfProof = mediaSelfProof,
                     tailDigest = tailDigest,
                 )
@@ -5910,13 +5910,16 @@ class AgentForegroundService : Service() {
                     val idx = list.indexOfLast { it.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF }
                     if (idx >= 0) list.subList(idx + 1, list.size) else list
                 }
-                val matchedMediaCount = if (mediaBubbleProofs.isNotEmpty()) {
-                    trailingAfterSelf.count { VerifiedOperatorCommand.digest(it.text.trim()) in mediaBubbleProofs }
-                } else 0
+                val seqMatched = if (mediaSeqProofs.isNotEmpty() && trailingAfterSelf.isNotEmpty()) {
+                    val seqDigest = VerifiedOperatorCommand.digest(
+                        trailingAfterSelf.joinToString("") { VerifiedOperatorCommand.digest(it.text.trim()) }
+                    )
+                    seqDigest in mediaSeqProofs
+                } else false
                 AgentRuntime.log(
                     "AUTO_DUTY",
                     "patrol_reconcile_passive_candidates cands=${candidates.size} vis=${visibleBubbles.size} " +
-                        "media=${mediaSummaryProof != null}:${mediaBubbleProofs.size}:$matchedMediaCount/${trailingAfterSelf.size} " +
+                        "media=${mediaSummaryProof != null}:${mediaSeqProofs.size}:$seqMatched:${trailingAfterSelf.size} " +
                         "endY2=${tail?.bounds?.getOrNull(3)} box=${tail?.hasBubbleContainerProof} " +
                         "corrob=${tail?.hasCorroboratedConfidence} unc=${parsedBubbles.uncertainDetail} " +
                         "mStat=${mediaObs?.status} mUnexp=${mediaObs?.hasUnexplainedContentBelowMedia} " +

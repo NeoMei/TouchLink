@@ -815,18 +815,37 @@ async def test_synthetic_media_tail_proofs_bind_verified_card_bubbles_and_fail_c
             ])
             await session.commit()
 
+            def seq_digest(items: list[str]) -> str:
+                return hashlib.sha256("".join(hashlib.sha256(t.encode()).hexdigest() for t in items).encode()).hexdigest()
+
             proofs = await reconcile_tail_proofs(session, sub)
             assert proofs["media_summary:quukk2026"] == hashlib.sha256(summary.encode()).hexdigest()
             assert proofs["media_self:quukk2026"] == hashlib.sha256(reply_txt.encode()).hexdigest()
-            bubble_digests = {
-                proofs[f"media_bubble:quukk2026:{i}"]
-                for i in range(3)
-            }
-            assert bubble_digests == {
-                hashlib.sha256(t.encode()).hexdigest()
-                for t in ("视频卡片标题第一行测试", "视频卡片正文描述第二行测试内容", "w 测试博主")
-            }
+            expected_seq = seq_digest(["视频卡片标题第一行测试", "视频卡片正文描述第二行测试内容", "w 测试博主"])
+            assert proofs["media_seq:quukk2026:0"] == expected_seq
+            assert "media_seq:quukk2026:1" not in proofs
+            # Appended duplicates and reordered sequences must never match the emitted digest.
+            assert expected_seq != seq_digest(["视频卡片标题第一行测试", "视频卡片正文描述第二行测试内容", "w 测试博主", "视频卡片标题第一行测试"])
+            assert expected_seq != seq_digest(["视频卡片标题第一行测试", "w 测试博主", "视频卡片正文描述第二行测试内容"])
             epoch_good = compute_reconcile_epoch(sub, proofs)
+
+            # A single-line OCR drift re-read of bubble 0 emits the exact substituted sequence variant without allowing unordered sets.
+            drift_line = mk_live(7, "视频卡片标题第一行测式", 10)
+            synth.seq = 8
+            cust.last_inbound_seq = 8
+            await session.flush()
+            session.add(drift_line)
+            await session.flush()
+            drift_proofs = await reconcile_tail_proofs(session, sub)
+            assert drift_proofs["media_seq:quukk2026:0"] == seq_digest(
+                ["视频卡片标题第一行测式", "视频卡片正文描述第二行测试内容", "w 测试博主"]
+            )
+            assert drift_proofs["media_seq:quukk2026:1"] == expected_seq
+            await session.delete(drift_line)
+            await session.flush()
+            synth.seq = 6
+            cust.last_inbound_seq = 6
+            await session.flush()
 
             # A newer unconfirmed notification_hint must revoke media proofs and rotate epoch.
             newer_hint = WeChatCsInboundEvent(
@@ -850,7 +869,7 @@ async def test_synthetic_media_tail_proofs_bind_verified_card_bubbles_and_fail_c
             await session.flush()
             revoked = await reconcile_tail_proofs(session, sub)
             assert "media_summary:quukk2026" not in revoked
-            assert "media_bubble:quukk2026:0" not in revoked
+            assert "media_seq:quukk2026:0" not in revoked
             assert compute_reconcile_epoch(sub, revoked) != epoch_good
             await session.delete(newer_hint)
             await session.flush()
