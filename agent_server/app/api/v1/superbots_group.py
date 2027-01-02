@@ -18,6 +18,7 @@ router = APIRouter(prefix="/groups")
 class Options(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
     superbots_group_reception: bool = False
+    superbots_group_preflight: bool = False
 
 
 options = Options()
@@ -27,13 +28,23 @@ class Open(Strict):
     streamId: Digest
 
 
-class Pull(Open):
+class Lease(Open):
     groupRef: Digest
     loginRef: Digest
     membershipRef: Digest
     startSeq: Sequence
     proofRef: Digest
+
+
+class Pull(Lease):
     afterSeq: Sequence
+
+
+class Preflight(Lease):
+    groupStreamId: Digest
+    seq: Sequence
+    eventId: Digest
+    eventProofRef: Digest
 
 
 class Event(Strict):
@@ -104,11 +115,34 @@ def _project(ctx, body, proof):
     return page
 
 
+def _checked(check: Preflight, page: dict, challenge: str):
+    # A newer event (including an owner intervention) invalidates this check.
+    # No message, speaker, mention, policy or reusable send permission leaves here.
+    event = next(iter(page["events"]), None)
+    if (not event or page["latestSeq"] != check.seq or event["seq"] != check.seq
+            or page["groupStreamId"] != check.groupStreamId
+            or event["kind"] != "inbound" or not event["mentionEligible"]
+            or not constant_time_equals(event["eventId"], check.eventId)
+            or not constant_time_equals(event["proofRef"], check.eventProofRef)):
+        raise HTTPException(409, "GROUP_EVENT_CHANGED")
+    return {"streamId": page["streamId"], "groupStreamId": page["groupStreamId"],
+            "groupRef": page["groupRef"], "seq": event["seq"], "eventId": event["eventId"],
+            "checkRef": _ref("group-preflight", challenge, event["proofRef"]), "execute": False}
+
+
 async def _read(request, body, token):
-    if not options.superbots_group_reception:
+    check = body if isinstance(body, Preflight) else None
+    if not options.superbots_group_reception or (check and not options.superbots_group_preflight):
         raise HTTPException(404, "NOT_ENABLED")
     db, hub = request.app.state.db, request.app.state.ws_hub
     enforce_rate_limit(request, scope="group_reader", subject=token, limit=120)
+    if check:
+        if (check.seq <= check.startSeq
+                or not constant_time_equals(check.groupStreamId, _ref("group-stream", check.proofRef))):
+            raise HTTPException(409, "STALE_MEMBERSHIP")
+        # Re-read exactly one original through the existing authenticated, read-only
+        # RPC. The caller cannot select a target, navigate the device or move a cursor.
+        body = Pull(**check.model_dump(include=set(Lease.model_fields)), afterSeq=check.seq - 1)
     async with transaction(db) as session:
         phone, ctx, account = await _snapshot(session, hub, token, body)
     async with phone.login_command_lock:
@@ -132,7 +166,8 @@ async def _read(request, body, token):
             peer, fresh, observed = await _snapshot(session, hub, token, body)
             if peer is not phone or fresh != ctx or observed != account:
                 raise HTTPException(409, "GROUP_CHANGED")
-            return _project(ctx, body, proof)
+            page = _project(ctx, body, proof)
+            return _checked(check, page, proof.challenge) if check else page
 
 
 @router.post("/open")
@@ -142,4 +177,9 @@ async def open_group(request: Request, body: Open, token=Depends(_authenticate))
 
 @router.post("/pull")
 async def pull_group(request: Request, body: Pull, token=Depends(_authenticate)):
+    return await _read(request, body, token)
+
+
+@router.post("/preflight")
+async def preflight_group(request: Request, body: Preflight, token=Depends(_authenticate)):
     return await _read(request, body, token)
