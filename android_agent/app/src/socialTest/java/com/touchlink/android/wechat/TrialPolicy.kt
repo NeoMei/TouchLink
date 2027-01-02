@@ -50,23 +50,57 @@ internal data class TrialPolicy(
             one(marker.compactText(), 140..190, 150..179) && one(time, 140..190, 182..216)
     }
 
+    // Non-fixed-raster semantic verification for Moments detail pages (supports photo posts).
+    fun semanticDetailCandidate(lines: Lines, now: Long): Boolean {
+        if (now - after !in 0..86_400_000L) return false
+        if (lines.count { it.boundsNorm[0] in 410..495 && it.cy in 58..95 && it.label == "详情" } != 1) return false
+        val authorLine = lines.singleOrNull {
+            it.boundsNorm[0] in 140..210 && it.cy in 115..160 && it.label == author.compactText()
+        } ?: return false
+        val markerLine = lines.singleOrNull {
+            it.boundsNorm[0] in 140..210 && it.cy - authorLine.cy in 18..54 && it.label == marker.compactText()
+        } ?: return false
+        val stamp = lines.filter {
+            it.boundsNorm[0] in 135..225 && it.cy - markerLine.cy in 22..560 && parseMomentTimestamp(it.label, now) != null
+        }.minByOrNull { it.cy } ?: return false
+        if (lines.any { it !== markerLine && it.cy in (authorLine.cy + 8)..(stamp.cy - 8) &&
+                it.boundsNorm[0] in 135..315 && it.label.isNotEmpty() }) return false
+        val stampEpoch = parseMomentTimestamp(stamp.label, now) ?: return false
+        if (stampEpoch <= after) return false
+        if (detailAt > 0L) {
+            val zone = java.time.ZoneId.systemDefault()
+            val expectedDay = java.time.Instant.ofEpochMilli(detailAt).atZone(zone).toLocalDate()
+            if (expectedDay != java.time.Instant.ofEpochMilli(now).atZone(zone).toLocalDate()) return false
+        }
+        return lines.none { it.cy in (stamp.cy + 20)..760 && it.boundsNorm[0] in 205..850 && it.label.isNotEmpty() }
+    }
+
     // Read-only receipt for the first comment on a previously empty detail.
-    // The detail UI puts the nickname and the comment on separate lines.
+    // The detail UI puts the nickname and the comment on separate lines, optionally below a photo.
     fun detailCommentVisible(lines: Lines, text: String, reserved: Long, now: Long): Boolean {
         if (reserved <= 0 || now - reserved !in 0..32_000L) return false
         val post = lines.filter { it.cy in 115..177 && it.boundsNorm[0] in 135..195 }
         if (post.singleOrNull { it.cy in 119..148 }?.label != author.compactText() ||
             post.singleOrNull { it.cy in 150..177 }?.label != marker.compactText()) return false
-        val first = lines.filter { it.cy in 220..310 && it.label.isNotEmpty() }
-        val who = first.singleOrNull { it.cy in 236..268 && it.boundsNorm[0] in 215..290 } ?: return false
-        val body = first.singleOrNull { it.cy - who.cy in 18..39 &&
-            abs(it.boundsNorm[0] - who.boundsNorm[0]) < 18 } ?: return false
-        if (who.label != alias.compactText() || body.label.replace('，', ',') != text.compactText().replace('，', ','))
-            return false
-        val stamp = first.singleOrNull { it.boundsNorm[0] in 775..890 && abs(it.cy - who.cy) < 12 } ?: return false
+        val commentCandidates = lines.filter { it.cy in 220..780 && it.label.isNotEmpty() }
+        val who = commentCandidates.singleOrNull {
+            it.cy in 236..720 && it.boundsNorm[0] in 215..290 && it.label == alias.compactText()
+        } ?: return false
+        val window = commentCandidates.filter { it.cy in (who.cy - 20)..(who.cy + 84) && it.boundsNorm[0] in 200..900 }
+        val stamp = window.singleOrNull { it.boundsNorm[0] in 775..890 && abs(it.cy - who.cy) < 12 } ?: return false
+        val bodyLines = window.filter {
+            it !== who && it !== stamp && it.cy > who.cy && abs(it.boundsNorm[0] - who.boundsNorm[0]) < 18
+        }.sortedBy { it.cy }
+        if (bodyLines.isEmpty() || bodyLines.first().cy - who.cy !in 18..39) return false
+        for (i in 1 until bodyLines.size) {
+            if (bodyLines[i].cy - bodyLines[i - 1].cy !in 16..39) return false
+        }
+        val expectedCanonical = VerifiedSendOcrPolicy.canonicalForCompare(text.compactText())
+        val actualCanonical = VerifiedSendOcrPolicy.canonicalForCompare(bodyLines.joinToString("") { it.label })
+        if (actualCanonical != expectedCanonical) return false
         val fmt = java.time.format.DateTimeFormatter.ofPattern("HH:mm", java.util.Locale.ROOT)
             .withZone(java.time.ZoneId.systemDefault())
-        return first.size == 3 && listOf(reserved, now).any {
+        return window.size == 2 + bodyLines.size && listOf(reserved, now).any {
             fmt.format(java.time.Instant.ofEpochMilli(it)) == stamp.label.replace('：', ':')
         }
     }
@@ -157,7 +191,10 @@ internal data class TrialPolicy(
             s.androidUserId != 0 || s.title != group || s.postTimeMs <= after ||
             now - s.postTimeMs !in 0..45_000L || s.sourceMsgId.isBlank()) return null
         val raw = s.fullText.ifBlank { s.text }
-        val parts = Regex("""(?:\[[0-9]+条(?:消息)?])?([^:：\n]{1,32})[:：]\s*(.{1,200})""").matchEntire(raw) ?: return null
+        val parts = Regex(
+            """(?:\[(?:[0-9]+条(?:消息)?|有人@[我你])]){0,2}([^:：\n]{1,32})[:：]\s*(.{1,200})""",
+            RegexOption.DOT_MATCHES_ALL,
+        ).matchEntire(raw) ?: return null
         val sender = parts.groupValues[1].trim()
         val body = parts.groupValues[2].trim()
         if (sender.isEmpty() || sender == alias || body.isEmpty()) return null
@@ -188,27 +225,103 @@ internal data class TrialPolicy(
         val body = lines.filter { it.cy in 120..908 && it.provenBubbleSide in 1..2 }.sortedBy { it.cy }
         val last = body.lastOrNull() ?: return false
         if (last.provenBubbleSide != 1 || last.boundsNorm[0] !in 135..255) return false
-        val segments = body.filter { it === last || (it.bubbleId.isNotBlank() && it.bubbleId == last.bubbleId) }
-        if (segments.any { it.provenBubbleSide != 1 } ||
-            segments.joinToString("") { it.label }.replace('＠','@') != n.body.compactText().replace('＠','@')) return false
+        val segments = if (last.bubbleId.isNotBlank()) {
+            body.filter { it === last || it.bubbleId == last.bubbleId }
+        } else {
+            val collected = ArrayList<OcrLineBlock>()
+            collected.add(last)
+            var curr = last
+            for (idx in body.lastIndex - 1 downTo 0) {
+                val prev = body[idx]
+                if (prev.provenBubbleSide != 1 || prev.boundsNorm[0] !in 135..255) break
+                if (curr.cy - prev.cy !in 16..58 || abs(curr.boundsNorm[0] - prev.boundsNorm[0]) > 32) break
+                val separatorBetween = lines.any { it.provenBubbleSide == 0 && it.cy in (prev.cy + 8)..(curr.cy - 8) }
+                if (separatorBetween) break
+                collected.add(prev)
+                curr = prev
+            }
+            collected.asReversed()
+        }
+        if (segments.any { it.provenBubbleSide != 1 }) return false
+        val actual = VerifiedSendOcrPolicy.canonicalForCompare(segments.joinToString("") { it.label }.replace('＠', '@'))
+        val expected = VerifiedSendOcrPolicy.canonicalForCompare(n.body.compactText().replace('＠', '@'))
+        if (actual != expected) return false
         val top = segments.first().cy
         return lines.count { top - it.cy in 13..65 && it.boundsNorm[0] in 125..225 &&
             it.provenBubbleSide == 0 && it.label == n.sender.compactText() } == 1
     }
 
+    private fun parseMomentTimestamp(rawLabel: String, now: Long): Long? {
+        val label = rawLabel.replace('：', ':')
+        if (label == "刚刚") return now - 60_000L
+        if (label.matches(Regex("[0-9]{1,2}分钟前"))) {
+            val minutes = label.removeSuffix("分钟前").toIntOrNull() ?: return null
+            return now - (minutes + 1) * 60_000L
+        }
+        if (label.matches(Regex("[0-9]{1,2}小时前"))) {
+            val hours = label.removeSuffix("小时前").toIntOrNull() ?: return null
+            return now - (hours + 1) * 3_600_000L
+        }
+        val yesterdayMatch = Regex("""昨天([0-2][0-9]:[0-5][0-9])""").matchEntire(label)
+        val todayMatch = Regex("""([0-2][0-9]:[0-5][0-9])""").matchEntire(label)
+        val timeText = yesterdayMatch?.groupValues?.get(1) ?: todayMatch?.groupValues?.get(1) ?: return null
+        val lt = runCatching { java.time.LocalTime.parse(timeText) }.getOrNull() ?: return null
+        val zone = java.time.ZoneId.systemDefault()
+        val baseDay = java.time.Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
+            .let { if (yesterdayMatch != null) it.minusDays(1) else it }
+        val epoch = baseDay.atTime(lt).atZone(zone).toInstant().toEpochMilli()
+        return if (epoch <= now + 60_000L) epoch else null
+    }
+
     // The complete, short test post must be visible with its own author and time.
-    // Use the oldest possible timestamp for a relative minute label.
+    // Supports relative timestamps, HH:mm / 昨天 HH:mm, and photo spacing while keeping competing-line rejection.
     fun moment(lines: Lines, now: Long): OcrLineBlock? {
         val target = lines.singleOrNull { it.label == marker.compactText() && it.boundsNorm[0] in 145..218 &&
             it.cy in 140..895 } ?: return null
         val owner = lines.singleOrNull { it.label == author.compactText() && it.boundsNorm[0] in 145..218 &&
             target.cy - it.cy in 20..54 } ?: return null
-        val stamp = lines.singleOrNull { it.cy - target.cy in 24..74 && it.boundsNorm[0] in 145..218 &&
-            (it.label == "刚刚" || it.label.matches(Regex("[0-9]{1,2}分钟前"))) } ?: return null
+        val stamp = lines.filter {
+            it.cy - target.cy in 24..560 && it.boundsNorm[0] in 145..218 && parseMomentTimestamp(it.label, now) != null
+        }.minByOrNull { it.cy } ?: return null
         if (lines.any { it !== target && it.cy in (owner.cy + 8)..(stamp.cy - 8) &&
                 it.boundsNorm[0] in 141..315 }) return null
-        val minutes = if (stamp.label == "刚刚") 0 else stamp.label.removeSuffix("分钟前").toInt()
-        return stamp.takeIf { now - (minutes + 1) * 60_000L >= after && it.cy < 955 }
+        val stampFloor = parseMomentTimestamp(stamp.label, now) ?: return null
+        return stamp.takeIf { stampFloor >= after && it.cy < 955 }
+    }
+
+    // Handles both single-line ("梅雪峰: ...") and wrapped/split-line ("梅雪峰" + "收到...") timeline comments.
+    fun timelineCommentVisible(lines: Lines, stampY: Int, commentText: String): Boolean {
+        val expectedBody = VerifiedSendOcrPolicy.canonicalForCompare(commentText.compactText())
+        val authorCompact = alias.compactText()
+        val area = lines.filter { it.cy in (stampY + 12)..minOf(965, stampY + 260) && it.boundsNorm[0] in 130..290 && it.label.isNotEmpty() }
+            .sortedBy { it.cy }
+        val newAuthorLine = Regex("""^[^:：\n]{1,24}[:：].*""")
+        for (idx in area.indices) {
+            val first = area[idx]
+            val colonSingle = first.label.startsWith("$authorCompact:") || first.label.startsWith("$authorCompact：")
+            val exactAuthorOnly = first.label == authorCompact
+            if (!colonSingle && !exactAuthorOnly) continue
+            val firstClean = if (exactAuthorOnly) "" else first.label.substring(authorCompact.length + 1)
+            if (firstClean.isNotEmpty() &&
+                VerifiedSendOcrPolicy.canonicalForCompare(firstClean) == expectedBody) {
+                return true
+            }
+            val combined = StringBuilder(firstClean)
+            var prevCy = first.cy
+            for (nextIdx in (idx + 1) until area.size) {
+                val next = area[nextIdx]
+                if (next.cy - prevCy !in 14..52) break
+                if (next.label == authorCompact || newAuthorLine.matches(next.label)) break
+                combined.append(next.label)
+                prevCy = next.cy
+                val canonicalCombined = VerifiedSendOcrPolicy.canonicalForCompare(combined.toString())
+                if (canonicalCombined == expectedBody) {
+                    return true
+                }
+                if (!expectedBody.startsWith(canonicalCombined)) break
+            }
+        }
+        return false
     }
 
     fun menu(lines: Lines, y: Int): OcrLineBlock? {

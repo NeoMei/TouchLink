@@ -219,4 +219,96 @@ class TrialPolicyTest {
         assertNull(cleanupTrialDraft(true, true) { error("send already attempted") })
         assertEquals(false, cleanupTrialDraft(true, false) { false })
     }
+
+    @Test fun groupNoticeSupportsMentionPrefixAndMultilineAndMultilineBubbleMatch() {
+        val prefixed = msg.copy(fullText = "[3条][有人@我]小李: @小明，\n请看这里！")
+        val notice = p.notice(prefixed, now)
+        assertNotNull(notice)
+        assertTrue(notice!!.mention)
+        assertEquals("小李", notice.sender)
+
+        val title = line("Demo 群（3）", 385, 80, width = 230)
+        val sender = line("小李", 160, 260)
+        val line1 = line("@小明,", 188, 298, 1)
+        val line2 = line("请看这里!", 192, 336, 1)
+        assertTrue(p.matches(listOf(title, sender, line1, line2), notice))
+
+        val earlier = line("无关旧消息", 188, 200, 1)
+        assertTrue(p.matches(listOf(title, earlier, sender, line1, line2), notice))
+        assertFalse(p.matches(listOf(title, sender, line1), notice))
+    }
+
+    @Test fun momentSupportsHoursClockPhotoOffsetAndSplitLineReadback() {
+        val baseStamp = java.time.LocalDateTime.of(2027, 1, 5, 11, 20)
+            .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val scope = p.copy(after = baseStamp - 10 * 3_600_000L)
+        val who = line(scope.author, 170, 210)
+        val marker = line(scope.marker, 170, 244)
+        val photoStamp = line("2小时前", 170, 560)
+        val secondPostStamp = line("3小时前", 170, 790)
+        assertSame(photoStamp, scope.moment(listOf(who, marker, photoStamp, secondPostStamp), baseStamp))
+
+        val todayClock = line("11:16", 170, 560)
+        assertSame(todayClock, scope.moment(listOf(who, marker, todayClock), baseStamp))
+
+        val staleClock = line("01:00", 170, 560)
+        assertNull(scope.moment(listOf(who, marker, staleClock), baseStamp))
+
+        assertTrue(scope.timelineCommentVisible(
+            listOf(photoStamp, line("小明:", 160, 610), line("收到,朋友圈测试成功", 160, 646)),
+            photoStamp.cy,
+            "收到，朋友圈测试成功",
+        ))
+        assertTrue(scope.timelineCommentVisible(
+            listOf(photoStamp, line("小明: 收到，朋友圈测试成功", 160, 610)),
+            photoStamp.cy,
+            "收到，朋友圈测试成功",
+        ))
+        assertFalse(scope.timelineCommentVisible(
+            listOf(photoStamp, line("小张: 收到，朋友圈测试成功", 160, 610)),
+            photoStamp.cy,
+            "收到，朋友圈测试成功",
+        ))
+        assertFalse(scope.timelineCommentVisible(
+            listOf(photoStamp, line("小明同学: 收到，朋友圈测试成功", 160, 610)),
+            photoStamp.cy,
+            "收到，朋友圈测试成功",
+        ))
+        assertFalse(scope.timelineCommentVisible(
+            listOf(photoStamp, line("小明: 旧评论", 160, 610), line("小张: 收到，朋友圈测试成功", 160, 646)),
+            photoStamp.cy,
+            "收到，朋友圈测试成功",
+        ))
+    }
+
+    @Test fun semanticDetailWorksWithoutFixedRasterAndMatchesSplitLineWithPhotoOffset() {
+        val postAt = java.time.LocalDateTime.of(2027, 1, 5, 11, 16, 10)
+            .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val scope = p.copy(after = postAt - 600_000L)
+        val detailLines = listOf(
+            line("详情", 450, 79),
+            line(scope.author, 156, 135),
+            line(scope.marker, 156, 168),
+            line("11:16", 156, 460),
+        )
+        assertTrue(scope.semanticDetailCandidate(detailLines, postAt + 120_000L))
+        assertFalse(scope.semanticDetailCandidate(detailLines + line("另一段正文", 156, 200), postAt + 120_000L))
+        assertFalse(scope.semanticDetailCandidate(detailLines + line("已有评论", 240, 540), postAt + 120_000L))
+
+        val withPhotoComment = listOf(
+            line(scope.author, 156, 135),
+            line(scope.marker, 155, 166),
+            line(scope.alias, 249, 520),
+            line("11:18", 849, 520),
+            line("收到,", 248, 550),
+            line("朋友圈测试成功", 250, 582),
+        )
+        assertTrue(scope.detailCommentVisible(withPhotoComment, "收到，朋友圈测试成功", postAt + 120_000L, postAt + 125_000L))
+        assertFalse(scope.detailCommentVisible(
+            withPhotoComment.dropLast(1) + line("错误回复", 250, 582),
+            "收到，朋友圈测试成功",
+            postAt + 120_000L,
+            postAt + 125_000L,
+        ))
+    }
 }
