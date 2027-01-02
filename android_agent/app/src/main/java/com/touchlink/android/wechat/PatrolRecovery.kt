@@ -488,13 +488,8 @@ internal object PatrolRecovery {
             "^\\d{4}[-/]\\d{1,2}[-/]\\d{1,2}(?:\\s+(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}[:：]\\d{2})?$"
     )
 
-    private fun canonicalSelfAnchor(text: String): String =
-        text.trim()
-            .replace('，', ',')
-            .replace('？', '?')
-            .replace('！', '!')
-            .replace('～', '~')
-            .replace('〜', '~')
+    internal fun canonicalMediaText(text: String): String =
+        VerifiedSendOcrPolicy.canonicalForCompare(text).replace('～', '~').replace('〜', '~')
 
     /**
      * Read-only reconciliation proof when the server's latest confirmed inbound event is a
@@ -534,7 +529,7 @@ internal object PatrolRecovery {
         if (lastRightRawIdx < 0) return false
         val selfAnchor = parsed.items[lastRightRawIdx]
         if (!selfAnchor.hasBubbleContainerProof ||
-            VerifiedOperatorCommand.digest(canonicalSelfAnchor(selfAnchor.text)) != mediaSelfProof
+            VerifiedOperatorCommand.digest(canonicalMediaText(selfAnchor.text)) != mediaSelfProof
         ) return false
         val afterSelfAll = parsed.items.subList(lastRightRawIdx + 1, parsed.items.size)
         val trailingRaw = ArrayList<WeChatChatBackfillVerifier.ParsedChatItem>(afterSelfAll.size)
@@ -561,7 +556,7 @@ internal object PatrolRecovery {
         }
         if (trailing.isEmpty()) return false
         if (trailing.zipWithNext().any { (a, b) -> a.bounds[1] > b.bounds[1] }) return false
-        val digests = trailing.map { VerifiedOperatorCommand.digest(it.text.trim()) }
+        val digests = trailing.map { VerifiedOperatorCommand.digest(canonicalMediaText(it.text)) }
         val sequenceDigest = VerifiedOperatorCommand.digest(digests.joinToString(""))
         if (sequenceDigest !in mediaSeqProofs) return false
         if (trailing.size == 1) {
@@ -579,14 +574,28 @@ internal object PatrolRecovery {
             if (box.size != 4) return false
             val media = block.historyMediaBoundaryObservation
             if (media != null) {
-                if (media.status == HistoryMediaBoundaryStatus.UNIQUE_COMPLETE &&
-                    media.candidateCount == 1 &&
-                    media.hasInputBarStructure &&
-                    !media.hasUnexplainedContentBelowMedia &&
-                    media.hasNeutralBottomWhitespace &&
-                    media.mediaBoundsNorm.size == 4 &&
-                    media.mediaBoundsNorm[3] <= lastBottom + 20
-                ) {
+                val explicitCardCovered =
+                    media.status == HistoryMediaBoundaryStatus.UNIQUE_COMPLETE &&
+                        media.candidateCount == 1 &&
+                        media.hasInputBarStructure &&
+                        !media.hasUnexplainedContentBelowMedia &&
+                        media.hasNeutralBottomWhitespace &&
+                        media.mediaBoundsNorm.size == 4 &&
+                        media.mediaBoundsNorm[3] <= lastBottom + 20
+                val inputTopNorm = if (media.frameHeightPx > 0 && media.inputBarTopPx > 0) {
+                    (media.inputBarTopPx * 1000) / media.frameHeightPx
+                } else {
+                    -1
+                }
+                val boxedFlushToInputBar =
+                    media.status == HistoryMediaBoundaryStatus.NONE &&
+                        media.candidateCount == 0 &&
+                        media.hasInputBarStructure &&
+                        !media.hasUnexplainedContentBelowMedia &&
+                        trailing.all { it.hasBubbleContainerProof } &&
+                        lastBottom in 865..895 &&
+                        inputTopNorm in lastBottom..(lastBottom + 35)
+                if (explicitCardCovered || boxedFlushToInputBar) {
                     sawVerifiedMediaCoverage = true
                 } else {
                     return false

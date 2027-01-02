@@ -5912,7 +5912,9 @@ class AgentForegroundService : Service() {
                 }
                 val seqMatched = if (mediaSeqProofs.isNotEmpty() && trailingAfterSelf.isNotEmpty()) {
                     val seqDigest = VerifiedOperatorCommand.digest(
-                        trailingAfterSelf.joinToString("") { VerifiedOperatorCommand.digest(it.text.trim()) }
+                        trailingAfterSelf.joinToString("") {
+                            VerifiedOperatorCommand.digest(PatrolRecovery.canonicalMediaText(it.text))
+                        }
                     )
                     seqDigest in mediaSeqProofs
                 } else false
@@ -5921,16 +5923,16 @@ class AgentForegroundService : Service() {
                 }
                 val selfMatched = mediaSelfProof != null && lastRightBubble != null &&
                     lastRightBubble.hasBubbleContainerProof &&
-                    VerifiedOperatorCommand.digest(
-                        lastRightBubble.text.trim()
-                            .replace('，', ',').replace('？', '?').replace('！', '!')
-                            .replace('～', '~').replace('〜', '~')
-                    ) == mediaSelfProof
+                    VerifiedOperatorCommand.digest(PatrolRecovery.canonicalMediaText(lastRightBubble.text)) == mediaSelfProof
+                val inTopNorm = mediaObs?.let {
+                    if (it.frameHeightPx > 0 && it.inputBarTopPx > 0) (it.inputBarTopPx * 1000) / it.frameHeightPx else -1
+                } ?: -1
                 AgentRuntime.log(
                     "AUTO_DUTY",
                     "patrol_reconcile_passive_candidates cands=${candidates.size} vis=${visibleBubbles.size} " +
                         "media=${mediaSummaryProof != null}:${mediaSeqProofs.size}:$seqMatched:$selfMatched:${trailingAfterSelf.size} " +
-                        "endY2=${tail?.bounds?.getOrNull(3)} box=${tail?.hasBubbleContainerProof} " +
+                        "sLen=${lastRightBubble?.text?.length ?: -1} bLens=${trailingAfterSelf.joinToString(".") { it.text.length.toString() }} " +
+                        "endY2=${tail?.bounds?.getOrNull(3)} inTop=$inTopNorm box=${tail?.hasBubbleContainerProof} " +
                         "corrob=${tail?.hasCorroboratedConfidence} unc=${parsedBubbles.uncertainDetail} " +
                         "mStat=${mediaObs?.status} mUnexp=${mediaObs?.hasUnexplainedContentBelowMedia} " +
                         "mY2=${mediaObs?.mediaBoundsNorm?.getOrNull(3)} " +
