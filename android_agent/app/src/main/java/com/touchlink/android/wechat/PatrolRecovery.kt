@@ -751,39 +751,44 @@ internal object PatrolMediaDedup {
         richMediaHint: String,
         hasFreshNotif: Boolean,
         notifPostMs: Long,
+        homeTriggerAtMs: Long,
+        homeUnreadCount: Int,
         screenDigest: String,
     ): String {
         val normHint = WeChatOcrChatNavigator.normalizeBubbleKey(richMediaHint)
         return if (hasFreshNotif && notifPostMs > 0L) {
             "notif:$notifPostMs:$normHint"
         } else {
-            "home:$normHint:$screenDigest"
+            "home:$homeTriggerAtMs:$homeUnreadCount:$normHint:${screenDigest.take(16)}"
         }
     }
 
     fun mediaDedupeNonce(
         hasFreshNotif: Boolean,
         notifPostMs: Long,
+        homeTriggerAtMs: Long,
+        homeUnreadCount: Int,
         screenDigest: String,
     ): String = if (hasFreshNotif && notifPostMs > 0L) {
         "notif_$notifPostMs"
     } else {
-        "scr_${screenDigest.take(16)}"
+        "home_${homeTriggerAtMs}_${homeUnreadCount}_${screenDigest.take(8)}"
     }
 
     fun shouldSynthesizeRichMedia(
         richMediaHint: String,
         hasFreshNotif: Boolean,
+        notifPostMs: Long,
         hasUnreadHomeEvidence: Boolean,
+        homeTriggerAtMs: Long,
         triggerKey: String,
-        screenDigest: String,
         lastTriggerKey: String?,
-        lastScreenDigest: String?,
     ): Boolean {
         if (richMediaHint.isBlank()) return false
-        if (!hasFreshNotif && !hasUnreadHomeEvidence) return false
+        val validNotif = hasFreshNotif && notifPostMs > 0L
+        val validHome = hasUnreadHomeEvidence && homeTriggerAtMs > 0L
+        if (!validNotif && !validHome) return false
         if (!lastTriggerKey.isNullOrBlank() && lastTriggerKey == triggerKey) return false
-        if (!hasFreshNotif && !lastScreenDigest.isNullOrBlank() && lastScreenDigest == screenDigest) return false
         return true
     }
 }

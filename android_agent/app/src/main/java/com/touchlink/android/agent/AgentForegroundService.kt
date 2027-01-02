@@ -4052,7 +4052,6 @@ class AgentForegroundService : Service() {
     private val deliveredBubbleNormsByContact = ConcurrentHashMap<String, LinkedHashSet<String>>()
     private val deliveredAfterSelfPairByContact = ConcurrentHashMap<String, Pair<String, Int>>()
     private val lastMediaSynthTriggerKeyByContact = ConcurrentHashMap<String, String>()
-    private val lastMediaSynthScreenDigestByContact = ConcurrentHashMap<String, String>()
     private val hydratedDedupScopeKeyByContact = ConcurrentHashMap<String, String>()
     private val unreadHomeTriggerAtMs = ConcurrentHashMap<String, Long>()
     private val unreadHomeTriggerCountByContact = ConcurrentHashMap<String, Int>()
@@ -4441,7 +4440,6 @@ class AgentForegroundService : Service() {
         deliveredBubbleNormsByContact.clear()
         deliveredAfterSelfPairByContact.clear()
         lastMediaSynthTriggerKeyByContact.clear()
-        lastMediaSynthScreenDigestByContact.clear()
         hydratedDedupScopeKeyByContact.clear()
         lastSeenHomePreviewByContact.clear()
         checkedServerTailPairByContact.clear()
@@ -4491,8 +4489,6 @@ class AgentForegroundService : Service() {
             if (selfKey.isNotEmpty() && selfOcc >= 0 && deliveredAfterSelfPairByContact[sid] == null) {
                 deliveredAfterSelfPairByContact[sid] = selfKey to selfOcc
             }
-            val mediaScreen = obj.optString("mediaScreen", "").trim()
-            if (mediaScreen.isNotEmpty()) lastMediaSynthScreenDigestByContact[sid] = mediaScreen
             val mediaTrigger = obj.optString("mediaTrigger", "").trim()
             if (mediaTrigger.isNotEmpty()) lastMediaSynthTriggerKeyByContact[sid] = mediaTrigger
         }
@@ -4511,7 +4507,6 @@ class AgentForegroundService : Service() {
                 put("selfKey", k)
                 put("selfOcc", o)
             }
-            put("mediaScreen", lastMediaSynthScreenDigestByContact[sid].orEmpty())
             put("mediaTrigger", lastMediaSynthTriggerKeyByContact[sid].orEmpty())
         }
         runCatching { dedupPrefs().edit().putString(scopeKey, obj.toString()).apply() }
@@ -5563,6 +5558,7 @@ class AgentForegroundService : Service() {
                 unreadHomePreviewByContact.remove(sid)
                 unreadHomeHasEvidenceByContact.remove(sid)
             }
+            val homeTriggerAtMs = unreadHomeTriggerAtMs[sid] ?: 0L
             val unreadHomeCount = unreadHomeTriggerCountByContact[sid] ?: 0
             val hasUnreadHomeEvidence = unreadHomeHasEvidenceByContact[sid] == true
             val unreadHomePreview = unreadHomePreviewByContact[sid].orEmpty().trim()
@@ -5786,7 +5782,7 @@ class AgentForegroundService : Service() {
 
             var extraNormKeysToMark: List<String> = emptyList()
             var screenTailOverride: String? = null
-            var synthMediaTriggerToRecord: Pair<String, String>? = null
+            var synthMediaTriggerToRecord: String? = null
             val screenContentDigest = PatrolMediaDedup.screenContentDigest(visibleBubbles, frame.blocks)
             val notifPostMs = if (hasFreshNotif) recentNotif?.second ?: 0L else 0L
             val candidates: List<WeChatOcrChatNavigator.InboundBubbleCandidate> = when {
@@ -5795,16 +5791,18 @@ class AgentForegroundService : Service() {
                         richMediaHint = richMediaHint,
                         hasFreshNotif = hasFreshNotif,
                         notifPostMs = notifPostMs,
+                        homeTriggerAtMs = homeTriggerAtMs,
+                        homeUnreadCount = unreadHomeCount,
                         screenDigest = screenContentDigest,
                     )
                     if (!PatrolMediaDedup.shouldSynthesizeRichMedia(
                             richMediaHint = richMediaHint,
                             hasFreshNotif = hasFreshNotif,
+                            notifPostMs = notifPostMs,
                             hasUnreadHomeEvidence = hasUnreadHomeEvidence,
+                            homeTriggerAtMs = homeTriggerAtMs,
                             triggerKey = triggerKey,
-                            screenDigest = screenContentDigest,
                             lastTriggerKey = lastMediaSynthTriggerKeyByContact[sid],
-                            lastScreenDigest = lastMediaSynthScreenDigestByContact[sid],
                         )
                     ) {
                         emptyList()
@@ -5822,6 +5820,8 @@ class AgentForegroundService : Service() {
                         val nonce = PatrolMediaDedup.mediaDedupeNonce(
                             hasFreshNotif = hasFreshNotif,
                             notifPostMs = notifPostMs,
+                            homeTriggerAtMs = homeTriggerAtMs,
+                            homeUnreadCount = unreadHomeCount,
                             screenDigest = screenContentDigest,
                         )
                         val synthText = "客户发来消息：$richMediaHint"
@@ -5830,7 +5830,7 @@ class AgentForegroundService : Service() {
                             emptyList()
                         } else {
                             screenTailOverride = richMediaHint
-                            synthMediaTriggerToRecord = triggerKey to screenContentDigest
+                            synthMediaTriggerToRecord = triggerKey
                             listOf(
                                 WeChatOcrChatNavigator.InboundBubbleCandidate(
                                     text = synthText,
@@ -5948,9 +5948,8 @@ class AgentForegroundService : Service() {
                         deliveredAfterSelfPairByContact[sid] = cand.rightSelfAnchorKey to cand.occurrenceAfterRightSelf
                     }
                     lastCustomerTailAnchor[sid] = screenTailOverride ?: cand.text
-                    synthMediaTriggerToRecord?.let { (tKey, scrDigest) ->
+                    synthMediaTriggerToRecord?.let { tKey ->
                         lastMediaSynthTriggerKeyByContact[sid] = tKey
-                        lastMediaSynthScreenDigestByContact[sid] = scrDigest
                     }
                     persistPatrolDedup(activeContact.subscriptionId, activeContact.bindingVersion, sid)
                     AgentRuntime.log(
