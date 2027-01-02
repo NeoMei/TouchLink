@@ -517,13 +517,30 @@ _OCR_PUNCTUATION = str.maketrans("，？！", ",?!")
 _SYNTHETIC_RICH_MEDIA_SUMMARY_RE = re.compile(
     r"^客户发来消息：\[(视频号|视频|图片|动画表情|语音|音乐|链接|小程序|文件|位置|聊天记录|名片|直播)\]"
 )
-_MAX_MEDIA_SEQ_PROOFS = 2
+_CHANNELS_CREATOR_RE = re.compile(r"^客户发来消息：\[视频号\]\s*(.{2,40}?)的视频$")
+_MAX_MEDIA_SEQ_PROOFS = 4
 _MAX_MEDIA_BURST_ITEMS = 6
 _MEDIA_BURST_GAP_SEC = 5.0
 
 
 def _is_synthetic_rich_media_summary(text: str) -> bool:
     return bool(_SYNTHETIC_RICH_MEDIA_SUMMARY_RE.match((text or "").strip()))
+
+
+def _channels_footer_creator(summary: str, tail_line: str) -> str | None:
+    m = _CHANNELS_CREATOR_RE.match((summary or "").strip())
+    if not m:
+        return None
+    creator = m.group(1).strip()
+    c_canon = _canonical_media_text(creator)
+    t_canon = _canonical_media_text(tail_line)
+    if len(c_canon) < 3 or len(t_canon) > 32 or c_canon == t_canon:
+        return None
+    if abs(len(t_canon) - len(c_canon)) > 4:
+        return None
+    if difflib.SequenceMatcher(None, t_canon, c_canon).ratio() >= 0.65:
+        return creator
+    return None
 
 
 _MEDIA_CANONICAL_PUNCT = str.maketrans("，。！？：；（）【】、～〜", ",.!?:;()[],~~")
@@ -795,10 +812,17 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
                         break
                     current_seq.extend(burst)
                     candidate_seqs = [seq + list(burst) for seq in candidate_seqs]
-                seq_digests: list[str] = []
+                expanded_seqs: list[list[str]] = []
                 for seq_texts in candidate_seqs:
                     if not seq_texts or len(seq_texts) > _MAX_MEDIA_BURST_ITEMS:
                         continue
+                    expanded_seqs.append(seq_texts)
+                    if len(seq_texts) >= 2:
+                        creator = _channels_footer_creator(event.content_text, seq_texts[-1])
+                        if creator:
+                            expanded_seqs.append(seq_texts[:-1] + [creator])
+                seq_digests: list[str] = []
+                for seq_texts in expanded_seqs:
                     dig = _sequence_digest(seq_texts)
                     if dig not in seq_digests:
                         seq_digests.append(dig)

@@ -722,7 +722,7 @@ async def test_synthetic_media_tail_proofs_bind_verified_card_bubbles_and_fail_c
                 needs_unread_reconcile=True,
                 channel_config_json=_base_perm_config(),
             )
-            summary = "客户发来消息：[视频号] 测试博主视频"
+            summary = "客户发来消息：[视频号] 测试博主的视频"
             reply_txt = "您刚发来的消息已收到，稍后为您确认"
             cust = WeChatCsCustomer(
                 subscription_id="s_media",
@@ -788,7 +788,7 @@ async def test_synthetic_media_tail_proofs_bind_verified_card_bubbles_and_fail_c
                 seq=2,
                 binding_version=2,
                 event_type="notification_hint",
-                raw_summary="[视频号] 测试博主视频",
+                raw_summary="[视频号] 测试博主的视频",
                 needs_read_confirm=True,
                 created_at=now - timedelta(minutes=5),
                 meta_json={
@@ -827,8 +827,10 @@ async def test_synthetic_media_tail_proofs_bind_verified_card_bubbles_and_fail_c
             assert proofs["media_summary:quukk2026"] == hashlib.sha256(summary.encode()).hexdigest()
             assert proofs["media_self:quukk2026"] == hashlib.sha256(canon(reply_txt).encode()).hexdigest()
             expected_seq = seq_digest(["视频卡片标题第一行测试", "视频卡片正文描述第二行测试内容", "w 测试博主"])
+            expected_clean_footer_seq = seq_digest(["视频卡片标题第一行测试", "视频卡片正文描述第二行测试内容", "测试博主"])
             assert proofs["media_seq:quukk2026:0"] == expected_seq
-            assert "media_seq:quukk2026:1" not in proofs
+            assert proofs["media_seq:quukk2026:1"] == expected_clean_footer_seq
+            assert "media_seq:quukk2026:2" not in proofs
             # Without a verified preceding self-reply anchor, media proofs must not be emitted.
             sent.status = "failed"
             await session.flush()
@@ -848,10 +850,13 @@ async def test_synthetic_media_tail_proofs_bind_verified_card_bubbles_and_fail_c
             session.add(drift_line)
             await session.flush()
             drift_proofs = await reconcile_tail_proofs(session, sub)
-            assert drift_proofs["media_seq:quukk2026:0"] == seq_digest(
-                ["视频卡片标题第一行测式", "视频卡片正文描述第二行测试内容", "w 测试博主"]
-            )
-            assert drift_proofs["media_seq:quukk2026:1"] == expected_seq
+            emitted_drift = {drift_proofs[f"media_seq:quukk2026:{i}"] for i in range(4) if f"media_seq:quukk2026:{i}" in drift_proofs}
+            assert emitted_drift == {
+                seq_digest(["视频卡片标题第一行测式", "视频卡片正文描述第二行测试内容", "w 测试博主"]),
+                seq_digest(["视频卡片标题第一行测式", "视频卡片正文描述第二行测试内容", "测试博主"]),
+                expected_seq,
+                expected_clean_footer_seq,
+            }
             await session.delete(drift_line)
             await session.flush()
 
