@@ -50,6 +50,27 @@ internal data class TrialPolicy(
             one(marker.compactText(), 140..190, 150..179) && one(time, 140..190, 182..216)
     }
 
+    // Read-only receipt for the first comment on a previously empty detail.
+    // The detail UI puts the nickname and the comment on separate lines.
+    fun detailCommentVisible(lines: Lines, text: String, reserved: Long, now: Long): Boolean {
+        if (reserved <= 0 || now - reserved !in 0..32_000L) return false
+        val post = lines.filter { it.cy in 115..177 && it.boundsNorm[0] in 135..195 }
+        if (post.singleOrNull { it.cy in 119..148 }?.label != author.compactText() ||
+            post.singleOrNull { it.cy in 150..177 }?.label != marker.compactText()) return false
+        val first = lines.filter { it.cy in 220..310 && it.label.isNotEmpty() }
+        val who = first.singleOrNull { it.cy in 236..268 && it.boundsNorm[0] in 215..290 } ?: return false
+        val body = first.singleOrNull { it.cy - who.cy in 18..39 &&
+            abs(it.boundsNorm[0] - who.boundsNorm[0]) < 18 } ?: return false
+        if (who.label != alias.compactText() || body.label.replace('，', ',') != text.compactText().replace('，', ','))
+            return false
+        val stamp = first.singleOrNull { it.boundsNorm[0] in 775..890 && abs(it.cy - who.cy) < 12 } ?: return false
+        val fmt = java.time.format.DateTimeFormatter.ofPattern("HH:mm", java.util.Locale.ROOT)
+            .withZone(java.time.ZoneId.systemDefault())
+        return first.size == 3 && listOf(reserved, now).any {
+            fmt.format(java.time.Instant.ofEpochMilli(it)) == stamp.label.replace('：', ':')
+        }
+    }
+
     // A raster pin is a separate, exact local proof. It covers the entire strip,
     // including the original avatar, timestamp, and empty comment area.
     fun rasterDigest(width: Int, height: Int, argb: IntArray, editor: Boolean = false): String {

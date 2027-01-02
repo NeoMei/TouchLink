@@ -127,6 +127,27 @@ class TrialPolicyTest {
         assertFalse(scope.pinnedDetail(lines, stamp, scope.rasterDigest(2, 1000, pixels)))
     }
 
+    @Test fun detailReceiptRequiresThisPostAndOneAlignedAuthorTimeAndBody() {
+        val at = java.time.LocalDateTime.of(2027, 1, 5, 9, 45, 59)
+            .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val text = "收到，测试"
+        val good = listOf(line(p.author,156,135), line(p.marker,155,166),
+            line(p.alias,249,254), line("09:45",849,253), line(text,248,283))
+        fun visible(lines: Lines) = p.detailCommentVisible(lines, text, at, at + 2000)
+        assertTrue(visible(good))
+        assertTrue(visible(good.take(3) + line("09：46",849,253) + line("收到,测试",248,283)))
+        assertFalse(p.detailCommentVisible(good, text, at, at + 33_000))
+        assertFalse(p.detailCommentVisible(good, text, at, at - 1))
+        for (item in good) {
+            assertFalse(visible(good - item))
+            assertFalse(visible(good + item))
+            assertFalse(visible(good - item + item.copy(text = item.text + "1")))
+        }
+        assertFalse(visible(good.take(3) + line("09:44",849,253) + good.last()))
+        for (bad in listOf(line(text,248,944), line(text,349,283), line(text,248,310)))
+            assertFalse(visible(good.dropLast(1) + bad))
+    }
+
     @Test fun editorPinCannotStandAloneOrAcceptChangedPixels() {
         val pixels = IntArray(2 * 77) { it }
         val digest = p.rasterDigest(2, 1000, pixels, editor = true)

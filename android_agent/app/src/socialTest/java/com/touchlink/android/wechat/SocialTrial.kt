@@ -319,10 +319,12 @@ internal object SocialTrial {
             editAndSend(id, text, false, ::pinned, {
                 !prefs.contains(key) && prefs.edit().putLong(key, System.currentTimeMillis()).commit()
             })
+            stage = "comment_readback"
             val result = frame(id)
-            log(if (isDetail(result.activity) && result.blocks.any {
-                it.cy in 215..830 && it.label.contains(text) && it.label.startsWith(p.alias)
-            }) "comment_visible" else "comment_unknown")
+            val visible = isDetail(result.activity) && p.detailCommentVisible(
+                result.blocks, text, prefs.getLong(key, 0L), System.currentTimeMillis(),
+            )
+            log(if (visible) "comment_visible" else "comment_unknown")
         }
 
         private fun timeline(f: WindowOcrFrame): Boolean = f.activity in setOf(
