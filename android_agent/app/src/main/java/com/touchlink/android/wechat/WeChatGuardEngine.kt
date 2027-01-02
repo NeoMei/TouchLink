@@ -5748,6 +5748,7 @@ class WeChatGuardEngine(
     private var pickerDeadline = 0L
     private var pickerOriginSession: VerifiedContactSession? = null
     private var pickerReturnUntilMs = 0L
+    private var pickerSheetWindowId = -1
 
     internal fun startAttachmentPicker(
         owner: VerifiedContactSession,
@@ -5760,12 +5761,14 @@ class WeChatGuardEngine(
         pickerDeadline = now + 60_000L
         pickerOriginSession = owner
         pickerReturnUntilMs = now + 60_000L
+        pickerSheetWindowId = -1
     }
 
     internal fun finishAttachmentPicker(nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS) = synchronized(lock) {
         val now = resolveWallNow(nowMs)
         pickerSession = null
         pickerDeadline = 0L
+        pickerSheetWindowId = -1
         pickerReturnUntilMs = if (pickerOriginSession != null) now + 10_000L else 0L
     }
 
@@ -5823,14 +5826,33 @@ class WeChatGuardEngine(
             }
         ) return false
         val wxWins = visibleWindows.filter { isWindowWeChatSignal(it) }
-        if (wxWins.size == 2 && enteringPicker && AttachmentPolicy.isTranslucentSheetPicker(effectiveActivity)) {
+        if (wxWins.size in 2..3 && enteringPicker && AttachmentPolicy.isTranslucentSheetPicker(effectiveActivity)) {
             val originId = pinned!!.windowId
-            val hasOrigin = wxWins.any { it.windowId == originId }
             val sheet = wxWins.singleOrNull { it.windowId == effectiveWindowId && it.windowId != originId && it.isFocused }
-            return hasOrigin && sheet != null
+                ?: return false
+            val others = wxWins.filter { it.windowId != sheet.windowId }
+            val validStack = if (AttachmentPolicy.isTranslucentPreviewPicker(effectiveActivity)) {
+                val allowedBackdrop = buildSet {
+                    add(originId)
+                    if (pickerSheetWindowId > 0) add(pickerSheetWindowId)
+                }
+                others.isNotEmpty() && others.all { !it.isFocused && it.windowId in allowedBackdrop }
+            } else {
+                others.size == 1 && others.single().windowId == originId && !others.single().isFocused
+            }
+            if (validStack && !AttachmentPolicy.isTranslucentPreviewPicker(effectiveActivity)) {
+                pickerSheetWindowId = sheet.windowId
+            }
+            return validStack
         }
         if (wxWins.size > 1) return false
-        return wxWins.singleOrNull()?.windowId == effectiveWindowId
+        val soleOk = wxWins.singleOrNull()?.windowId == effectiveWindowId
+        if (soleOk && enteringPicker && AttachmentPolicy.isTranslucentSheetPicker(effectiveActivity) &&
+            !AttachmentPolicy.isTranslucentPreviewPicker(effectiveActivity)
+        ) {
+            pickerSheetWindowId = effectiveWindowId
+        }
+        return soleOk
     }
 
     private fun resolveTranslucentPickerWindowLocked(
@@ -5847,7 +5869,8 @@ class WeChatGuardEngine(
         if (inAppAccountSwitched || currentSource != WeChatWindowSource.PRIMARY_VERIFIED) return null
         val boundId = config.boundWechatId.trim()
         if (boundId.isBlank() || verifiedPrimaryWechatId != boundId || !isMeTabProofWithinConfigTtlLocked(nowMs)) return null
-        if (visibleWindows.size != 2) return null
+        val isPreview = AttachmentPolicy.isTranslucentPreviewPicker(activity)
+        if (visibleWindows.size !in (if (isPreview) 2..3 else 2..2)) return null
         if (visibleWindows.any { w ->
                 !isWindowWeChatSignal(w) ||
                     !w.rootReadable ||
@@ -5856,8 +5879,16 @@ class WeChatGuardEngine(
                     WeChatInAppAccountDetector.hasCloneTitleMarker(w.windowTitle)
             }
         ) return null
-        if (visibleWindows.none { it.windowId == pinned.windowId }) return null
-        return visibleWindows.singleOrNull { it.windowId > 0 && it.windowId != pinned.windowId && it.isFocused }
+        val focused = visibleWindows.singleOrNull { it.windowId > 0 && it.windowId != pinned.windowId && it.isFocused }
+            ?: return null
+        val others = visibleWindows.filter { it.windowId != focused.windowId }
+        val allowedBackdrop = buildSet {
+            add(pinned.windowId)
+            if (isPreview && pickerSheetWindowId > 0) add(pickerSheetWindowId)
+        }
+        if (others.any { it.isFocused || it.windowId !in allowedBackdrop }) return null
+        if (!isPreview && others.none { it.windowId == pinned.windowId }) return null
+        return focused
     }
 
     internal fun isTranslucentAttachmentPicker(
@@ -5867,6 +5898,20 @@ class WeChatGuardEngine(
     ): Boolean = synchronized(lock) {
         val now = resolveWallNow(nowMs)
         isAttachmentPicker(owner, windowId, now) && AttachmentPolicy.isTranslucentSheetPicker(currentActivity)
+    }
+
+    internal fun isKnownAttachmentPickerBackdrop(
+        owner: VerifiedContactSession,
+        windowId: Int,
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
+    ): Boolean = synchronized(lock) {
+        val now = resolveWallNow(nowMs)
+        if (windowId == owner.windowId) return@synchronized true
+        pickerSession == owner &&
+            now in (pickerDeadline - 60_000L)..pickerDeadline &&
+            AttachmentPolicy.isTranslucentPreviewPicker(currentActivity) &&
+            pickerSheetWindowId > 0 &&
+            windowId == pickerSheetWindowId
     }
 
     private fun pickerContactLocked(now: Long): VerifiedContactSession? {
