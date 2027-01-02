@@ -19,11 +19,221 @@ internal object AttachmentPolicy {
         val normalized = if (clean.startsWith('.')) WECHAT_PACKAGE + clean else clean
         return normalized in setOf(
             "com.tencent.mm.plugin.gallery.ui.AlbumPreviewUI",
+            "com.tencent.mm.plugin.gallery.ui.MediaTabAlbumUI",
             "com.tencent.mm.plugin.gallery.ui.ImagePreviewUI",
             "com.tencent.mm.plugin.gallery.ui.VideoPreviewUI",
             "com.tencent.mm.pluginsdk.ui.tools.FileSelectorUI",
             "com.tencent.mm.pluginsdk.ui.tools.NewFileSelectorUI",
         )
+    }
+
+    private val FOLDER_SUFFIX_RE = Regex("""^(TL[0-9a-fA-F]{12})(?:\s*[\(（]\s*1\s*[\)）]|\s+1)?$""")
+
+    fun normalizeOcrLabel(text: String): String =
+        text.trim()
+            .replace("（", "(")
+            .replace("）", ")")
+            .replace(Regex("\\s+"), "")
+
+    fun isSingleSendLabel(text: String): Boolean =
+        normalizeOcrLabel(text) == "发送(1)"
+
+    fun matchesFolderLabel(text: String, folder: String): Boolean {
+        if (!Regex("""^TL[0-9a-f]{12}$""").matches(folder)) return false
+        val m = FOLDER_SUFFIX_RE.matchEntire(text.trim()) ?: return false
+        return m.groupValues[1].equals(folder, ignoreCase = true)
+    }
+
+    /**
+     * Visually locates the dark circular '+' button to the right of the WeChat input box.
+     * Returns normalized (cx, cy) in permille [0..1000], or null if no compact icon matches.
+     */
+    fun findPlusButtonCenterNorm(
+        w: Int,
+        h: Int,
+        inputBoxNorm: IntArray?,
+        isDarkPixel: (px: Int, py: Int) -> Boolean,
+    ): Pair<Int, Int>? {
+        if (w < 200 || h < 400) return null
+        val xStartNorm = ((inputBoxNorm?.getOrNull(2) ?: 775) + 85).coerceIn(875, 920)
+        val yTopNorm = ((inputBoxNorm?.getOrNull(1) ?: 920) - 18).coerceIn(840, 960)
+        val yBotNorm = ((inputBoxNorm?.getOrNull(3) ?: 972) + 18).coerceIn(yTopNorm + 20, 995)
+        val px1 = (xStartNorm * w / 1000).coerceIn(0, w - 1)
+        val px2 = (990 * w / 1000).coerceIn(px1 + 1, w - 1)
+        val py1 = (yTopNorm * h / 1000).coerceIn(0, h - 1)
+        val py2 = (yBotNorm * h / 1000).coerceIn(py1 + 1, h - 1)
+        var minX = Int.MAX_VALUE
+        var maxX = -1
+        var minY = Int.MAX_VALUE
+        var maxY = -1
+        var count = 0
+        for (y in py1..py2 step 2) {
+            for (x in px1..px2 step 2) {
+                if (isDarkPixel(x, y)) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                    count++
+                }
+            }
+        }
+        if (count < 20 || maxX <= minX || maxY <= minY) return null
+        val bwNorm = (maxX - minX) * 1000 / w
+        val bhNorm = (maxY - minY) * 1000 / h
+        if (bwNorm !in 25..105 || bhNorm !in 12..65) return null
+        val cx = ((minX + maxX) * 500) / w
+        val cy = ((minY + maxY) * 500) / h
+        return if (cx in 890..985 && cy in 850..985) cx to cy else null
+    }
+
+    /**
+     * Locates the centered image rect on ImagePreviewUI's dark backdrop when toolbar insets shift it
+     * from geometric screen center, enforcing exact aspect ratio against [expectedRatio].
+     */
+    fun findDarkBackdropMediaRect(
+        w: Int,
+        h: Int,
+        expectedRatio: Float,
+        isContentPixel: (px: Int, py: Int) -> Boolean,
+    ): IntArray? {
+        if (w < 200 || h < 400 || expectedRatio <= 0.1f || expectedRatio > 10f) return null
+        val scanTop = (h * 90) / 1000
+        val scanBot = (h * 860) / 1000
+        val stepX = (w / 90).coerceAtLeast(4)
+        val stepY = (h / 160).coerceAtLeast(4)
+        var topRow = -1
+        var botRow = -1
+        val minRowHits = ((w / stepX) * 0.15f).toInt().coerceAtLeast(4)
+        for (y in scanTop..scanBot step stepY) {
+            var hits = 0
+            for (x in 0 until w step stepX) {
+                if (isContentPixel(x, y)) hits++
+            }
+            if (hits >= minRowHits) {
+                if (topRow < 0) topRow = y
+                botRow = y
+            }
+        }
+        if (topRow < 0 || botRow - topRow < h / 10) return null
+        var leftCol = -1
+        var rightCol = -1
+        val minColHits = (((botRow - topRow) / stepY) * 0.15f).toInt().coerceAtLeast(4)
+        for (x in 0 until w step stepX) {
+            var hits = 0
+            for (y in topRow..botRow step stepY) {
+                if (isContentPixel(x, y)) hits++
+            }
+            if (hits >= minColHits) {
+                if (leftCol < 0) leftCol = x
+                rightCol = x
+            }
+        }
+        if (leftCol < 0 || rightCol - leftCol < w / 5) return null
+        val rw = rightCol - leftCol
+        val rh = botRow - topRow
+        if (abs(rw.toFloat() / rh - expectedRatio) > 0.08f) return null
+        return intArrayOf(leftCol, topRow, rightCol, botRow)
+    }
+
+    /**
+     * Inside a unique single-item staging album folder, verifies that ONLY grid slot 0 (top-left)
+     * is occupied while slots 1..3 on the first row match the uniform empty backdrop.
+     * Returns normalized (cx, cy) tap point inside slot 0 (away from the top-right checkbox), or null.
+     */
+    fun findSingleGridTileCenterNorm(
+        w: Int,
+        h: Int,
+        gridTopNorm: Int,
+        isNonBackground: (px: Int, py: Int) -> Boolean,
+    ): Pair<Int, Int>? {
+        if (w < 200 || h < 400) return null
+        val topNorm = gridTopNorm.coerceIn(95, 170)
+        val tileHeightNorm = ((250f * w) / h).toInt().coerceIn(70, 180)
+        val y1 = ((topNorm + 12) * h / 1000).coerceIn(0, h - 1)
+        val y2 = ((topNorm + tileHeightNorm - 12) * h / 1000).coerceIn(y1 + 10, (h * 450) / 1000)
+        val occupied = BooleanArray(4)
+        for (col in 0 until 4) {
+            val x1 = ((col * 250 + 25) * w / 1000).coerceIn(0, w - 1)
+            val x2 = (((col + 1) * 250 - 25) * w / 1000).coerceIn(x1 + 10, w - 1)
+            var total = 0
+            var nonBg = 0
+            for (y in y1..y2 step 6) {
+                for (x in x1..x2 step 6) {
+                    total++
+                    if (isNonBackground(x, y)) nonBg++
+                }
+            }
+            occupied[col] = total > 0 && nonBg * 100 >= total * 18
+        }
+        if (!occupied[0] || occupied[1] || occupied[2] || occupied[3]) return null
+        // Tap slightly below-left of slot 0 center to stay clear of the top-right selection circle.
+        val cx = 110
+        val cy = topNorm + (tileHeightNorm * 58) / 100
+        return cx to cy
+    }
+
+    /**
+     * Detects candidate right-side outgoing image bubble rects in [msgTopPx..msgBottomPx]
+     * strictly left of the self avatar gutter (x in 38%..85.5% of screen width).
+     */
+    fun findRightOutgoingImageRects(
+        w: Int,
+        h: Int,
+        msgTopPx: Int,
+        msgBottomPx: Int,
+        isCanvasPixel: (px: Int, py: Int) -> Boolean,
+    ): List<IntArray> {
+        if (w < 200 || h < 400 || msgBottomPx <= msgTopPx + w / 8) return emptyList()
+        val rxStart = (w * 380) / 1000
+        val rxEnd = (w * 855) / 1000
+        val stepX = (w / 100).coerceAtLeast(4)
+        val stepY = (h / 200).coerceAtLeast(4)
+        val minRowNonCanvas = ((rxEnd - rxStart) / stepX / 5).coerceAtLeast(4)
+        val bands = mutableListOf<Pair<Int, Int>>()
+        var bandStart = -1
+        var gapRows = 0
+        for (y in msgTopPx..msgBottomPx step stepY) {
+            var nonCanvas = 0
+            for (x in rxStart..rxEnd step stepX) {
+                if (!isCanvasPixel(x, y)) nonCanvas++
+            }
+            if (nonCanvas >= minRowNonCanvas) {
+                if (bandStart < 0) bandStart = y
+                gapRows = 0
+            } else if (bandStart >= 0) {
+                gapRows++
+                if (gapRows >= 2) {
+                    val bandEnd = y - gapRows * stepY
+                    if (bandEnd - bandStart >= w / 8) bands += bandStart to bandEnd
+                    bandStart = -1
+                    gapRows = 0
+                }
+            }
+        }
+        if (bandStart >= 0 && msgBottomPx - bandStart >= w / 8) {
+            bands += bandStart to msgBottomPx
+        }
+        val rects = mutableListOf<IntArray>()
+        for ((by1, by2) in bands) {
+            var left = -1
+            var right = -1
+            val minColHits = (((by2 - by1) / stepY) * 0.25f).toInt().coerceAtLeast(3)
+            for (x in rxStart..rxEnd step stepX) {
+                var hits = 0
+                for (y in by1..by2 step stepY) {
+                    if (!isCanvasPixel(x, y)) hits++
+                }
+                if (hits >= minColHits) {
+                    if (left < 0) left = x
+                    right = x
+                }
+            }
+            if (left >= 0 && right - left >= w / 6 && (left + right) / 2 > w / 2) {
+                rects += intArrayOf(left, by1, right, by2)
+            }
+        }
+        return rects
     }
 
     fun valid(filename: String, type: String, kind: String, original: Boolean, size: Int): Boolean =

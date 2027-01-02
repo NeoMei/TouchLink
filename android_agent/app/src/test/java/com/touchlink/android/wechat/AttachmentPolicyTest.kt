@@ -21,6 +21,7 @@ class AttachmentPolicyTest {
     @Test fun restrictsPickerToKnownWeChatActivities() {
         assertTrue(AttachmentPolicy.isPicker("com.tencent.mm.plugin.gallery.ui.ImagePreviewUI"))
         assertTrue(AttachmentPolicy.isPicker(".plugin.gallery.ui.AlbumPreviewUI"))
+        assertTrue(AttachmentPolicy.isPicker(".plugin.gallery.ui.MediaTabAlbumUI"))
         assertTrue(AttachmentPolicy.isPicker(".pluginsdk.ui.tools.FileSelectorUI"))
         assertFalse(AttachmentPolicy.isPicker("com.tencent.mm.ui.LauncherUI"))
         assertFalse(AttachmentPolicy.isPicker("com.android.documentsui.picker.PickActivity"))
@@ -64,5 +65,65 @@ class AttachmentPolicyTest {
         assertFalse(AttachmentPolicy.matches(pixels, pixels.reversedArray()))
         assertFalse(AttachmentPolicy.matches(IntArray(256), IntArray(256)))
         assertFalse(AttachmentPolicy.matches(pixels, intArrayOf()))
+    }
+
+    @Test fun ocrFolderAndSingleSendLabelsFailClosed() {
+        val folder = "TL1234567890ab"
+        assertTrue(AttachmentPolicy.matchesFolderLabel("TL1234567890ab", folder))
+        assertTrue(AttachmentPolicy.matchesFolderLabel("TL1234567890ab (1)", folder))
+        assertTrue(AttachmentPolicy.matchesFolderLabel("TL1234567890AB（1）", folder))
+        assertTrue(AttachmentPolicy.matchesFolderLabel("TL1234567890ab 1", folder))
+        assertFalse(AttachmentPolicy.matchesFolderLabel("TL1234567890ab (2)", folder))
+        assertFalse(AttachmentPolicy.matchesFolderLabel("TL1234567890ac", folder))
+        assertFalse(AttachmentPolicy.matchesFolderLabel("Download", folder))
+        assertFalse(AttachmentPolicy.matchesFolderLabel("TL1234567890ab", "not-a-token"))
+
+        assertTrue(AttachmentPolicy.isSingleSendLabel("发送(1)"))
+        assertTrue(AttachmentPolicy.isSingleSendLabel("发送（1）"))
+        assertTrue(AttachmentPolicy.isSingleSendLabel(" 发送 ( 1 ) "))
+        assertFalse(AttachmentPolicy.isSingleSendLabel("发送"))
+        assertFalse(AttachmentPolicy.isSingleSendLabel("发送(2)"))
+        assertFalse(AttachmentPolicy.isSingleSendLabel("发送(10)"))
+    }
+
+    @Test fun visualLocatorsEnforceGeometryAndSingleItemConstraints() {
+        // Plus button located right of white input bar [123, 925, 775, 970] at (905..972, 932..962)
+        val plus = AttachmentPolicy.findPlusButtonCenterNorm(1080, 2376, intArrayOf(123, 925, 775, 970)) { x, y ->
+            x in 978..1050 && y in 2215..2287
+        }
+        assertNotNull(plus)
+        assertTrue(plus!!.first in 930..946 && plus.second in 940..954)
+        assertNull(AttachmentPolicy.findPlusButtonCenterNorm(1080, 2376, intArrayOf(123, 925, 775, 970)) { _, _ -> false })
+
+        // Single grid tile in slot 0 only; rejects if slot 1 is also occupied
+        val singleTile = AttachmentPolicy.findSingleGridTileCenterNorm(1080, 2376, 120) { x, y ->
+            x in 10..260 && y in 290..540
+        }
+        assertNotNull(singleTile)
+        assertEquals(110, singleTile!!.first)
+        val multiTile = AttachmentPolicy.findSingleGridTileCenterNorm(1080, 2376, 120) { x, y ->
+            (x in 10..260 || x in 280..530) && y in 290..540
+        }
+        assertNull(multiTile)
+
+        // Dark backdrop preview rect with 1.5 ratio (900x600 scaled to 1080x720)
+        val rect = AttachmentPolicy.findDarkBackdropMediaRect(1080, 2376, 1.5f) { x, y ->
+            x in 0..1079 && y in 800..1520
+        }
+        assertNotNull(rect)
+        // Wrong aspect ratio must fail closed
+        assertNull(AttachmentPolicy.findDarkBackdropMediaRect(1080, 2376, 0.75f) { x, y ->
+            x in 0..1079 && y in 800..1520
+        })
+
+        // Right-side outgoing image bubble detection ignores left-side bubbles
+        val rightRects = AttachmentPolicy.findRightOutgoingImageRects(1080, 2376, 330, 2150) { x, y ->
+            !(x in 520..900 && y in 1400..1650)
+        }
+        assertEquals(1, rightRects.size)
+        val leftOnly = AttachmentPolicy.findRightOutgoingImageRects(1080, 2376, 330, 2150) { x, y ->
+            !(x in 150..480 && y in 1400..1650)
+        }
+        assertTrue(leftOnly.isEmpty())
     }
 }
