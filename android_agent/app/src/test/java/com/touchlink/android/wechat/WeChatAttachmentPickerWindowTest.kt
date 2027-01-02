@@ -246,4 +246,64 @@ class WeChatAttachmentPickerWindowTest {
         assertNull(engine.attachmentContact(now + 71_250L))
         assertFalse(engine.allowAttachmentTap(owner3, now + 71_250L))
     }
+
+    @Test
+    fun translucentLocalMediaPickerSheetPreservesOriginAndRejectsForeignOrCloneStack() {
+        val engine = newEngine()
+        val now = System.currentTimeMillis()
+        val owner = setupVerifiedCustomerChat(engine, baseMs = now - 2_000L, chatWinId = 601)
+        engine.startAttachmentPicker(owner, nowMs = now)
+
+        // Two-window stack: unfocused origin chat (601) behind focused LocalMediaPickerUI sheet (602, isDialog=true)
+        val sheetMeta = winMeta(602).copy(isDialog = true, isFocused = true, isActive = true)
+        val originBehind = winMeta(601).copy(isFocused = false, isActive = false)
+        val enterSheet = engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = "com.tencent.mm.plugin.picker.LocalMediaPickerUI",
+                windowId = 602,
+                nodes = emptyList(),
+                visibleWindows = listOf(sheetMeta, originBehind),
+                nowMs = now + 200L,
+            ),
+        )
+        assertTrue(enterSheet.allowed)
+        assertTrue(engine.isAttachmentPicker(owner, 602, now + 220L))
+        assertTrue(engine.isTranslucentAttachmentPicker(owner, 602, now + 220L))
+        assertTrue(engine.allowAttachmentTap(owner, now + 220L))
+
+        // Fullscreen ImagePreviewUI transition from sheet stays verified
+        val enterPreview = engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = "com.tencent.mm.plugin.gallery.ui.ImagePreviewUI",
+                windowId = 603,
+                nodes = emptyList(),
+                visibleWindows = listOf(winMeta(603)),
+                nowMs = now + 400L,
+            ),
+        )
+        assertTrue(enterPreview.allowed)
+        assertTrue(engine.isAttachmentPicker(owner, 603, now + 420L))
+        assertFalse(engine.isTranslucentAttachmentPicker(owner, 603, now + 420L))
+
+        // Two-window stack with a non-origin WeChat window (e.g. split screen or second chat) must fail closed!
+        val owner2 = setupVerifiedCustomerChat(engine, baseMs = now + 5_000L, chatWinId = 701)
+        engine.startAttachmentPicker(owner2, nowMs = now + 6_000L)
+        val badTwoWin = engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = "com.tencent.mm.plugin.picker.LocalMediaPickerUI",
+                windowId = 702,
+                nodes = emptyList(),
+                visibleWindows = listOf(
+                    winMeta(702).copy(isDialog = true, isFocused = true),
+                    winMeta(999).copy(isFocused = false),
+                ),
+                nowMs = now + 6_200L,
+            ),
+        )
+        assertFalse(badTwoWin.allowed)
+        assertFalse(engine.isAttachmentPicker(owner2, 702, now + 6_220L))
+    }
 }

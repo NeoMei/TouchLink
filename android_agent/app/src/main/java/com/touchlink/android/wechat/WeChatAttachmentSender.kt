@@ -157,11 +157,34 @@ internal object WeChatAttachmentSender {
         fun valid(): Boolean = verifiedWindow() != null
 
         private fun verifiedWindow(): Int? {
-            val m = svc.getVisibleAppWindowMetas().singleOrNull() ?: return null
+            val metas = svc.getVisibleAppWindowMetas()
+            val (m, allowSheet) = when (metas.size) {
+                1 -> {
+                    val sole = metas.single()
+                    sole to engine.isTranslucentAttachmentPicker(owner, sole.windowId)
+                }
+                2 -> {
+                    if (metas.any {
+                            it.pkg != WECHAT_PACKAGE ||
+                                !it.rootReadable ||
+                                it.osWindowUserMatchPrimary == false ||
+                                WeChatInAppAccountDetector.hasCloneTitleMarker(it.windowTitle)
+                        }
+                    ) return null
+                    if (metas.none { it.windowId == owner.windowId }) return null
+                    val sheet = metas.singleOrNull {
+                        it.windowId != owner.windowId && it.isFocused &&
+                            engine.isTranslucentAttachmentPicker(owner, it.windowId)
+                    } ?: return null
+                    sheet to true
+                }
+                else -> return null
+            }
             val picker = engine.isAttachmentPicker(owner, m.windowId)
             val live = engine.attachmentContact()
             if (AgentRuntime.devicePaused.value || !svc.isDeviceInteractiveAndUnlocked() ||
-                !AttachmentPolicy.trustedWindow(m, owner.windowId, picker) || epoch.get() != job.notifications ||
+                !AttachmentPolicy.trustedWindow(m, owner.windowId, picker, allowPickerSheet = allowSheet) ||
+                epoch.get() != job.notifications ||
                 live?.windowId != m.windowId || !AttachmentPolicy.sameTarget(owner, live, picker)) return null
             val guard = engine.checkScreenshotAllowed()
             if (!guard.allowed || guard.source != WeChatWindowSource.PRIMARY_VERIFIED ||
@@ -365,11 +388,25 @@ internal object WeChatAttachmentSender {
             y2Norm: Int = 1000,
             scale: Int = 1,
         ): List<OcrLineBlock> {
+            val (sw, sh) = screen
             return svc.withSingleWeChatWindowBitmap(window, gate, { verifiedWindow() == window }) { bmp: Bitmap ->
-                if (bmp.width != screen.first || bmp.height != screen.second) return@withSingleWeChatWindowBitmap emptyList()
-                val py1 = (y1Norm.coerceIn(0, 999) * bmp.height) / 1000
-                val py2 = (y2Norm.coerceIn(y1Norm + 1, 1000) * bmp.height) / 1000
-                WeChatVerifiedSendOcr.recognizeRegion(bmp, 0, py1, bmp.width, py2, scale = scale)
+                if (bmp.width != sw || bmp.height !in (sh / 2)..sh) return@withSingleWeChatWindowBitmap emptyList()
+                val yOffsetPx = sh - bmp.height
+                val reqTopPx = (y1Norm.coerceIn(0, 999) * sh) / 1000
+                val reqBotPx = (y2Norm.coerceIn(y1Norm + 1, 1000) * sh) / 1000
+                val py1 = (reqTopPx - yOffsetPx).coerceIn(0, bmp.height - 1)
+                val py2 = (reqBotPx - yOffsetPx).coerceIn(py1 + 1, bmp.height)
+                val raw = WeChatVerifiedSendOcr.recognizeRegion(bmp, 0, py1, bmp.width, py2, scale = scale)
+                if (yOffsetPx == 0) {
+                    raw
+                } else {
+                    raw.map { blk ->
+                        val b = blk.boundsNorm
+                        val sy1 = ((yOffsetPx + (b[1] * bmp.height) / 1000) * 1000 / sh).coerceIn(0, 1000)
+                        val sy2 = ((yOffsetPx + (b[3] * bmp.height) / 1000) * 1000 / sh).coerceIn(sy1, 1000)
+                        blk.copy(boundsNorm = intArrayOf(b[0], sy1, b[2], sy2))
+                    }
+                }
             }.orEmpty()
         }
 
@@ -673,7 +710,7 @@ internal object WeChatAttachmentSender {
                 logAtt("ocr entered album picker win=$albumWin act=${engine.currentActivityNameForDiag()}")
 
                 job.step = "ocr_open_album_list"
-                val switcher = waitOcrBlock(albumWin, 35, 150, timeoutMs = 4_500L) {
+                val switcher = waitOcrBlock(albumWin, 35, 360, timeoutMs = 4_500L) {
                     val norm = AttachmentPolicy.normalizeOcrLabel(it.text)
                     norm in setOf("图片和视频", "全部图片和视频", "所有图片", "最近项目", "照片") ||
                         norm.startsWith("图片和视频")
@@ -688,31 +725,42 @@ internal object WeChatAttachmentSender {
                 check(foundFolder)
 
                 job.step = "ocr_open_single_tile"
-                val folderHeader = waitOcrBlock(albumWin, 35, 150, timeoutMs = 4_000L) {
+                val folderHeader = waitOcrBlock(albumWin, 35, 380, timeoutMs = 4_000L) {
                     AttachmentPolicy.matchesFolderLabel(it.text, store.folder)
                 }
-                val gridTopNorm = (folderHeader.boundsNorm[3] + 18).coerceIn(100, 160)
+                val gridTopNorm = (folderHeader.boundsNorm[3] + 18).coerceIn(100, 380)
+                val (sw, sh) = screen
                 val tileCenter = svc.withSingleWeChatWindowBitmap(albumWin, gate, { verifiedWindow() == albumWin }) { bmp: Bitmap ->
-                    if (bmp.width != screen.first || bmp.height != screen.second) return@withSingleWeChatWindowBitmap null
+                    if (bmp.width != sw || bmp.height !in (sh / 2)..sh) return@withSingleWeChatWindowBitmap null
+                    val yOffsetPx = sh - bmp.height
+                    val localTopNorm = (((gridTopNorm * sh) / 1000 - yOffsetPx).coerceAtLeast(0) * 1000 / bmp.height)
+                        .coerceIn(95, 390)
                     val bgRgb = sampleChatCanvasRgb(bmp, (bmp.height * 55) / 100, (bmp.height * 75) / 100)
-                    AttachmentPolicy.findSingleGridTileCenterNorm(bmp.width, bmp.height, gridTopNorm) { px, py ->
+                    val localPt = AttachmentPolicy.findSingleGridTileCenterNorm(bmp.width, bmp.height, localTopNorm) { px, py ->
                         rgbDist(bmp.getPixel(px, py), bgRgb) > 24
-                    }
+                    } ?: return@withSingleWeChatWindowBitmap null
+                    val screenY = ((yOffsetPx + (localPt.second * bmp.height) / 1000) * 1000 / sh).coerceIn(0, 1000)
+                    localPt.first to screenY
                 } ?: error("single staging tile not verified")
-                tapNormVerified(tileCenter.first, tileCenter.second, expectedWindow = albumWin, settleMs = 900L)
+                tapNormVerified(tileCenter.first, tileCenter.second, expectedWindow = albumWin, settleMs = 950L)
 
                 job.step = "ocr_preview_verify"
-                val previewWin = waitForPickerWindow()
-                logAtt("ocr entered preview win=$previewWin act=${engine.currentActivityNameForDiag()}")
-                val previewDeadline = SystemClock.elapsedRealtime() + 4_500L
+                val previewDeadline = SystemClock.elapsedRealtime() + 5_500L
+                var previewWin = -1
                 while (true) {
-                    if (runCatching { preview() }.isSuccess) break
-                    if (SystemClock.elapsedRealtime() >= previewDeadline || verifiedWindow() != previewWin) {
+                    val curWin = verifiedWindow()
+                    if (curWin != null && engine.isAttachmentPicker(owner, curWin) && runCatching { preview() }.isSuccess) {
+                        previewWin = curWin
+                        break
+                    }
+                    if (SystemClock.elapsedRealtime() >= previewDeadline) {
+                        previewWin = waitForPickerWindow(timeoutMs = 1_000L)
                         preview()
                         break
                     }
                     delay(300)
                 }
+                logAtt("ocr preview verified win=$previewWin act=${engine.currentActivityNameForDiag()}")
 
                 if (store.kind == "image") {
                     job.step = "ocr_original_check"
