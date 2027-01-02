@@ -163,7 +163,7 @@ internal object WeChatAttachmentSender {
                     val sole = metas.single()
                     sole to engine.isTranslucentAttachmentPicker(owner, sole.windowId)
                 }
-                2 -> {
+                2, 3 -> {
                     if (metas.any {
                             it.pkg != WECHAT_PACKAGE ||
                                 !it.rootReadable ||
@@ -171,11 +171,14 @@ internal object WeChatAttachmentSender {
                                 WeChatInAppAccountDetector.hasCloneTitleMarker(it.windowTitle)
                         }
                     ) return null
-                    if (metas.none { it.windowId == owner.windowId }) return null
                     val sheet = metas.singleOrNull {
                         it.windowId != owner.windowId && it.isFocused &&
                             engine.isTranslucentAttachmentPicker(owner, it.windowId)
                     } ?: return null
+                    val backdrops = metas.filter { it.windowId != sheet.windowId }
+                    if (backdrops.any { it.isFocused || !engine.isKnownAttachmentPickerBackdrop(owner, it.windowId) }) {
+                        return null
+                    }
                     sheet to true
                 }
                 else -> return null
@@ -683,7 +686,8 @@ internal object WeChatAttachmentSender {
 
                 job.step = "ocr_download_dir"
                 val curFileWin = waitForPickerWindow()
-                val visibleBeforeScroll = captureOcrBlocks(curFileWin, 100, 920)
+                delay(400)
+                val visibleBeforeScroll = captureOcrBlocks(curFileWin, 90, 920)
                 val directFolderHit = visibleBeforeScroll.singleOrNull {
                     AttachmentPolicy.matchesFolderLabel(it.text, store.folder)
                 }
@@ -696,21 +700,29 @@ internal object WeChatAttachmentSender {
                 }
                 if (!enteredFolder) {
                     val storageHits = visibleBeforeScroll.filter {
-                        it.boundsNorm[1] < 450 &&
-                            AttachmentPolicy.normalizeOcrLabel(it.text) in setOf("手机存储", "内部存储")
+                        AttachmentPolicy.stripChevronSuffix(it.text) in setOf("手机存储", "内部存储", "所有文件")
                     }
                     if (storageHits.size == 1 && visibleBeforeScroll.none {
-                            AttachmentPolicy.normalizeOcrLabel(it.text) in setOf("Download", "下载")
+                            AttachmentPolicy.matchesDownloadFolderLabel(it.text)
                         }
                     ) {
                         val (sx, sy) = blockCenterNorm(storageHits.single())
-                        tapNormVerified(sx, sy, expectedWindow = curFileWin, settleMs = 750L)
+                        tapNormVerified(sx, sy, expectedWindow = curFileWin, settleMs = 800L)
                     }
-                    val dlOk = findAndTapScrollableOcr(curFileWin, 100, 920, maxScrolls = 5) {
-                        AttachmentPolicy.normalizeOcrLabel(it.text) in setOf("Download", "下载")
+                    val dlOk = findAndTapScrollableOcr(curFileWin, 90, 920, maxScrolls = 12) {
+                        AttachmentPolicy.matchesDownloadFolderLabel(it.text)
+                    }
+                    if (!dlOk) {
+                        val dirWhitelist = listOf("Download", "下载", "手机存储", "内部存储", "手机文件", "文档", "全部", "最近", "Android", "DCIM", "Pictures", "Documents", "Music", "Movies", "微信")
+                        val seenDirs = visibleBeforeScroll.flatMap { blk ->
+                            val n = blk.text.trim()
+                            dirWhitelist.filter { n.contains(it, ignoreCase = true) }
+                        }.distinct()
+                        logAtt("ocr_download_dir miss blocks=${visibleBeforeScroll.size} dirs=${seenDirs.joinToString(",")}")
                     }
                     check(dlOk)
-                    enteredFolder = findAndTapScrollableOcr(curFileWin, 100, 920, maxScrolls = 5) {
+                    job.step = "ocr_enter_staging_folder"
+                    enteredFolder = findAndTapScrollableOcr(curFileWin, 90, 920, maxScrolls = 12) {
                         AttachmentPolicy.matchesFolderLabel(it.text, store.folder)
                     }
                 }

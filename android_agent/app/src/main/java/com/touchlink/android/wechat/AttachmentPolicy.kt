@@ -24,6 +24,7 @@ internal object AttachmentPolicy {
             "com.tencent.mm.plugin.gallery.ui.VideoPreviewUI",
             "com.tencent.mm.plugin.picker.LocalMediaPickerUI",
             "com.tencent.mm.plugin.picker.LocalMediaPreviewUI",
+            "com.tencent.mm.plugin.picker.preview.LocalMediaPreviewUI",
             "com.tencent.mm.pluginsdk.ui.tools.FileSelectorUI",
             "com.tencent.mm.pluginsdk.ui.tools.NewFileSelectorUI",
         )
@@ -32,8 +33,22 @@ internal object AttachmentPolicy {
     fun isTranslucentSheetPicker(activity: String): Boolean {
         val clean = activity.trim()
         val normalized = if (clean.startsWith('.')) WECHAT_PACKAGE + clean else clean
-        return normalized == "com.tencent.mm.plugin.picker.LocalMediaPickerUI"
+        return normalized in setOf(
+            "com.tencent.mm.plugin.picker.LocalMediaPickerUI",
+            "com.tencent.mm.plugin.picker.preview.LocalMediaPreviewUI",
+        )
     }
+
+    fun isTranslucentPreviewPicker(activity: String): Boolean {
+        val clean = activity.trim()
+        val normalized = if (clean.startsWith('.')) WECHAT_PACKAGE + clean else clean
+        return normalized == "com.tencent.mm.plugin.picker.preview.LocalMediaPreviewUI"
+    }
+
+    private val DOWNLOAD_FOLDER_RE = Regex("""^(?:downloads?|下载)(?:\s*[\(（]\s*\d+\s*[\)）]|\s+\d+[项个]?)?$""", RegexOption.IGNORE_CASE)
+
+    fun matchesDownloadFolderLabel(text: String): Boolean =
+        DOWNLOAD_FOLDER_RE.matches(text.trim())
 
     private val FOLDER_SUFFIX_RE = Regex("""^(TL[0-9a-fA-F]{12})(?:\s*[\(（]\s*1\s*[\)）]|\s+1)?$""")
 
