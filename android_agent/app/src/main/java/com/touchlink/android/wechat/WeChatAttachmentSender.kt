@@ -499,10 +499,10 @@ internal object WeChatAttachmentSender {
             return svc.withSingleWeChatWindowBitmap(window, gate, { verifiedWindow() == window }) { bmp: Bitmap ->
                 val w = bmp.width
                 val h = bmp.height
-                val x1 = ((origBox[0] - 58).coerceIn(0, 999) * w) / 1000
-                val x2 = ((origBox[0] - 4).coerceIn(0, 999) * w) / 1000
-                val y1 = ((origBox[1] - 10).coerceIn(0, 999) * h) / 1000
-                val y2 = ((origBox[3] + 10).coerceIn(1, 1000) * h) / 1000
+                val x1 = ((origBox[0] - 64).coerceIn(0, 999) * w) / 1000
+                val x2 = ((origBox[0] + 4).coerceIn(0, 999) * w) / 1000
+                val y1 = ((origBox[1] - 12).coerceIn(0, 999) * h) / 1000
+                val y2 = ((origBox[3] + 12).coerceIn(1, 1000) * h) / 1000
                 if (x2 <= x1 + 4 || y2 <= y1 + 4) return@withSingleWeChatWindowBitmap false
                 var total = 0
                 var green = 0
@@ -516,8 +516,31 @@ internal object WeChatAttachmentSender {
                         if (g > 150 && g - r > 45 && g - b > 45) green++
                     }
                 }
-                total > 0 && green * 100 >= total * 12
+                total > 0 && green * 100 >= total * 10
             } == true
+        }
+
+        private suspend fun findPreviewSingleSendBox(window: Int): IntArray? {
+            val topHits = captureOcrBlocks(window, 35, 170, scale = 2).mapNotNull {
+                AttachmentPolicy.findSingleSendBoundsNorm(it.text, it.boundsNorm)
+            }
+            val botHits = captureOcrBlocks(window, 800, 995, scale = 2).mapNotNull {
+                AttachmentPolicy.findSingleSendBoundsNorm(it.text, it.boundsNorm)
+            }
+            val all = topHits + botHits
+            return all.singleOrNull()
+        }
+
+        private suspend fun logPreviewToolbarDiag(tag: String, window: Int) {
+            val chromeWhitelist = listOf("编辑", "原图", "选择", "选中", "发送(1)", "发送", "预览", "完成", "取消", "返回")
+            val topBlocks = runCatching { captureOcrBlocks(window, 35, 170, scale = 2) }.getOrDefault(emptyList())
+            val botBlocks = runCatching { captureOcrBlocks(window, 800, 995, scale = 2) }.getOrDefault(emptyList())
+            fun extract(blocks: List<OcrLineBlock>): String =
+                blocks.flatMap { blk ->
+                    val n = AttachmentPolicy.normalizeOcrLabel(blk.text)
+                    chromeWhitelist.filter { n.contains(it) }
+                }.distinct().joinToString(",")
+            logAtt("$tag topBlocks=${topBlocks.size} topChrome=${extract(topBlocks)} botBlocks=${botBlocks.size} botChrome=${extract(botBlocks)}")
         }
 
         suspend fun ocrChatPlusCenter(): Pair<Int, Int>? {
@@ -699,13 +722,16 @@ internal object WeChatAttachmentSender {
                     false
                 }
                 if (!enteredFolder) {
+                    val hasStoragePrompt = visibleBeforeScroll.any { AttachmentPolicy.isStoragePermissionPromptText(it.text) }
+                    val hasDownloadAlready = visibleBeforeScroll.any { AttachmentPolicy.matchesDownloadFolderLabel(it.text) }
+                    if (hasStoragePrompt && !hasDownloadAlready) {
+                        logAtt("ocr_download_dir storage_permission_prompt blocks=${visibleBeforeScroll.size}")
+                        error("wechat storage permission required")
+                    }
                     val storageHits = visibleBeforeScroll.filter {
                         AttachmentPolicy.stripChevronSuffix(it.text) in setOf("手机存储", "内部存储", "所有文件")
                     }
-                    if (storageHits.size == 1 && visibleBeforeScroll.none {
-                            AttachmentPolicy.matchesDownloadFolderLabel(it.text)
-                        }
-                    ) {
+                    if (storageHits.size == 1 && !hasDownloadAlready) {
                         val (sx, sy) = blockCenterNorm(storageHits.single())
                         tapNormVerified(sx, sy, expectedWindow = curFileWin, settleMs = 800L)
                     }
@@ -829,40 +855,86 @@ internal object WeChatAttachmentSender {
 
                 if (store.kind == "image") {
                     job.step = "ocr_original_check"
-                    val origBlock = waitOcrBlock(previewWin, 850, 995, timeoutMs = 3_500L) {
-                        AttachmentPolicy.normalizeOcrLabel(it.text) == "原图"
+                    val origDeadline = SystemClock.elapsedRealtime() + 3_500L
+                    var origBox: IntArray? = null
+                    while (true) {
+                        check(verifiedWindow() == previewWin)
+                        val hits = captureOcrBlocks(previewWin, 800, 995, scale = 2).mapNotNull {
+                            AttachmentPolicy.findPreviewOriginalBoundsNorm(it.text, it.boundsNorm)
+                        }
+                        if (hits.size == 1) {
+                            origBox = hits.single()
+                            break
+                        }
+                        if (hits.size > 1) error("multiple original OCR matches (${hits.size})")
+                        if (SystemClock.elapsedRealtime() >= origDeadline) {
+                            logPreviewToolbarDiag("ocr_original_check miss", previewWin)
+                            error("original label not found")
+                        }
+                        delay(280)
                     }
-                    if (isOriginalCheckedOcr(previewWin, origBlock.boundsNorm) != store.original) {
-                        val (ox, oy) = blockCenterNorm(origBlock)
+                    val resolvedOrigBox = requireNotNull(origBox)
+                    if (isOriginalCheckedOcr(previewWin, resolvedOrigBox) != store.original) {
+                        val ox = (resolvedOrigBox[0] + resolvedOrigBox[2]) / 2
+                        val oy = (resolvedOrigBox[1] + resolvedOrigBox[3]) / 2
                         tapNormVerified(ox, oy, expectedWindow = previewWin, settleMs = 550L)
-                        check(isOriginalCheckedOcr(previewWin, origBlock.boundsNorm) == store.original)
+                        check(isOriginalCheckedOcr(previewWin, resolvedOrigBox) == store.original)
                     }
                 }
 
                 job.step = "ocr_select_and_send_btn"
-                var sendBlock = captureOcrBlocks(previewWin, 35, 995).singleOrNull {
-                    AttachmentPolicy.isSingleSendLabel(it.text) && (it.boundsNorm[0] + it.boundsNorm[2]) / 2 > 650
-                }
-                if (sendBlock == null) {
-                    val selBlock = waitOcrBlock(previewWin, 850, 995, timeoutMs = 3_500L) {
-                        AttachmentPolicy.normalizeOcrLabel(it.text) in setOf("选择", "选中") &&
-                            (it.boundsNorm[0] + it.boundsNorm[2]) / 2 > 650
+                var sendBox = findPreviewSingleSendBox(previewWin)
+                if (sendBox == null) {
+                    val selDeadline = SystemClock.elapsedRealtime() + 3_500L
+                    var selPt: Pair<Int, Int>? = null
+                    while (true) {
+                        check(verifiedWindow() == previewWin)
+                        sendBox = findPreviewSingleSendBox(previewWin)
+                        if (sendBox != null) break
+                        val botSel = captureOcrBlocks(previewWin, 800, 995, scale = 2).mapNotNull {
+                            AttachmentPolicy.findPreviewSelectPointNorm(it.text, it.boundsNorm)
+                        }
+                        val topSel = if (botSel.isEmpty()) {
+                            captureOcrBlocks(previewWin, 35, 170, scale = 2).mapNotNull {
+                                AttachmentPolicy.findPreviewSelectPointNorm(it.text, it.boundsNorm)
+                            }
+                        } else {
+                            emptyList()
+                        }
+                        val hits = botSel + topSel
+                        if (hits.size == 1) {
+                            selPt = hits.single()
+                            break
+                        }
+                        if (hits.size > 1) error("multiple select OCR matches (${hits.size})")
+                        if (SystemClock.elapsedRealtime() >= selDeadline) {
+                            logPreviewToolbarDiag("ocr_select_and_send_btn miss", previewWin)
+                            error("select button not found")
+                        }
+                        delay(280)
                     }
-                    val (cx, cy) = blockCenterNorm(selBlock)
-                    tapNormVerified(cx, cy, expectedWindow = previewWin, settleMs = 650L)
-                    sendBlock = captureOcrBlocks(previewWin, 35, 995).singleOrNull {
-                        AttachmentPolicy.isSingleSendLabel(it.text) && (it.boundsNorm[0] + it.boundsNorm[2]) / 2 > 650
-                    }
-                    if (sendBlock == null) {
-                        tapNormVerified((selBlock.boundsNorm[0] - 24).coerceAtLeast(620), cy, expectedWindow = previewWin, settleMs = 650L)
-                        sendBlock = waitOcrBlock(previewWin, 35, 995, timeoutMs = 3_000L) {
-                            AttachmentPolicy.isSingleSendLabel(it.text) && (it.boundsNorm[0] + it.boundsNorm[2]) / 2 > 650
+                    if (sendBox == null && selPt != null) {
+                        tapNormVerified(selPt.first, selPt.second, expectedWindow = previewWin, settleMs = 650L)
+                        sendBox = findPreviewSingleSendBox(previewWin)
+                        if (sendBox == null) {
+                            tapNormVerified((selPt.first - 36).coerceAtLeast(580), selPt.second, expectedWindow = previewWin, settleMs = 650L)
+                            val sendDeadline = SystemClock.elapsedRealtime() + 3_000L
+                            while (sendBox == null) {
+                                check(verifiedWindow() == previewWin)
+                                sendBox = findPreviewSingleSendBox(previewWin)
+                                if (sendBox != null || SystemClock.elapsedRealtime() >= sendDeadline) break
+                                delay(280)
+                            }
                         }
                     }
                 }
+                if (sendBox == null) {
+                    logPreviewToolbarDiag("ocr_send_btn miss", previewWin)
+                    error("single send button not found")
+                }
                 check(engine.isAttachmentPicker(owner, previewWin))
-                job.sendBoxNorm = sendBlock.boundsNorm.copyOf()
-                job.selected = sendBlock.boundsNorm.joinToString(",")
+                job.sendBoxNorm = sendBox.copyOf()
+                job.selected = sendBox.joinToString(",")
                 job.window = previewWin
             }
         }
@@ -875,10 +947,21 @@ internal object WeChatAttachmentSender {
             if (store.kind != "file") {
                 preview()
                 if (store.kind == "image") {
-                    val origBlock = waitOcrBlock(curWin, 850, 995, timeoutMs = 2_500L) {
-                        AttachmentPolicy.normalizeOcrLabel(it.text) == "原图"
+                    val origDeadline = SystemClock.elapsedRealtime() + 2_500L
+                    var origBox: IntArray? = null
+                    while (true) {
+                        check(verifiedWindow() == curWin)
+                        val hits = captureOcrBlocks(curWin, 800, 995, scale = 2).mapNotNull {
+                            AttachmentPolicy.findPreviewOriginalBoundsNorm(it.text, it.boundsNorm)
+                        }
+                        if (hits.size == 1) {
+                            origBox = hits.single()
+                            break
+                        }
+                        if (SystemClock.elapsedRealtime() >= origDeadline) error("commit original label not found")
+                        delay(250)
                     }
-                    check(isOriginalCheckedOcr(curWin, origBlock.boundsNorm) == store.original)
+                    check(isOriginalCheckedOcr(curWin, requireNotNull(origBox)) == store.original)
                 }
             } else {
                 val targetNorm = AttachmentPolicy.normalizeOcrLabel(store.display)
@@ -887,11 +970,18 @@ internal object WeChatAttachmentSender {
                 val fileBlocks = captureOcrBlocks(curWin, 100, 920)
                 check(fileBlocks.count { AttachmentPolicy.normalizeOcrLabel(it.text) == targetNorm } == 1)
             }
-            val liveSend = waitOcrBlock(curWin, 35, 995, timeoutMs = 2_500L) {
-                AttachmentPolicy.isSingleSendLabel(it.text) && (it.boundsNorm[0] + it.boundsNorm[2]) / 2 > 650
+            val sendDeadline = SystemClock.elapsedRealtime() + 2_500L
+            var liveSendBox: IntArray? = null
+            while (true) {
+                check(verifiedWindow() == curWin)
+                liveSendBox = findPreviewSingleSendBox(curWin)
+                if (liveSendBox != null) break
+                if (SystemClock.elapsedRealtime() >= sendDeadline) error("commit send button not found")
+                delay(250)
             }
+            val resolvedSendBox = requireNotNull(liveSendBox)
             val (expCx, expCy) = ((expectedBox[0] + expectedBox[2]) / 2) to ((expectedBox[1] + expectedBox[3]) / 2)
-            val (liveCx, liveCy) = blockCenterNorm(liveSend)
+            val (liveCx, liveCy) = ((resolvedSendBox[0] + resolvedSendBox[2]) / 2) to ((resolvedSendBox[1] + resolvedSendBox[3]) / 2)
             check(abs(liveCx - expCx) <= 35 && abs(liveCy - expCy) <= 35)
             job.step = "ocr_commit_tap"
             tapNormVerified(liveCx, liveCy, expectedWindow = curWin, commit = true, settleMs = 700L)
@@ -1040,23 +1130,41 @@ internal object WeChatAttachmentSender {
             return ocrOutgoingCount(window) == job.previous + 1
         }
 
+        private fun isVerifyInterruptedOrForeign(): Boolean {
+            if (AgentRuntime.devicePaused.value || !svc.isDeviceInteractiveAndUnlocked() ||
+                epoch.get() != job.notifications
+            ) return true
+            val metas = svc.getVisibleAppWindowMetas()
+            if (metas.isEmpty()) return false
+            return metas.any {
+                it.pkg != WECHAT_PACKAGE ||
+                    it.osWindowUserMatchPrimary == false ||
+                    WeChatInAppAccountDetector.hasCloneTitleMarker(it.windowTitle)
+            }
+        }
+
         suspend fun verify(): Boolean {
             var consistent = 0
+            var lastCurWin: Int? = null
             repeat(20) {
                 delay(if (store.kind == "video") 1500 else 800)
-                if (!valid()) return false
+                if (isVerifyInterruptedOrForeign()) return false
                 val curWin = verifiedWindow()
+                lastCurWin = curWin
+                if (curWin != owner.windowId) {
+                    consistent = 0
+                    return@repeat
+                }
                 val rows = if (job.ocrMode) null else runCatching { nodes() }.getOrNull()
                 if (rows != null && chat(rows)) {
                     if (rows.any { it.label.contains("发送失败") || it.label.contains("重新发送") }) return false
                     val pending = rows.any { it.className == "android.widget.ProgressBar" ||
                         it.label.contains("发送中") || it.label.contains("上传中") }
-                    if (!pending && curWin == owner.windowId &&
+                    if (!pending &&
                         VerifiedSendOcrPolicy.sameSession(owner, engine.getActiveVerifiedContact()) &&
                         outgoing(rows) == job.previous + 1
                     ) consistent++ else consistent = 0
-                } else if (curWin == owner.windowId &&
-                    VerifiedSendOcrPolicy.sameSession(owner, engine.getActiveVerifiedContact()) &&
+                } else if (VerifiedSendOcrPolicy.sameSession(owner, engine.getActiveVerifiedContact()) &&
                     (if (store.kind == "file") ocrVerifyFileOutgoing(curWin) else ocrVerifyImageOutgoing(curWin))
                 ) {
                     consistent++
@@ -1065,6 +1173,7 @@ internal object WeChatAttachmentSender {
                 }
                 if (consistent >= 2 && valid()) return true
             }
+            logAtt("verify timeout curWin=$lastCurWin ownerWin=${owner.windowId} act=${engine.currentActivityNameForDiag()}")
             return false
         }
     }
