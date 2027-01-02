@@ -37,8 +37,11 @@ internal object SocialTrial {
     private fun load(context: Context): TrialPolicy {
         val o = context.assets.open("social-test.json").bufferedReader().use { JSONObject(it.readText()) }
         return TrialPolicy(o.getString("binding"), o.getString("alias"), o.getString("group"),
-            o.getInt("members"), o.getString("author"), o.getString("marker"), o.getLong("after"))
+            o.getInt("members"), o.getString("author"), o.getString("marker"), o.getLong("after"),
+            o.optLong("detailAt"), o.optString("detailSignature"))
     }
+
+    fun isDetail(activity: String) = activity == "com.tencent.mm.plugin.sns.ui.SnsCommentDetailUI"
 
     fun posted(signal: WeChatNotificationSignal) {
         val p = policy ?: return
@@ -67,10 +70,16 @@ internal object SocialTrial {
             latest.compareAndSet(n, null)
             return false
         }
-        val group = n != null || !inspected
+        val detail = isDetail(home.activity)
+        if (detail && (n != null || p.detailAt == 0L)) return false
+        val group = !detail && (n != null || !inspected)
         val key = "moment-" + (p.author + "\n" + p.marker).trialDigest()
         if (!group && (prefs.contains(key) || now - p.after !in 0..86_400_000L ||
-                SystemClock.elapsedRealtime() < nextMoment)) return false
+                (!detail && (p.detailAt != 0L || SystemClock.elapsedRealtime() < nextMoment)))) return false
+        if (detail && !p.pinnedDetail(home.blocks, now)) {
+            log("detail_not_matched labels=" + home.blocks.count { it.cy in 115..217 })
+            return false
+        }
         return rpc.tryLocalTrial {
             fun ownership(): Boolean {
                 val cur = WeChatIsolationController.getActiveManagedProfile()
@@ -84,7 +93,9 @@ internal object SocialTrial {
             val run = Visit(svc, p, prefs, ::ownership) { latest.get() === n }
             try {
                 withTimeoutOrNull(32_000) {
-                    if (group) {
+                    if (detail) {
+                        run.detail(home, key)
+                    } else if (group) {
                         inspected = true
                         run.group(home, n)
                     } else {
@@ -227,6 +238,43 @@ internal object SocialTrial {
             if (p.isGroup(groupFrame(b.windowId).blocks)) back(b.windowId)
         }
 
+        private suspend fun pinned(f: WindowOcrFrame): Boolean {
+            if (!isDetail(f.activity) || !p.pinnedDetail(f.blocks, System.currentTimeMillis())) return false
+            val matches = svc.withSingleWeChatWindowBitmap(f.windowId,
+                beforeShotCheck = { owned(f.windowId) }) { bmp ->
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                for (y in 117 until 215 step 2) for (x in 20 until 850 step 2) {
+                    val v = bmp.getPixel(x * bmp.width / 1000, y * bmp.height / 1000)
+                    val rgb = android.graphics.Color.red(v) + android.graphics.Color.green(v) + android.graphics.Color.blue(v)
+                    digest.update((if (rgb < 550) 1 else 0).toByte())
+                }
+                digest.digest().joinToString("") { "%02x".format(it) } == p.detailSignature
+            }
+            return matches == true && owned(f.windowId) && isDetail(svc.getObservedWeChatActivityForWindow(f.windowId))
+        }
+
+        suspend fun detail(first: WindowOcrFrame, key: String) {
+            stage = "detail_proof"
+            val id = first.windowId
+            check(!prefs.contains(key) && !svc.inspectImeVisibleForReconcile() && pinned(first))
+            val a = frame(id)
+            check(pinned(a))
+            val box = checkNotNull(a.blocks.singleOrNull {
+                it.label.trimEnd('：', ':') == "发表评论" && it.boundsNorm[0] in 40..120 && it.cy in 895..975
+            })
+            check(a.blocks.count { it.label == "发送" && it.cx in 810..960 && abs(it.cy - box.cy) < 16 } == 1)
+            log("detail_verified")
+            tap(a, box.cx, box.cy)
+            val text = "收到，朋友圈测试成功"
+            editAndSend(id, text, false, ::pinned, {
+                !prefs.contains(key) && prefs.edit().putLong(key, System.currentTimeMillis()).commit()
+            })
+            val result = frame(id)
+            log(if (isDetail(result.activity) && result.blocks.any {
+                it.cy in 215..830 && it.label.contains(text) && it.label.startsWith(p.alias)
+            }) "comment_visible" else "comment_unknown")
+        }
+
         private fun timeline(f: WindowOcrFrame): Boolean = f.activity in setOf(
             "com.tencent.mm.plugin.sns.ui.improve.ImproveSnsTimelineUI", "com.tencent.mm.plugin.sns.ui.SnsTimeLineUI",
         )
@@ -316,7 +364,7 @@ internal object SocialTrial {
             } == true
 
         private suspend fun editAndSend(
-            id: Int, text: String, group: Boolean, target: (WindowOcrFrame) -> Boolean, reserve: () -> Boolean,
+            id: Int, text: String, group: Boolean, target: suspend (WindowOcrFrame) -> Boolean, reserve: () -> Boolean,
         ) {
             suspend fun editorFrame() = if (group) groupFrame(id) else frame(id)
             stage = "focus"
@@ -352,6 +400,7 @@ internal object SocialTrial {
                     } >= 9
                 }
                 check(green == true && svc.focusedInputExactlyMatches(text) && owned(id))
+                if (isDetail(b.activity)) check(pinned(b))
                 stage = "reserve"
                 parent.ensureActive()
                 check(SystemClock.elapsedRealtime() - b.readAtElapsed in 0..5_500L && reserve())

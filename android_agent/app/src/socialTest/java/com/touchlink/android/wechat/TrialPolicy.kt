@@ -21,12 +21,30 @@ internal data class GroupNotice(
 internal data class TrialPolicy(
     val binding: String, val alias: String, val group: String, val members: Int,
     val author: String, val marker: String, val after: Long,
+    val detailAt: Long = 0L, val detailSignature: String = "",
 ) {
     init {
         require(binding.matches(Regex("[a-f0-9]{64}")) && members in 3..500 && after > 0)
         require(listOf(alias, group, author, marker).all { it.isNotBlank() && it.length <= 48 && it == it.trim() })
         require(marker.contains("测试") && marker.compactText().length >= 6)
     }
+    // The operator verifies the original post in WeChat first. A detail pin is
+    // local to the build, to this calendar day and to this exact rendered post.
+    fun pinnedDetail(lines: Lines, now: Long): Boolean {
+        if (detailAt <= after || detailAt > now || now - after !in 0..86_400_000L ||
+            !detailSignature.matches(Regex("[a-f0-9]{64}"))) return false
+        val zone = java.time.ZoneId.systemDefault()
+        val post = java.time.Instant.ofEpochMilli(detailAt).atZone(zone)
+        if (post.toLocalDate() != java.time.Instant.ofEpochMilli(now).atZone(zone).toLocalDate()) return false
+        val time = java.time.format.DateTimeFormatter.ofPattern("HH:mm", java.util.Locale.ROOT).format(post)
+        fun one(s: String, left: IntRange, y: IntRange) = lines.count {
+            it.boundsNorm[0] in left && it.cy in y && it.label.replace('：', ':') == s
+        } == 1
+        return one("详情", 410..495, 58..95) && one(author.compactText(), 140..190, 119..148) &&
+            one(marker.compactText(), 140..190, 150..179) && one(time, 140..190, 182..216) &&
+            lines.none { it.cy in 220..405 && it.boundsNorm[0] < 850 && it.label.isNotEmpty() }
+    }
+
     private val mention = Regex("(?:^|[\\s\\p{Z}])[@＠]" + Regex.escape(alias) + "(?=$|[\\s\\p{Z}，。！？、,!?：:])")
     private val name = group.compactText()
     private val groupTitle = "$name($members)"

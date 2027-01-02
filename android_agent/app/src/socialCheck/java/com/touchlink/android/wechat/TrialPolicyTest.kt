@@ -81,6 +81,30 @@ class TrialPolicyTest {
         assertNull(p.moment(listOf(who,marker,time.copy(text="昨天")), now))
     }
 
+    @Test fun detailNeedsAnExplicitSameDayPinAndTheWholePost() {
+        val stamp = java.time.LocalDateTime.of(2027, 1, 5, 9, 45)
+            .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val scope = p.copy(after = stamp - 60_000, detailAt = stamp, detailSignature = "a".repeat(64))
+        val good = listOf(line("详情",450,79), line(scope.author,156,135),
+            line(scope.marker,156,165), line("09:45",153,199))
+        val checked = stamp + 180_000
+        assertTrue(scope.pinnedDetail(good,checked))
+        assertFalse(p.pinnedDetail(good,checked))
+        assertFalse(scope.copy(detailSignature="").pinnedDetail(good,checked))
+        assertFalse(scope.copy(after=stamp).pinnedDetail(good,checked))
+        assertFalse(scope.pinnedDetail(good,stamp - 1))
+        assertFalse(scope.pinnedDetail(good,stamp + 16 * 3_600_000L))
+        assertFalse(scope.pinnedDetail(good,stamp + 86_400_000L))
+        for (i in good.indices) {
+            assertFalse(scope.pinnedDetail(good.minus(good[i]), checked))
+            assertFalse(scope.pinnedDetail(good + good[i], checked))
+        }
+        assertFalse(scope.pinnedDetail(good + line("已有评论",180,308), checked))
+        assertFalse(scope.copy(marker="朋友圈测试 1011").pinnedDetail(good,checked))
+        assertFalse(scope.copy(author="小李同学").pinnedDetail(good,checked))
+        assertFalse(scope.copy(detailAt=stamp+60_000).pinnedDetail(good,checked))
+    }
+
     @Test fun firstDiscoverEntryMustBeAnExactAndUniqueLabel() {
         val label = line("朋友圈",137,139,width=131)
         assertSame(label, p.entry(listOf(label)))
