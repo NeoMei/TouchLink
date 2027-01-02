@@ -482,6 +482,11 @@ internal object PatrolRecovery {
     private val SYNTHETIC_MEDIA_SUMMARY_RE =
         Regex("""^客户发来消息：\[(视频号|视频|图片|动画表情|语音|音乐|链接|小程序|文件|位置|聊天记录|名片|直播)\]""")
 
+    private val CHAT_TIME_DIVIDER_RE = Regex(
+        "^(?:(?:昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|\\d{4}年\\d{1,2}月\\d{1,2}日|\\d{1,2}月\\d{1,2}日|\\d{4}[-/]\\d{1,2}[-/]\\d{1,2})\\s*)?" +
+            "(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}[:：]\\d{2}$"
+    )
+
     private fun canonicalSelfAnchor(text: String): String =
         text.trim()
             .replace('，', ',')
@@ -495,7 +500,8 @@ internal object PatrolRecovery {
      * TouchLink synthetic rich-media summary (e.g. "客户发来消息：[视频号] ...") whose underlying
      * card OCR bubbles were already ingested in verified live chat after the last outgoing reply.
      * Binds to BOTH the visible preceding verified RIGHT_SELF anchor (current occurrence) AND exact
-     * trailing sequence order, count, and multiplicity via SHA-256 sequence digests.
+     * trailing sequence order, count, and multiplicity via SHA-256 sequence digests, rejecting any
+     * non-timestamp system notice (such as recall or new-message dividers) after the self anchor.
      * Never used to enqueue or synthesize any inbound event; strictly passive reconcile only.
      */
     fun confirmedSyntheticMediaTail(
@@ -522,17 +528,22 @@ internal object PatrolRecovery {
         val left = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
         val right = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
         val ambiguous = WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS
-        val nonSystem = parsed.items.filter {
-            !it.isSystemNotice && it.side != WeChatChatBackfillVerifier.ChatBubbleSide.CENTER_SYSTEM
-        }
-        if (nonSystem.isEmpty()) return false
-        val lastRightIdx = nonSystem.indexOfLast { it.side == right }
-        if (lastRightIdx < 0) return false
-        val selfAnchor = nonSystem[lastRightIdx]
+        val center = WeChatChatBackfillVerifier.ChatBubbleSide.CENTER_SYSTEM
+        val lastRightRawIdx = parsed.items.indexOfLast { !it.isSystemNotice && it.side == right }
+        if (lastRightRawIdx < 0) return false
+        val selfAnchor = parsed.items[lastRightRawIdx]
         if (!selfAnchor.hasBubbleContainerProof ||
             VerifiedOperatorCommand.digest(canonicalSelfAnchor(selfAnchor.text)) != mediaSelfProof
         ) return false
-        val trailingRaw = nonSystem.subList(lastRightIdx + 1, nonSystem.size)
+        val afterSelfAll = parsed.items.subList(lastRightRawIdx + 1, parsed.items.size)
+        val trailingRaw = ArrayList<WeChatChatBackfillVerifier.ParsedChatItem>(afterSelfAll.size)
+        for (item in afterSelfAll) {
+            if (item.isSystemNotice || item.side == center) {
+                if (!CHAT_TIME_DIVIDER_RE.matches(item.text.trim())) return false
+                continue
+            }
+            trailingRaw.add(item)
+        }
         if (trailingRaw.isEmpty()) return false
         var leftAvatar: WeChatChatBackfillVerifier.ParsedChatItem? = null
         val trailing = ArrayList<WeChatChatBackfillVerifier.ParsedChatItem>(trailingRaw.size)

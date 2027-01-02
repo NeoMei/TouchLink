@@ -957,6 +957,17 @@ class PatrolRecoveryTest {
         assertFalse(check(rProof = null))
         assertFalse(check(f = parsed.copy(items = listOf(selfItem.copy(text = "另一条回复"), b1, b2, b3))))
         assertFalse(check(f = parsed.copy(items = listOf(selfItem.copy(hasBubbleContainerProof = false), b1, b2, b3))))
+        // Pure timestamp divider after the self anchor is allowed, while recall or new-message notices MUST fail closed.
+        val center = WeChatChatBackfillVerifier.ChatBubbleSide.CENTER_SYSTEM
+        val timeDivider = WeChatChatBackfillVerifier.ParsedChatItem(
+            "11:18", center, "text", "", intArrayOf(440, 340, 560, 370),
+            hasBubbleContainerProof = false, hasCorroboratedConfidence = true, isSystemNotice = true,
+        )
+        assertTrue(check(f = parsed.copy(items = listOf(selfItem, timeDivider, b1, b2, b3))))
+        val recallNotice = timeDivider.copy(text = "对方撤回了一条消息")
+        assertFalse(check(f = parsed.copy(items = listOf(selfItem, recallNotice, b1, b2, b3))))
+        val newMsgDivider = timeDivider.copy(text = "以下为新消息")
+        assertFalse(check(f = parsed.copy(items = listOf(selfItem, newMsgDivider, b1, b2, b3))))
         // Appended duplicate, inline duplicate, reordered, and truncated sequences MUST all fail closed.
         val dupTail = b1.copy(bounds = intArrayOf(180, 860, 660, 892))
         assertFalse(check(f = parsed.copy(items = listOf(selfItem, b1, b2, b3, dupTail))))

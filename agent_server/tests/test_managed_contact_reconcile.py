@@ -851,8 +851,18 @@ async def test_synthetic_media_tail_proofs_bind_verified_card_bubbles_and_fail_c
             assert drift_proofs["media_seq:quukk2026:1"] == expected_seq
             await session.delete(drift_line)
             await session.flush()
+
+            # A verified post-reply text bubble >5s before the card burst must stay in the ordered proof sequence.
+            earlier_text = mk_live(1, "先发一条文字再发视频", 400)
+            session.add(earlier_text)
             synth.seq = 6
             cust.last_inbound_seq = 6
+            await session.flush()
+            multi_burst_proofs = await reconcile_tail_proofs(session, sub)
+            assert multi_burst_proofs["media_seq:quukk2026:0"] == seq_digest(
+                ["先发一条文字再发视频", "视频卡片标题第一行测试", "视频卡片正文描述第二行测试内容", "w 测试博主"]
+            )
+            await session.delete(earlier_text)
             await session.flush()
 
             # A newer unconfirmed notification_hint must revoke media proofs and rotate epoch.

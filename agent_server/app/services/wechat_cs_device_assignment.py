@@ -772,8 +772,11 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
                             candidate_seqs = [replaced, list(current_seq)]
                             current_seq = replaced
                             continue
-                    current_seq = list(burst)
-                    candidate_seqs = [list(current_seq)]
+                    if len(current_seq) + len(burst) > _MAX_MEDIA_BURST_ITEMS:
+                        candidate_seqs = []
+                        break
+                    current_seq.extend(burst)
+                    candidate_seqs = [seq + list(burst) for seq in candidate_seqs]
                 seq_digests: list[str] = []
                 for seq_texts in candidate_seqs:
                     if not seq_texts or len(seq_texts) > _MAX_MEDIA_BURST_ITEMS:
