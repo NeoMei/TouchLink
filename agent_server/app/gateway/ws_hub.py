@@ -42,6 +42,7 @@ class DeviceSession:
     paused: bool = False
     protocol_version: str = "1.0"
     supported_methods: list[str] = field(default_factory=list)
+    registered_tasks: tuple[str, ...] = ()
     capabilities: list[str] = field(default_factory=list)
     firmware_version: str = ""
     reset_reason: str = ""
