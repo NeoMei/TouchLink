@@ -918,6 +918,40 @@ class WeChatOcrChatNavigatorTest {
             ),
         )
 
+        // Live WeChat 8.0.81 FTSMainUI top bar merges back arrow + magnifier + ID + blinking caret:
+        // primary "くQquukk2026|" (0.55) + PP-OCRv4 secondary "<Q quukk2026" (0.98) at x=42..401.
+        val qBackChevronLive = blk("くQquukk2026|", 42, 77, 401, 100).copy(
+            confidence = 0.55f, secondaryText = "<Q quukk2026", secondaryConfidence = 0.98f,
+        )
+        assertEquals(
+            n,
+            WeChatOcrChatNavigator.uniqueSearchResult(
+                listOf(qBackChevronLive, n, idCross),
+                "酷客",
+                "quukk2026",
+                "com.tencent.mm.plugin.fts.ui.FTSMainUI",
+            ),
+        )
+        // Indented box (x >= 95) or mismatched ID behind chevron must still fail closed.
+        assertEquals(
+            null,
+            WeChatOcrChatNavigator.uniqueSearchResult(
+                listOf(qBackChevronLive.copy(boundsNorm = intArrayOf(120, 77, 401, 100)), n, idCross),
+                "酷客",
+                "quukk2026",
+                "com.tencent.mm.plugin.fts.ui.FTSMainUI",
+            ),
+        )
+        assertEquals(
+            null,
+            WeChatOcrChatNavigator.uniqueSearchResult(
+                listOf(qBackChevronLive.copy(secondaryText = "<Q other2026"), n, idCross),
+                "酷客",
+                "quukk2026",
+                "com.tencent.mm.plugin.fts.ui.FTSMainUI",
+            ),
+        )
+
         val idMissingColon = blk("微信号quukk2026", 178, 218, 536, 232).copy(
             confidence = 0.62f, secondaryText = "微信号:quukk2026", secondaryConfidence = 0.96f,
         )

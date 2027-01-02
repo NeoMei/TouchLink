@@ -1225,15 +1225,16 @@ internal object WeChatOcrChatNavigator {
 
     private fun OcrLineBlock.corroboratedQueryFor(id: String, fts: Boolean): Boolean {
         if (boundsNorm.size != 4 || text.isBlank() || hasBubbleContainerProof || provenBubbleSide != 0) return false
-        if (!matchesQuery(text, id, fts, allowCompactSecondaryQ = false)) return false
+        val allowBackChevron = fts && boundsNorm[0] < 95
+        if (!matchesQuery(text, id, fts, allowCompactSecondaryQ = false, allowBackChevron = allowBackChevron)) return false
         val hasHighSec = secondaryConfidence.isFinite() &&
             secondaryConfidence >= WeChatChatBackfillVerifier.MIN_OCR_CONFIDENCE &&
             secondaryText.isNotBlank()
-        if (hasHighSec && !matchesQuery(secondaryText, id, fts, allowCompactSecondaryQ = true)) return false
+        if (hasHighSec && !matchesQuery(secondaryText, id, fts, allowCompactSecondaryQ = true, allowBackChevron = allowBackChevron)) return false
         if (WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(this)) return true
         return WeChatChatBackfillVerifier.isEligibleForSecondPass(confidence) &&
             hasHighSec &&
-            matchesQuery(secondaryText, id, fts, allowCompactSecondaryQ = true)
+            matchesQuery(secondaryText, id, fts, allowCompactSecondaryQ = true, allowBackChevron = allowBackChevron)
     }
 
     private fun isFts(activity: String) = activity == "com.tencent.mm.plugin.fts.ui.FTSMainUI"
@@ -1283,12 +1284,14 @@ internal object WeChatOcrChatNavigator {
         return null
     }
 
-    // ML Kit merges the magnifier and a separator into FTS queries. Never accept a partial ID.
+    // ML Kit merges the back arrow (< / く), magnifier (Q / 🔍), and caret (|) into FTS queries.
+    // Never accept a partial ID, case mismatch, or uncorroborated bare Q<id>.
     private fun matchesQuery(
         raw: String,
         id: String,
         fts: Boolean,
         allowCompactSecondaryQ: Boolean = false,
+        allowBackChevron: Boolean = false,
     ): Boolean {
         val t = raw.trim()
         if (t == id) return true
@@ -1297,9 +1300,17 @@ internal object WeChatOcrChatNavigator {
             .removeSuffix(" ×")
             .removeSuffix(" ⊗")
             .removeSuffix(" ✕")
+            .removeSuffix("|")
             .trimEnd()
         if (core == id || core == "Q $id" || core == "🔍 $id" || core == "🔍$id") return true
-        return allowCompactSecondaryQ && core == "Q$id"
+        if (allowCompactSecondaryQ && core == "Q$id") return true
+        if (allowBackChevron && core.isNotEmpty() && core[0] in setOf('<', 'く', '‹', '＜')) {
+            val afterBack = core.drop(1).trimStart()
+            if (afterBack == id || afterBack == "Q $id" || afterBack == "Q$id" ||
+                afterBack == "🔍 $id" || afterBack == "🔍$id"
+            ) return true
+        }
+        return false
     }
 
     private fun OcrLineBlock.searchTitleMatches(name: String, fts: Boolean): Boolean {
