@@ -1011,6 +1011,14 @@ class PatrolRecoveryTest {
         val midAmb = avatar.copy(bounds = intArrayOf(200, 800, 420, 845))
         assertFalse(check(f = parsed.copy(items = listOf(selfItem, b1, b2, midAmb, b3))))
 
+        // Multi-line RIGHT_SELF anchor split across contiguous boxed items reconstructs the full self digest.
+        val selfPart1 = selfItem.copy(text = "您刚发来的消息已收到～", bounds = intArrayOf(220, 200, 830, 250))
+        val selfPart2 = selfItem.copy(text = "稍后为您确认", bounds = intArrayOf(220, 260, 620, 310))
+        assertTrue(check(f = parsed.copy(items = listOf(selfPart1, selfPart2, b1, b2, b3))))
+        // Non-contiguous or unboxed preceding self fragment must NOT join to satisfy the self anchor.
+        assertFalse(check(f = parsed.copy(items = listOf(selfPart1.copy(bounds = intArrayOf(220, 140, 830, 190)), selfPart2, b1, b2, b3))))
+        assertFalse(check(f = parsed.copy(items = listOf(selfPart1.copy(hasBubbleContainerProof = false), selfPart2, b1, b2, b3))))
+
         // Whitespace and fullwidth/halfwidth punctuation OCR variance on self anchor or card lines matches canonically.
         val spacedSelf = selfItem.copy(text = "您刚发来的消息已收到 ~ 稍后为您确认")
         val spacedB3 = b3.copy(text = "w测试博主")

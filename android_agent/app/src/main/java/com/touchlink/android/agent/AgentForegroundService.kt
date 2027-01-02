@@ -5918,12 +5918,33 @@ class AgentForegroundService : Service() {
                     )
                     seqDigest in mediaSeqProofs
                 } else false
-                val lastRightBubble = visibleBubbles.lastOrNull {
-                    it.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
+                val lastRightRawIdx = parsedBubbles.items.indexOfLast {
+                    !it.isSystemNotice && it.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
                 }
-                val selfMatched = mediaSelfProof != null && lastRightBubble != null &&
-                    lastRightBubble.hasBubbleContainerProof &&
-                    VerifiedOperatorCommand.digest(PatrolRecovery.canonicalMediaText(lastRightBubble.text)) == mediaSelfProof
+                var joinedSelfText = if (lastRightRawIdx >= 0) parsedBubbles.items[lastRightRawIdx].text else ""
+                var selfTopY = if (lastRightRawIdx >= 0) parsedBubbles.items[lastRightRawIdx].bounds.getOrNull(1) ?: -1 else -1
+                var selfMatched = mediaSelfProof != null && lastRightRawIdx >= 0 &&
+                    parsedBubbles.items[lastRightRawIdx].hasBubbleContainerProof &&
+                    VerifiedOperatorCommand.digest(PatrolRecovery.canonicalMediaText(joinedSelfText)) == mediaSelfProof
+                if (!selfMatched && mediaSelfProof != null && lastRightRawIdx >= 0 &&
+                    parsedBubbles.items[lastRightRawIdx].hasBubbleContainerProof && selfTopY >= 0
+                ) {
+                    for (span in 1..6) {
+                        val prevIdx = lastRightRawIdx - span
+                        if (prevIdx < 0) break
+                        val prev = parsedBubbles.items[prevIdx]
+                        if (prev.isSystemNotice || prev.side != WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF ||
+                            !prev.hasBubbleContainerProof || prev.bounds.size != 4 ||
+                            selfTopY - prev.bounds[3] !in -8..40
+                        ) break
+                        joinedSelfText = prev.text + joinedSelfText
+                        selfTopY = prev.bounds[1]
+                        if (VerifiedOperatorCommand.digest(PatrolRecovery.canonicalMediaText(joinedSelfText)) == mediaSelfProof) {
+                            selfMatched = true
+                            break
+                        }
+                    }
+                }
                 val inTopNorm = mediaObs?.let {
                     if (it.frameHeightPx > 0 && it.inputBarTopPx > 0) (it.inputBarTopPx * 1000) / it.frameHeightPx else -1
                 } ?: -1
@@ -5931,12 +5952,13 @@ class AgentForegroundService : Service() {
                     "AUTO_DUTY",
                     "patrol_reconcile_passive_candidates cands=${candidates.size} vis=${visibleBubbles.size} " +
                         "media=${mediaSummaryProof != null}:${mediaSeqProofs.size}:$seqMatched:$selfMatched:${trailingAfterSelf.size} " +
-                        "sLen=${lastRightBubble?.text?.length ?: -1} bLens=${trailingAfterSelf.joinToString(".") { it.text.length.toString() }} " +
+                        "sLen=${if (lastRightRawIdx >= 0) parsedBubbles.items[lastRightRawIdx].text.length else -1}:${joinedSelfText.length} " +
+                        "bLens=${trailingAfterSelf.joinToString(".") { it.text.length.toString() }} " +
                         "endY2=${tail?.bounds?.getOrNull(3)} inTop=$inTopNorm box=${tail?.hasBubbleContainerProof} " +
                         "corrob=${tail?.hasCorroboratedConfidence} unc=${parsedBubbles.uncertainDetail} " +
                         "mStat=${mediaObs?.status} mNeut=${mediaObs?.hasNeutralBottomWhitespace} mUnexp=${mediaObs?.hasUnexplainedContentBelowMedia} " +
                         "mY2=${mediaObs?.mediaBoundsNorm?.getOrNull(3)} " +
-                        "raw=${parsedBubbles.items.takeLast(5).joinToString("") {
+                        "raw=${parsedBubbles.items.takeLast(8).joinToString("") {
                             when (it.side) {
                                 WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF -> if (it.hasBubbleContainerProof) "R" else "r"
                                 WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND -> if (it.hasBubbleContainerProof) "L" else "l"

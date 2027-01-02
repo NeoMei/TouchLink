@@ -478,7 +478,7 @@ internal object PatrolRecovery {
         return VerifiedOperatorCommand.digest(ordered) == proof
     }
 
-    const val MAX_MEDIA_SEQ_PROOFS = 2
+    const val MAX_MEDIA_SEQ_PROOFS = 4
     private val SYNTHETIC_MEDIA_SUMMARY_RE =
         Regex("""^客户发来消息：\[(视频号|视频|图片|动画表情|语音|音乐|链接|小程序|文件|位置|聊天记录|名片|直播)\]""")
 
@@ -528,9 +528,27 @@ internal object PatrolRecovery {
         val lastRightRawIdx = parsed.items.indexOfLast { !it.isSystemNotice && it.side == right }
         if (lastRightRawIdx < 0) return false
         val selfAnchor = parsed.items[lastRightRawIdx]
-        if (!selfAnchor.hasBubbleContainerProof ||
-            VerifiedOperatorCommand.digest(canonicalMediaText(selfAnchor.text)) != mediaSelfProof
-        ) return false
+        if (!selfAnchor.hasBubbleContainerProof || selfAnchor.bounds.size != 4) return false
+        var joinedSelf = selfAnchor.text
+        var selfTopY = selfAnchor.bounds[1]
+        var selfMatched = VerifiedOperatorCommand.digest(canonicalMediaText(joinedSelf)) == mediaSelfProof
+        if (!selfMatched) {
+            for (span in 1..6) {
+                val prevIdx = lastRightRawIdx - span
+                if (prevIdx < 0) break
+                val prev = parsed.items[prevIdx]
+                if (prev.isSystemNotice || prev.side != right || !prev.hasBubbleContainerProof ||
+                    prev.bounds.size != 4 || selfTopY - prev.bounds[3] !in -8..40
+                ) break
+                joinedSelf = prev.text + joinedSelf
+                selfTopY = prev.bounds[1]
+                if (VerifiedOperatorCommand.digest(canonicalMediaText(joinedSelf)) == mediaSelfProof) {
+                    selfMatched = true
+                    break
+                }
+            }
+        }
+        if (!selfMatched) return false
         val afterSelfAll = parsed.items.subList(lastRightRawIdx + 1, parsed.items.size)
         val trailingRaw = ArrayList<WeChatChatBackfillVerifier.ParsedChatItem>(afterSelfAll.size)
         for (item in afterSelfAll) {
