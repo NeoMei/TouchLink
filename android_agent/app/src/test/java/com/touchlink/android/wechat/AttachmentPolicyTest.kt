@@ -20,6 +20,8 @@ class AttachmentPolicyTest {
 
     @Test fun restrictsPickerToKnownWeChatActivities() {
         assertTrue(AttachmentPolicy.isPicker("com.tencent.mm.plugin.gallery.ui.ImagePreviewUI"))
+        assertTrue(AttachmentPolicy.isPicker(".plugin.gallery.ui.AlbumPreviewUI"))
+        assertTrue(AttachmentPolicy.isPicker(".pluginsdk.ui.tools.FileSelectorUI"))
         assertFalse(AttachmentPolicy.isPicker("com.tencent.mm.ui.LauncherUI"))
         assertFalse(AttachmentPolicy.isPicker("com.android.documentsui.picker.PickActivity"))
         assertFalse(AttachmentPolicy.isPicker("other.plugin.gallery.ui.ImagePreviewUI"))
@@ -38,8 +40,9 @@ class AttachmentPolicyTest {
         }
         val window = VisibleWindowMeta(WECHAT_PACKAGE, windowId = 11, isFocused = true, osWindowUserMatchPrimary = true)
         assertTrue(AttachmentPolicy.trustedWindow(window, 10, true))
+        assertTrue(AttachmentPolicy.trustedWindow(window.copy(osWindowUserMatchPrimary = null), 10, true))
         assertFalse(AttachmentPolicy.trustedWindow(window, 10, false))
-        for (bad in listOf(window.copy(isDialog = true), window.copy(osWindowUserMatchPrimary = null),
+        for (bad in listOf(window.copy(isDialog = true), window.copy(rootReadable = false),
             window.copy(osWindowUserMatchPrimary = false), window.copy(pkg = "com.android.documentsui"),
             window.copy(windowTitle = "微信分身"), window.copy(isFocused = false))) {
             assertFalse(AttachmentPolicy.trustedWindow(bad, 10, true))

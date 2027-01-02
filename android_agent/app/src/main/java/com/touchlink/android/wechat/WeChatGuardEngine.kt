@@ -4629,13 +4629,15 @@ class WeChatGuardEngine(
             return null
         }
         val storedWin = verifiedPrimaryWindowId
-        if (storedWin != null && storedWin > 0 &&
-            eventWindowId == storedWin &&
+        val matchesStoredOrPickerOrigin = (storedWin != null && storedWin > 0 && eventWindowId == storedWin) ||
+            (hasActiveAttachmentPickerOrReturnLocked(nowMs) && pickerOriginSession?.windowId == eventWindowId)
+        if (matchesStoredOrPickerOrigin &&
             !singleWeChatWin.isDialog &&
             !isWindowCloneSignal(singleWeChatWin) &&
             singleWeChatWin.osWindowUserMatchPrimary != false &&
             (hasTransferableConfirmedOcrContactSessionLocked(nowMs) ||
                 isActiveContactVerificationPrimaryFlowLocked(nowMs) ||
+                hasActiveAttachmentPickerOrReturnLocked(nowMs) ||
                 WeChatIsolationController.isPrepareFlowActive())
         ) {
             return null
@@ -4797,11 +4799,26 @@ class WeChatGuardEngine(
                 inChooser = false,
                 switchedScreen = switchedScreen,
             )
+        val allowAttachmentPickerTransfer = !allowContactFlowTransfer &&
+            !allowOcrContactSessionTransfer &&
+            !pkgChanged &&
+            canTransferAttachmentPickerWindowLocked(
+                nowMs = nowMs,
+                cleanPkg = cleanPkg,
+                effectiveWindowId = effectiveWindowId,
+                effectiveWindowTitle = effectiveWindowTitle,
+                effectiveActivity = activity,
+                osWindowUserMatchPrimary = singleWeChatWin?.osWindowUserMatchPrimary,
+                visibleWindows = visibleWindows,
+                inChooser = false,
+                switchedScreen = switchedScreen,
+            )
         val canTransferPrimaryWindow = !pkgChanged &&
             winChanged &&
             (
                 allowContactFlowTransfer ||
                     allowOcrContactSessionTransfer ||
+                    allowAttachmentPickerTransfer ||
                     (
                         prepareWindowTransitionFromId > 0 &&
                             currentWindowId == prepareWindowTransitionFromId &&
@@ -4818,10 +4835,10 @@ class WeChatGuardEngine(
                             visibleWindows.size <= 1
                     )
             )
-        if (canTransferPrimaryWindow || allowOcrContactSessionTransfer) {
+        if (canTransferPrimaryWindow || allowOcrContactSessionTransfer || allowAttachmentPickerTransfer) {
             if (allowContactFlowTransfer) {
                 transferContactVerificationFlowWindowLocked(effectiveWindowId)
-            } else if (allowOcrContactSessionTransfer) {
+            } else if (allowOcrContactSessionTransfer || allowAttachmentPickerTransfer) {
                 transferAuthorizedPrimaryWindowLocked(effectiveWindowId)
                 prepareWindowTransitionFromId = -1
                 lastObservedPrimaryImeOrEditable = false
@@ -4901,7 +4918,7 @@ class WeChatGuardEngine(
         // verified window (e.g. switching from Me tab back to main list within LauncherUI).
         // Package/window transitions and clone/chooser signals have already cleared it above.
         currentSource = if (
-            verifiedPrimaryByOcr &&
+            (verifiedPrimaryByOcr || hasActiveAttachmentPickerOrReturnLocked(nowMs)) &&
             !inAppAccountSwitched &&
             verifiedPrimaryWechatId == config.boundWechatId.trim() &&
             hasFreshMeTabProofLocked(nowMs, effectiveWindowId)
@@ -5148,11 +5165,26 @@ class WeChatGuardEngine(
                 inChooser = isChooser,
                 switchedScreen = WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(input.activity, input.nodes),
             )
+        val allowAttachmentPickerTransfer = !allowContactFlowTransfer &&
+            !allowOcrContactSessionTransfer &&
+            !pkgChanged &&
+            canTransferAttachmentPickerWindowLocked(
+                nowMs = input.nowMs,
+                cleanPkg = cleanPkg,
+                effectiveWindowId = effectiveWindowId,
+                effectiveWindowTitle = effectiveWindowTitle,
+                effectiveActivity = input.activity,
+                osWindowUserMatchPrimary = effectiveOsMatch,
+                visibleWindows = input.visibleWindows,
+                inChooser = isChooser,
+                switchedScreen = WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(input.activity, input.nodes),
+            )
         val canTransferPrimaryWindow = !pkgChanged &&
             winChanged &&
             (
                 allowContactFlowTransfer ||
                     allowOcrContactSessionTransfer ||
+                    allowAttachmentPickerTransfer ||
                     (
                         prepareWindowTransitionFromId > 0 &&
                             currentWindowId == prepareWindowTransitionFromId &&
@@ -5171,10 +5203,10 @@ class WeChatGuardEngine(
                             hasReadableTreeForTransition
                     )
             )
-        if (canTransferPrimaryWindow || allowOcrContactSessionTransfer) {
+        if (canTransferPrimaryWindow || allowOcrContactSessionTransfer || allowAttachmentPickerTransfer) {
             if (allowContactFlowTransfer) {
                 transferContactVerificationFlowWindowLocked(effectiveWindowId)
-            } else if (allowOcrContactSessionTransfer) {
+            } else if (allowOcrContactSessionTransfer || allowAttachmentPickerTransfer) {
                 transferAuthorizedPrimaryWindowLocked(effectiveWindowId)
                 prepareWindowTransitionFromId = -1
                 lastObservedPrimaryImeOrEditable = false
@@ -5432,7 +5464,10 @@ class WeChatGuardEngine(
                     nowMs = input.nowMs,
                 )
             }
-            if (verifiedPrimaryByOcr && hasFreshMeTabProofLocked(input.nowMs, effectiveWindowId) && !inAppAccountSwitched) {
+            if ((verifiedPrimaryByOcr || hasActiveAttachmentPickerOrReturnLocked(input.nowMs)) &&
+                hasFreshMeTabProofLocked(input.nowMs, effectiveWindowId) &&
+                !inAppAccountSwitched
+            ) {
                 currentSource = WeChatWindowSource.PRIMARY_VERIFIED
                 validateActiveContactContinuityLocked(input.nodes, input.nowMs)
                 return GuardDecision(
@@ -5709,18 +5744,85 @@ class WeChatGuardEngine(
     /** Local picker permissions are never decoded from an RPC action or exposed to generic taps. */
     private var pickerSession: VerifiedContactSession? = null
     private var pickerDeadline = 0L
+    private var pickerOriginSession: VerifiedContactSession? = null
+    private var pickerReturnUntilMs = 0L
 
-    internal fun startAttachmentPicker(owner: VerifiedContactSession) = synchronized(lock) {
-        val now = System.currentTimeMillis()
+    internal fun startAttachmentPicker(
+        owner: VerifiedContactSession,
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
+    ) = synchronized(lock) {
+        val now = resolveWallNow(nowMs)
         check(owner.role == ContactVerificationRole.CUSTOMER && owner.cloneSlot == "primary" &&
             VerifiedSendOcrPolicy.sameSession(owner, activeVerifiedContactForWindowLocked(now, currentWindowId, lastObservedNodes)))
         pickerSession = owner
         pickerDeadline = now + 60_000L
+        pickerOriginSession = owner
+        pickerReturnUntilMs = now + 60_000L
     }
 
-    internal fun finishAttachmentPicker() = synchronized(lock) {
+    internal fun finishAttachmentPicker(nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS) = synchronized(lock) {
+        val now = resolveWallNow(nowMs)
         pickerSession = null
         pickerDeadline = 0L
+        pickerReturnUntilMs = if (pickerOriginSession != null) now + 10_000L else 0L
+    }
+
+    private fun hasActiveAttachmentPickerOrReturnLocked(nowMs: Long): Boolean {
+        val activePicker = pickerSession != null && nowMs in (pickerDeadline - 60_000L)..pickerDeadline
+        val activeReturn = pickerOriginSession != null && nowMs in (pickerReturnUntilMs - 60_000L)..pickerReturnUntilMs
+        return activePicker || activeReturn
+    }
+
+    private fun canTransferAttachmentPickerWindowLocked(
+        nowMs: Long,
+        cleanPkg: String,
+        effectiveWindowId: Int,
+        effectiveWindowTitle: String,
+        effectiveActivity: String,
+        osWindowUserMatchPrimary: Boolean?,
+        visibleWindows: List<VisibleWindowMeta>,
+        inChooser: Boolean,
+        switchedScreen: Boolean,
+    ): Boolean {
+        if (WeChatIsolationController.isPrepareFlowActive() ||
+            pendingVerificationFlow != null ||
+            pendingOcrConsentSnapshot != null ||
+            activeContinuityVerification != null
+        ) return false
+        if (inAppAccountSwitched || currentSource != WeChatWindowSource.PRIMARY_VERIFIED) return false
+        val boundId = config.boundWechatId.trim()
+        if (boundId.isBlank() || verifiedPrimaryWechatId != boundId || !isMeTabProofWithinConfigTtlLocked(nowMs)) return false
+        if (effectiveWindowId <= 0 || !WeChatInAppAccountDetector.isWeChatPackage(cleanPkg)) return false
+        if (osWindowUserMatchPrimary == false ||
+            WeChatInAppAccountDetector.hasCloneTitleMarker(effectiveWindowTitle) ||
+            inChooser || switchedScreen ||
+            WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(effectiveActivity, emptyList())
+        ) return false
+        val sess = verifiedContactSession ?: return false
+        if (sess.primaryWechatId != boundId || sess.isLocalExpired(nowMs) || sess.isServerReceiptExpired(nowMs)) return false
+
+        val pinned = pickerSession
+        val enteringPicker = pinned != null &&
+            nowMs in (pickerDeadline - 60_000L)..pickerDeadline &&
+            AttachmentPolicy.isPicker(effectiveActivity) &&
+            AttachmentPolicy.sameTarget(pinned, sess, picker = true)
+        val origin = pickerOriginSession
+        val returningToOriginChat = origin != null &&
+            nowMs in (pickerReturnUntilMs - 60_000L)..pickerReturnUntilMs &&
+            effectiveWindowId == origin.windowId &&
+            !AttachmentPolicy.isPicker(effectiveActivity) &&
+            AttachmentPolicy.sameTarget(origin, sess, picker = true)
+        if (!enteringPicker && !returningToOriginChat) return false
+
+        if (visibleWindows.isEmpty()) return true
+        if (visibleWindows.any { w ->
+                isWindowCloneSignal(w) ||
+                    (!WeChatInAppAccountDetector.isWeChatPackage(w.pkg) && (w.isFocused || w.isActive || w.rootReadable))
+            }
+        ) return false
+        val wxWins = visibleWindows.filter { isWindowWeChatSignal(it) }
+        if (wxWins.size > 1) return false
+        return wxWins.singleOrNull()?.windowId == effectiveWindowId
     }
 
     private fun pickerContactLocked(now: Long): VerifiedContactSession? {
@@ -5732,18 +5834,29 @@ class WeChatGuardEngine(
         return live?.takeIf { AttachmentPolicy.sameTarget(pinned, it, picker = true) }
     }
 
-    internal fun isAttachmentPicker(owner: VerifiedContactSession, windowId: Int): Boolean = synchronized(lock) {
-        currentWindowId == windowId && pickerSession == owner && pickerContactLocked(System.currentTimeMillis()) != null
+    internal fun isAttachmentPicker(
+        owner: VerifiedContactSession,
+        windowId: Int,
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
+    ): Boolean = synchronized(lock) {
+        val now = resolveWallNow(nowMs)
+        currentWindowId == windowId && pickerSession == owner && pickerContactLocked(now) != null
     }
 
-    internal fun attachmentContact(): VerifiedContactSession? = synchronized(lock) {
-        val now = System.currentTimeMillis()
+    internal fun attachmentContact(nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS): VerifiedContactSession? = synchronized(lock) {
+        val now = resolveWallNow(nowMs)
         pickerContactLocked(now) ?: activeVerifiedContactForWindowLocked(now, currentWindowId, lastObservedNodes)
     }
 
-    internal fun allowAttachmentTap(owner: VerifiedContactSession): Boolean =
-        checkActionLocked(JSONObject().put("type", "tap").put("require_verified_stable_contact", true)
-            .put("expected_stable_contact_id", owner.stableContactId), AUTO_LOCK_WALL_CLOCK_MS, owner).allowed
+    internal fun allowAttachmentTap(
+        owner: VerifiedContactSession,
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
+    ): Boolean = checkActionLocked(
+        JSONObject().put("type", "tap").put("require_verified_stable_contact", true)
+            .put("expected_stable_contact_id", owner.stableContactId),
+        nowMs,
+        owner,
+    ).allowed
 
     private fun checkActionLocked(action: JSONObject, nowMs: Long, picker: VerifiedContactSession?): GuardDecision = synchronized(lock) {
         @Suppress("NAME_SHADOWING")
@@ -9459,6 +9572,9 @@ class WeChatGuardEngine(
 
     private fun clearContactVerificationLocked(preserveVerifiedStepAnchor: Boolean = false) {
         pickerSession = null
+        pickerDeadline = 0L
+        pickerOriginSession = null
+        pickerReturnUntilMs = 0L
         verifiedContactSession = null
         verifiedStableContactIdAvailable = false
         liveReceptionContinuityActive = false
@@ -9612,7 +9728,7 @@ class WeChatGuardEngine(
         windowId: Int,
         nodes: List<UiNodeSummary>,
     ): VerifiedContactSession? {
-        if (windowId <= 0) return null
+        if (windowId <= 0 || AttachmentPolicy.isPicker(currentActivity)) return null
         val base = hasValidContactVerificationLocked(nowMs, windowId) ?: return null
         if (verifiedPrimaryByOcr && base.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE) {
             val storedWinId = verifiedPrimaryWindowId
