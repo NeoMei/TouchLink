@@ -5332,17 +5332,18 @@ class AgentAccessibilityService : AccessibilityService() {
                     }
                 }
             }
-            if (!sameEditor()) return@withContext res.put("ok", false).put("reason", "editor_changed")
+            if (!sameEditor()) return@withContext res.put("ok", false).put("reason", "editor_changed").put("genChanged", im.generation != genBefore)
             commitInvoked = true
             res.put("commitInvoked", true).put("committed", true).put("commitStateUnknown", true)
             conn.commitText(text, 1, null)
             delay(450L)
             val slice = readFocusedSurroundingSliceOrNull(8192, 8192)
+            val genChanged = im.generation != genBefore
             val verified = sameEditor() && ImeCommitPolicy.isExactSurroundingMatch(slice, text)
             val leftText = slice?.leftOfCaret
             android.util.Log.i(
                 "TouchLink",
-                "[A11Y_IME] commit result: genChanged=" + (im.generation != genBefore) +
+                "[A11Y_IME] commit result: genChanged=" + genChanged +
                     " verifiedBySurrounding=" + verified +
                     " leftLen=" + (leftText?.length ?: -1) +
                     " rightLen=" + (slice?.rightOfCaret?.length ?: -1) +
@@ -5355,6 +5356,7 @@ class AgentAccessibilityService : AccessibilityService() {
                 .put("commitInvoked", commitInvoked)
                 .put("commitStateUnknown", !verified)
                 .put("clearInvoked", clearInvoked)
+                .put("genChanged", genChanged)
                 .put("verifiedBySurrounding", verified)
                 .put("surroundingText", leftText ?: "")
                 .put("selectionStart", leftText?.length ?: -1)
