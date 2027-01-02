@@ -1225,12 +1225,15 @@ internal object WeChatOcrChatNavigator {
 
     private fun OcrLineBlock.corroboratedQueryFor(id: String, fts: Boolean): Boolean {
         if (boundsNorm.size != 4 || text.isBlank() || hasBubbleContainerProof || provenBubbleSide != 0) return false
-        val cands = candidateTextsForRow(this)
-        if (cands.isEmpty() || !cands.all { matchesQuery(it, id, fts) }) return false
+        if (!matchesQuery(text, id, fts, allowCompactSecondaryQ = false)) return false
+        val hasHighSec = secondaryConfidence.isFinite() &&
+            secondaryConfidence >= WeChatChatBackfillVerifier.MIN_OCR_CONFIDENCE &&
+            secondaryText.isNotBlank()
+        if (hasHighSec && !matchesQuery(secondaryText, id, fts, allowCompactSecondaryQ = true)) return false
         if (WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(this)) return true
         return WeChatChatBackfillVerifier.isEligibleForSecondPass(confidence) &&
-            WeChatChatBackfillVerifier.hasValidHighConfidence(secondaryConfidence) &&
-            matchesQuery(text, id, fts) && matchesQuery(secondaryText, id, fts)
+            hasHighSec &&
+            matchesQuery(secondaryText, id, fts, allowCompactSecondaryQ = true)
     }
 
     private fun isFts(activity: String) = activity == "com.tencent.mm.plugin.fts.ui.FTSMainUI"
@@ -1281,8 +1284,23 @@ internal object WeChatOcrChatNavigator {
     }
 
     // ML Kit merges the magnifier and a separator into FTS queries. Never accept a partial ID.
-    private fun matchesQuery(raw: String, id: String, fts: Boolean): Boolean =
-        raw.trim() == id || (fts && raw.trim() == "Q $id")
+    private fun matchesQuery(
+        raw: String,
+        id: String,
+        fts: Boolean,
+        allowCompactSecondaryQ: Boolean = false,
+    ): Boolean {
+        val t = raw.trim()
+        if (t == id) return true
+        if (!fts) return false
+        val core = t.removeSuffix(" 取消")
+            .removeSuffix(" ×")
+            .removeSuffix(" ⊗")
+            .removeSuffix(" ✕")
+            .trimEnd()
+        if (core == id || core == "Q $id" || core == "🔍 $id" || core == "🔍$id") return true
+        return allowCompactSecondaryQ && core == "Q$id"
+    }
 
     private fun OcrLineBlock.searchTitleMatches(name: String, fts: Boolean): Boolean {
         if (text.trim() == name && corroboratedLabel()) return true
@@ -1359,7 +1377,16 @@ internal object WeChatOcrChatNavigator {
         }
         val idOk = id?.corroboratedLabel(allowWechatIdColonFold = true) == true
         val dy = if (t != null && id != null) id.centerY() - t.centerY() else -1
-        return "fts=$fts layout=$layout qHits=${qHits.size} qOk=$qOk cutoff=$cutoff res=${results.size} tHit=${t != null} tOk=$tOk idHit=${id != null} idOk=$idOk dy=$dy"
+        fun maskSid(raw: String): String {
+            val s = raw.trim()
+            if (s.isEmpty()) return "empty"
+            if (sid.isNotEmpty() && s.contains(sid)) return s.replace(sid, "<ID>")
+            return "len=${s.length}:no_id"
+        }
+        val qExtra = if (q != null && !qOk) {
+            " qConf=${"%.2f".format(q.confidence)} qSecConf=${"%.2f".format(q.secondaryConfidence)} qCrop=${q.mlkitCropCorroborated} qBub=${q.hasBubbleContainerProof} qSide=${q.provenBubbleSide} qB=${q.boundsNorm.joinToString(".")} qShape=${maskSid(q.text)} qSecShape=${maskSid(q.secondaryText)}"
+        } else ""
+        return "fts=$fts layout=$layout qHits=${qHits.size} qOk=$qOk$qExtra cutoff=$cutoff res=${results.size} tHit=${t != null} tOk=$tOk idHit=${id != null} idOk=$idOk dy=$dy"
     }
 
     internal fun confirmedArrivalTitle(frame: WindowOcrFrame, name: String): Boolean {
@@ -1774,7 +1801,17 @@ internal object WeChatOcrChatNavigator {
         checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
         fun stillSearching() = !AgentRuntime.devicePaused.value &&
             findSolePrimaryWeChatMeta(svc)?.first?.windowId == searchWindow
-        val committed = svc.commitTextToFocusedInput(cleanStableId, clearExisting = true, stillOwned = ::stillSearching)
+        var committed = svc.commitTextToFocusedInput(cleanStableId, clearExisting = true, stillOwned = ::stillSearching)
+        if (!committed.optBoolean("verifiedBySurrounding", false) &&
+            committed.optBoolean("genChanged", false) &&
+            stillSearching()
+        ) {
+            delay(350L)
+            checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
+            if (stillSearching()) {
+                committed = svc.commitTextToFocusedInput(cleanStableId, clearExisting = true, stillOwned = ::stillSearching)
+            }
+        }
         if (!committed.optBoolean("verifiedBySurrounding", false)) {
             if (stillSearching()) {
                 svc.performGlobalNamedAction("back")

@@ -881,6 +881,12 @@ class WeChatOcrChatNavigatorTest {
         val qCross = blk("Q quukk2026", 86, 62, 472, 92).copy(
             confidence = 0.62f, secondaryText = "quukk2026", secondaryConfidence = 0.96f,
         )
+        val qCompactSec = blk("Q quukk2026", 86, 62, 472, 92).copy(
+            confidence = 0.62f, secondaryText = "Qquukk2026", secondaryConfidence = 0.96f,
+        )
+        val qClearChrome = blk("Q quukk2026 ×", 86, 62, 790, 92).copy(
+            confidence = 0.85f,
+        )
         val idCross = blk("微信号:quukk2026", 178, 218, 536, 232).copy(
             confidence = 0.74f, secondaryText = "微信号：quukk2026", secondaryConfidence = 0.96f,
             mlkitCropCorroborated = true,
@@ -893,6 +899,24 @@ class WeChatOcrChatNavigatorTest {
             "com.tencent.mm.plugin.fts.ui.FTSMainUI",
         )
         assertEquals(n, crossHit)
+        assertEquals(
+            n,
+            WeChatOcrChatNavigator.uniqueSearchResult(
+                listOf(qCompactSec, n, idCross),
+                "酷客",
+                "quukk2026",
+                "com.tencent.mm.plugin.fts.ui.FTSMainUI",
+            ),
+        )
+        assertEquals(
+            n,
+            WeChatOcrChatNavigator.uniqueSearchResult(
+                listOf(qClearChrome, n, idCross),
+                "酷客",
+                "quukk2026",
+                "com.tencent.mm.plugin.fts.ui.FTSMainUI",
+            ),
+        )
 
         val idMissingColon = blk("微信号quukk2026", 178, 218, 536, 232).copy(
             confidence = 0.62f, secondaryText = "微信号:quukk2026", secondaryConfidence = 0.96f,
