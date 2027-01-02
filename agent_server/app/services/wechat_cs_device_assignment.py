@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -512,6 +514,34 @@ async def disable_managed_device_assignment(
 
 
 _OCR_PUNCTUATION = str.maketrans("，？！", ",?!")
+_SYNTHETIC_RICH_MEDIA_SUMMARY_RE = re.compile(
+    r"^客户发来消息：\[(视频号|视频|图片|动画表情|语音|音乐|链接|小程序|文件|位置|聊天记录|名片|直播)\]"
+)
+_MAX_MEDIA_SEQ_PROOFS = 2
+_MAX_MEDIA_BURST_ITEMS = 6
+_MEDIA_BURST_GAP_SEC = 5.0
+
+
+def _is_synthetic_rich_media_summary(text: str) -> bool:
+    return bool(_SYNTHETIC_RICH_MEDIA_SUMMARY_RE.match((text or "").strip()))
+
+
+def _sequence_digest(texts: list[str]) -> str:
+    joined = "".join(hashlib.sha256(t.encode()).hexdigest() for t in texts)
+    return hashlib.sha256(joined.encode()).hexdigest()
+
+
+def _ocr_line_variant_match(a: str, b: str) -> bool:
+    if a == b or len(a) < 8 or len(b) < 8 or abs(len(a) - len(b)) > 3:
+        return False
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.85
+
+
+_SELF_ANCHOR_PUNCT = str.maketrans("，？！～〜", ",?!~~")
+
+
+def _canonical_self_anchor(text: str) -> str:
+    return (text or "").strip().translate(_SELF_ANCHOR_PUNCT)
 
 
 def _matches_notification(summary: str, text: str) -> bool:
@@ -623,6 +653,163 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
         if len(texts) == 3 and len(set(texts)) == 3:
             joined = "".join(hashlib.sha256(t.encode()).hexdigest() for t in texts)
             result["inbound:" + sid] = hashlib.sha256(joined.encode()).hexdigest()
+        ev_meta = event.meta_json or {}
+        if (
+            verified_text(event)
+            and _is_synthetic_rich_media_summary(event.content_text)
+            and ev_meta.get("real_device") is True
+            and type(ev_meta.get("android_user_id")) is int
+            and ev_meta["android_user_id"] == 0
+        ):
+            sent = WeChatCsOutboundMessage
+            last_reply = await session.scalar(
+                select(sent)
+                .where(
+                    sent.subscription_id == sub.id,
+                    sent.user_id == sub.user_id,
+                    sent.customer_id == customer.id,
+                    sent.device_id == sub.bound_device_id,
+                    sent.wechat_clone_slot == "primary",
+                    sent.channel_type == "device_wechat",
+                    sent.expected_binding_version == sub.binding_version,
+                    sent.expected_takeover_version == customer.takeover_version,
+                    sent.status == "ui_displayed",
+                    sent.delivery_confidence == "ui_verified",
+                    sent.completed_at.is_not(None),
+                    sent.completed_at < customer.last_inbound_at,
+                )
+                .order_by(sent.completed_at.desc())
+                .limit(1)
+            )
+            unresolved_pre_reply_hint = None
+            if last_reply is not None and last_reply.completed_at is not None:
+                unresolved_pre_reply_hint = await session.scalar(
+                    select(ev.id)
+                    .where(
+                        ev.subscription_id == sub.id,
+                        ev.customer_id == customer.id,
+                        ev.event_type.in_(("notification_hint", "unread_detected")),
+                        ev.seq > int(last_reply.expected_last_inbound_seq or 0),
+                        ev.created_at <= last_reply.completed_at,
+                    )
+                    .limit(1)
+                )
+            recent_q = (
+                select(ev)
+                .where(
+                    ev.subscription_id == sub.id,
+                    ev.customer_id == customer.id,
+                    ev.event_type.in_(("notification_hint", "unread_detected", "inbound_message")),
+                    ev.seq <= event.seq,
+                )
+                .order_by(ev.seq.desc())
+                .limit(24)
+            )
+            if last_reply is not None and last_reply.completed_at is not None:
+                recent_q = recent_q.where(ev.created_at > last_reply.completed_at)
+            recent_rows = [] if unresolved_pre_reply_hint is not None else (await session.scalars(recent_q)).all()
+            stripped_media = event.content_text.strip().removeprefix("客户发来消息：")
+            card_rows_desc: list[WeChatCsInboundEvent] = []
+            accounted_texts: list[str] = [stripped_media]
+            blocked_by_unconfirmed = False
+            for row in recent_rows:
+                if row.seq == event.seq:
+                    continue
+                if row.event_type == "unread_detected":
+                    blocked_by_unconfirmed = True
+                    break
+                if row.event_type == "notification_hint":
+                    info = row.meta_json or {}
+                    hint_summary = (row.raw_summary or "").strip()
+                    hint_verified_source = (
+                        row.needs_read_confirm
+                        and not row.is_group
+                        and row.device_id == event.device_id
+                        and row.wechat_clone_slot == "primary"
+                        and row.binding_version == sub.binding_version
+                        and isinstance(info, dict)
+                        and info.get("source_proof") == "notification_listener_user_handle"
+                        and info.get("real_device") is True
+                        and type(info.get("android_user_id")) is int
+                        and info["android_user_id"] == 0
+                    )
+                    hint_accounted = hint_verified_source and bool(hint_summary) and (
+                        hint_summary == stripped_media
+                        or any(_matches_notification(hint_summary, seen) for seen in accounted_texts)
+                    )
+                    if not hint_accounted:
+                        blocked_by_unconfirmed = True
+                        break
+                    continue
+                if row.event_type == "inbound_message":
+                    rmeta = row.meta_json or {}
+                    if not (
+                        verified_text(row)
+                        and rmeta.get("real_device") is True
+                        and type(rmeta.get("android_user_id")) is int
+                        and rmeta["android_user_id"] == 0
+                    ):
+                        blocked_by_unconfirmed = True
+                        break
+                    txt = row.content_text.strip()
+                    if _is_synthetic_rich_media_summary(txt):
+                        accounted_texts.append(txt.removeprefix("客户发来消息："))
+                        continue
+                    accounted_texts.append(txt)
+                    card_rows_desc.append(row)
+            if not blocked_by_unconfirmed and card_rows_desc:
+                card_rows_asc = list(reversed(card_rows_desc))
+                bursts: list[list[str]] = []
+                prev_ts: datetime | None = None
+                for row in card_rows_asc:
+                    txt = row.content_text.strip()
+                    cur_ts = _as_utc(row.created_at)
+                    if (
+                        bursts
+                        and prev_ts is not None
+                        and cur_ts is not None
+                        and 0.0 <= (cur_ts - prev_ts).total_seconds() <= _MEDIA_BURST_GAP_SEC
+                        and len(bursts[-1]) < _MAX_MEDIA_BURST_ITEMS
+                    ):
+                        bursts[-1].append(txt)
+                    else:
+                        bursts.append([txt])
+                    prev_ts = cur_ts
+                current_seq = list(bursts[0])
+                candidate_seqs: list[list[str]] = [list(current_seq)]
+                for burst in bursts[1:]:
+                    if len(burst) == 1 and len(current_seq) >= 2:
+                        match_indices = [
+                            i for i, existing in enumerate(current_seq)
+                            if _ocr_line_variant_match(existing, burst[0])
+                        ]
+                        if len(match_indices) == 1:
+                            replaced = list(current_seq)
+                            replaced[match_indices[0]] = burst[0]
+                            candidate_seqs = [replaced, list(current_seq)]
+                            current_seq = replaced
+                            continue
+                    if len(current_seq) + len(burst) > _MAX_MEDIA_BURST_ITEMS:
+                        candidate_seqs = []
+                        break
+                    current_seq.extend(burst)
+                    candidate_seqs = [seq + list(burst) for seq in candidate_seqs]
+                seq_digests: list[str] = []
+                for seq_texts in candidate_seqs:
+                    if not seq_texts or len(seq_texts) > _MAX_MEDIA_BURST_ITEMS:
+                        continue
+                    dig = _sequence_digest(seq_texts)
+                    if dig not in seq_digests:
+                        seq_digests.append(dig)
+                    if len(seq_digests) >= _MAX_MEDIA_SEQ_PROOFS:
+                        break
+                if seq_digests and last_reply is not None and _canonical_self_anchor(last_reply.reply_text):
+                    result["media_summary:" + sid] = hashlib.sha256(event.content_text.strip().encode()).hexdigest()
+                    for idx, dig in enumerate(seq_digests):
+                        result[f"media_seq:{sid}:{idx}"] = dig
+                    result["media_self:" + sid] = hashlib.sha256(
+                        _canonical_self_anchor(last_reply.reply_text).encode()
+                    ).hexdigest()
     return result
 
 

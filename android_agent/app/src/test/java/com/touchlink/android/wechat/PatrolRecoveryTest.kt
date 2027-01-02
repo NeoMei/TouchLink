@@ -891,4 +891,156 @@ class PatrolRecoveryTest {
             )
         )
     }
+
+    @Test fun syntheticMediaTailRequiresExactServerCardDigestsAndNothingBelow() {
+        val left = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
+        val right = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
+        val ambiguous = WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS
+        val summary = "客户发来消息：[视频号] 测试博主视频"
+        val summaryProof = VerifiedOperatorCommand.digest(summary)
+        val selfText = "您刚发来的消息已收到～稍后为您确认"
+        val selfProof = VerifiedOperatorCommand.digest("您刚发来的消息已收到~稍后为您确认")
+        val selfItem = WeChatChatBackfillVerifier.ParsedChatItem(
+            selfText, right, "text", "", intArrayOf(220, 200, 830, 320),
+            hasBubbleContainerProof = true, hasCorroboratedConfidence = true,
+        )
+        val b1 = WeChatChatBackfillVerifier.ParsedChatItem(
+            "视频卡片标题第一行测试", left, "text", "", intArrayOf(180, 520, 660, 580),
+            hasBubbleContainerProof = true, hasCorroboratedConfidence = true,
+        )
+        val b2 = WeChatChatBackfillVerifier.ParsedChatItem(
+            "视频卡片正文描述第二行测试内容", left, "text", "", intArrayOf(180, 610, 680, 790),
+            hasBubbleContainerProof = true, hasCorroboratedConfidence = false,
+        )
+        val b3 = WeChatChatBackfillVerifier.ParsedChatItem(
+            "w 测试博主", left, "text", "", intArrayOf(180, 810, 420, 855),
+            hasBubbleContainerProof = false, hasCorroboratedConfidence = false,
+        )
+        fun seqDigest(vararg texts: String): String =
+            VerifiedOperatorCommand.digest(texts.joinToString("") { VerifiedOperatorCommand.digest(it.trim()) })
+
+        val b1Variant = b1.copy(text = "视频卡片标题第一行测式")
+        val seqProofs = setOf(
+            seqDigest(b1.text, b2.text, b3.text),
+            seqDigest(b1Variant.text, b2.text, b3.text),
+        )
+        val items = listOf(selfItem, b1, b2, b3)
+        val cardMedia = HistoryMediaBoundaryObservation(
+            HistoryMediaBoundaryStatus.UNIQUE_COMPLETE, 1, 1080, 2376, intArrayOf(), intArrayOf(),
+            intArrayOf(), intArrayOf(170, 380, 680, 860), true, 30, intArrayOf(), intArrayOf(),
+            hasUnexplainedContentBelowMedia = false, hasInputBarStructure = true, coveredSelfTopNorm = null,
+        )
+        val blocks = items.mapIndexed { idx, it ->
+            OcrLineBlock(
+                it.text, it.bounds,
+                historyMediaBoundaryObservation = if (idx == 0) cardMedia else null,
+            )
+        }
+        val parsed = WeChatChatBackfillVerifier.ParsedPrivateChatScreen(
+            ok = true, items = items, hasLowConfidenceInbound = true, hasUncertainNoticeOrBubble = true,
+        )
+        fun check(
+            f: WeChatChatBackfillVerifier.ParsedPrivateChatScreen = parsed,
+            bl: List<OcrLineBlock> = blocks,
+            sTail: String = summary,
+            sProof: String? = summaryProof,
+            sProofs: Set<String> = seqProofs,
+            rProof: String? = selfProof,
+            tDigest: String? = summaryProof,
+        ) = PatrolRecovery.confirmedSyntheticMediaTail(f, bl, sTail, sProof, sProofs, rProof, tDigest)
+
+        assertTrue(check())
+        // Verified 1-line OCR drift variant sequence also matches.
+        assertTrue(check(f = parsed.copy(items = listOf(selfItem, b1Variant, b2, b3))))
+        // Resent identical multi-line card after the self anchor scrolled offscreen MUST fail closed.
+        assertFalse(check(f = parsed.copy(items = listOf(b1, b2, b3))))
+        assertFalse(check(rProof = null))
+        assertFalse(check(f = parsed.copy(items = listOf(selfItem.copy(text = "另一条回复"), b1, b2, b3))))
+        assertFalse(check(f = parsed.copy(items = listOf(selfItem.copy(hasBubbleContainerProof = false), b1, b2, b3))))
+        // Pure timestamp divider after the self anchor is allowed, while recall or new-message notices MUST fail closed.
+        val center = WeChatChatBackfillVerifier.ChatBubbleSide.CENTER_SYSTEM
+        val timeDivider = WeChatChatBackfillVerifier.ParsedChatItem(
+            "11:18", center, "text", "", intArrayOf(440, 340, 560, 370),
+            hasBubbleContainerProof = false, hasCorroboratedConfidence = true, isSystemNotice = true,
+        )
+        assertTrue(check(f = parsed.copy(items = listOf(selfItem, timeDivider, b1, b2, b3))))
+        assertTrue(check(f = parsed.copy(items = listOf(selfItem, timeDivider.copy(text = "昨天"), b1, b2, b3))))
+        assertTrue(check(f = parsed.copy(items = listOf(selfItem, timeDivider.copy(text = "12月22日"), b1, b2, b3))))
+        val recallNotice = timeDivider.copy(text = "对方撤回了一条消息")
+        assertFalse(check(f = parsed.copy(items = listOf(selfItem, recallNotice, b1, b2, b3))))
+        val newMsgDivider = timeDivider.copy(text = "以下为新消息")
+        assertFalse(check(f = parsed.copy(items = listOf(selfItem, newMsgDivider, b1, b2, b3))))
+        // Appended duplicate, inline duplicate, reordered, and truncated sequences MUST all fail closed.
+        val dupTail = b1.copy(bounds = intArrayOf(180, 860, 660, 892))
+        assertFalse(check(f = parsed.copy(items = listOf(selfItem, b1, b2, b3, dupTail))))
+        assertFalse(check(f = parsed.copy(items = listOf(selfItem, b1, b1.copy(bounds = intArrayOf(180, 585, 660, 605)), b2, b3))))
+        assertFalse(check(f = parsed.copy(items = listOf(selfItem, b1, b3.copy(bounds = intArrayOf(180, 610, 420, 655)), b2.copy(bounds = intArrayOf(180, 680, 680, 855))))))
+        assertFalse(check(f = parsed.copy(items = listOf(selfItem, b1, b2.copy(bounds = intArrayOf(180, 680, 680, 855))))))
+        // Long (>160 code points) synthetic summary preview binds to the full-tail server digest.
+        val longFullSummary = "客户发来消息：[视频号] " + "测".repeat(175)
+        val longPreview = longFullSummary.take(160)
+        val longProof = VerifiedOperatorCommand.digest(longFullSummary)
+        assertTrue(check(sTail = longPreview, sProof = longProof, tDigest = longProof))
+        assertFalse(check(sTail = longPreview, sProof = longProof, tDigest = null))
+        assertFalse(check(sTail = longPreview, sProof = longProof, tDigest = longProof.reversed()))
+        assertFalse(check(sTail = "客户发来消息：[视频号] 短摘要不匹配", sProof = longProof, tDigest = longProof))
+        // Tolerates one left-gutter avatar tile alongside the verified card.
+        val avatar = WeChatChatBackfillVerifier.ParsedChatItem(
+            "图", ambiguous, "text", "", intArrayOf(30, 520, 125, 575),
+            hasBubbleContainerProof = false, hasCorroboratedConfidence = false,
+        )
+        assertTrue(check(f = parsed.copy(items = listOf(selfItem, avatar, b1, b2, b3))))
+
+        // Rejects non-synthetic tail, wrong digest, missing proofs, or group chats.
+        assertFalse(check(sTail = "普通文本消息", sProof = VerifiedOperatorCommand.digest("普通文本消息")))
+        assertFalse(check(sProof = summaryProof.reversed()))
+        assertFalse(check(sProofs = emptySet()))
+        assertFalse(check(f = parsed.copy(isGroupDetected = true)))
+
+        // Rejects ANY new/unverified inbound message below or above the card.
+        val newMsg = WeChatChatBackfillVerifier.ParsedChatItem(
+            "请问发货了吗", left, "text", "", intArrayOf(180, 862, 460, 892),
+            hasBubbleContainerProof = true, hasCorroboratedConfidence = true,
+        )
+        assertFalse(check(f = parsed.copy(items = items + newMsg)))
+        assertFalse(check(bl = blocks + OcrLineBlock("请问发货了吗", intArrayOf(180, 862, 460, 892))))
+
+        // Rejects an AMBIGUOUS item inside the chat message column.
+        val midAmb = avatar.copy(bounds = intArrayOf(200, 800, 420, 845))
+        assertFalse(check(f = parsed.copy(items = listOf(selfItem, b1, b2, midAmb, b3))))
+
+        // Rejects missing/NONE media coverage, non-neutral bottom whitespace, unexplained pixels, missing input bar, lower media, or duplicate candidates.
+        val noMediaBlocks = items.map { OcrLineBlock(it.text, it.bounds) }
+        assertFalse(check(bl = noMediaBlocks))
+        val noneMedia = cardMedia.copy(status = HistoryMediaBoundaryStatus.NONE)
+        assertFalse(check(bl = listOf(blocks.first().copy(historyMediaBoundaryObservation = noneMedia)) + blocks.drop(1)))
+        val nonNeutralMedia = cardMedia.copy(hasNeutralBottomWhitespace = false)
+        assertFalse(check(bl = listOf(blocks.first().copy(historyMediaBoundaryObservation = nonNeutralMedia)) + blocks.drop(1)))
+        val unexplainedMedia = cardMedia.copy(hasUnexplainedContentBelowMedia = true)
+        assertFalse(check(bl = listOf(blocks.first().copy(historyMediaBoundaryObservation = unexplainedMedia)) + blocks.drop(1)))
+        val noInputBarMedia = cardMedia.copy(hasInputBarStructure = false)
+        assertFalse(check(bl = listOf(blocks.first().copy(historyMediaBoundaryObservation = noInputBarMedia)) + blocks.drop(1)))
+        val lowerMedia = cardMedia.copy(mediaBoundsNorm = intArrayOf(170, 380, 680, 890))
+        assertFalse(check(bl = listOf(blocks.first().copy(historyMediaBoundaryObservation = lowerMedia)) + blocks.drop(1)))
+        val dupMedia = cardMedia.copy(status = HistoryMediaBoundaryStatus.DUPLICATE_OR_AMBIGUOUS, candidateCount = 2)
+        assertFalse(check(bl = listOf(blocks.first().copy(historyMediaBoundaryObservation = dupMedia)) + blocks.drop(1)))
+
+        // Rejects card shifted above the terminal viewport band (e.g. pushed up by an unseen message).
+        val shifted = b3.copy(bounds = intArrayOf(180, 690, 420, 740))
+        assertFalse(check(f = parsed.copy(items = listOf(selfItem, b1, b2, shifted))))
+
+        // Single-bubble match requires positive media coverage + corroborated container + matching preceding self proof.
+        val singleItem = b1.copy(bounds = intArrayOf(180, 810, 660, 860))
+        val singleBlocks = listOf(
+            OcrLineBlock(selfItem.text, selfItem.bounds, historyMediaBoundaryObservation = cardMedia),
+            OcrLineBlock(singleItem.text, singleItem.bounds),
+        )
+        val singleSeqProofs = setOf(seqDigest(singleItem.text))
+        assertTrue(check(f = parsed.copy(items = listOf(selfItem, singleItem)), bl = singleBlocks, sProofs = singleSeqProofs))
+        assertFalse(check(
+            f = parsed.copy(items = listOf(selfItem.copy(text = "另一条回复"), singleItem)),
+            bl = singleBlocks,
+            sProofs = singleSeqProofs,
+        ))
+    }
 }

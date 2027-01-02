@@ -478,6 +478,125 @@ internal object PatrolRecovery {
         return VerifiedOperatorCommand.digest(ordered) == proof
     }
 
+    const val MAX_MEDIA_SEQ_PROOFS = 2
+    private val SYNTHETIC_MEDIA_SUMMARY_RE =
+        Regex("""^客户发来消息：\[(视频号|视频|图片|动画表情|语音|音乐|链接|小程序|文件|位置|聊天记录|名片|直播)\]""")
+
+    private val CHAT_TIME_DIVIDER_RE = Regex(
+        "^(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}[:：]\\d{2}$|" +
+            "^(?:昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|\\d{4}年\\d{1,2}月\\d{1,2}日|\\d{1,2}月\\d{1,2}日)(?:\\s*(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}[:：]\\d{2})?$|" +
+            "^\\d{4}[-/]\\d{1,2}[-/]\\d{1,2}(?:\\s+(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}[:：]\\d{2})?$"
+    )
+
+    private fun canonicalSelfAnchor(text: String): String =
+        text.trim()
+            .replace('，', ',')
+            .replace('？', '?')
+            .replace('！', '!')
+            .replace('～', '~')
+            .replace('〜', '~')
+
+    /**
+     * Read-only reconciliation proof when the server's latest confirmed inbound event is a
+     * TouchLink synthetic rich-media summary (e.g. "客户发来消息：[视频号] ...") whose underlying
+     * card OCR bubbles were already ingested in verified live chat after the last outgoing reply.
+     * Binds to BOTH the visible preceding verified RIGHT_SELF anchor (current occurrence) AND exact
+     * trailing sequence order, count, and multiplicity via SHA-256 sequence digests, rejecting any
+     * non-timestamp system notice (such as recall or new-message dividers) after the self anchor.
+     * Never used to enqueue or synthesize any inbound event; strictly passive reconcile only.
+     */
+    fun confirmedSyntheticMediaTail(
+        parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
+        blocks: List<OcrLineBlock>,
+        serverTail: String,
+        mediaSummaryProof: String?,
+        mediaSeqProofs: Set<String>,
+        mediaSelfProof: String? = null,
+        tailDigest: String? = null,
+    ): Boolean {
+        val cleanSummary = serverTail.trim()
+        val summaryMatches =
+            VerifiedOperatorCommand.digest(cleanSummary) == mediaSummaryProof ||
+                (!tailDigest.isNullOrBlank() &&
+                    tailDigest == mediaSummaryProof &&
+                    cleanSummary.codePointCount(0, cleanSummary.length) >= 160)
+        if (mediaSummaryProof.isNullOrBlank() || mediaSeqProofs.isEmpty() || mediaSelfProof.isNullOrBlank() ||
+            !SYNTHETIC_MEDIA_SUMMARY_RE.containsMatchIn(cleanSummary) ||
+            !summaryMatches ||
+            !parsed.ok || parsed.isGroupDetected || blocks.isEmpty() ||
+            WeChatChatBackfillVerifier.hasNotAtBottomOcrEvidence(blocks)
+        ) return false
+        val left = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
+        val right = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
+        val ambiguous = WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS
+        val center = WeChatChatBackfillVerifier.ChatBubbleSide.CENTER_SYSTEM
+        val lastRightRawIdx = parsed.items.indexOfLast { !it.isSystemNotice && it.side == right }
+        if (lastRightRawIdx < 0) return false
+        val selfAnchor = parsed.items[lastRightRawIdx]
+        if (!selfAnchor.hasBubbleContainerProof ||
+            VerifiedOperatorCommand.digest(canonicalSelfAnchor(selfAnchor.text)) != mediaSelfProof
+        ) return false
+        val afterSelfAll = parsed.items.subList(lastRightRawIdx + 1, parsed.items.size)
+        val trailingRaw = ArrayList<WeChatChatBackfillVerifier.ParsedChatItem>(afterSelfAll.size)
+        for (item in afterSelfAll) {
+            if (item.isSystemNotice || item.side == center) {
+                if (!CHAT_TIME_DIVIDER_RE.matches(item.text.trim())) return false
+                continue
+            }
+            trailingRaw.add(item)
+        }
+        if (trailingRaw.isEmpty()) return false
+        var leftAvatar: WeChatChatBackfillVerifier.ParsedChatItem? = null
+        val trailing = ArrayList<WeChatChatBackfillVerifier.ParsedChatItem>(trailingRaw.size)
+        for (item in trailingRaw) {
+            if (item.bounds.size != 4) return false
+            if (item.side == ambiguous && leftAvatar == null && !item.hasBubbleContainerProof &&
+                item.bounds[0] in 16..65 && item.bounds[2] in 100..142
+            ) {
+                leftAvatar = item
+                continue
+            }
+            if (item.side != left || item.text.isBlank()) return false
+            trailing.add(item)
+        }
+        if (trailing.isEmpty()) return false
+        if (trailing.zipWithNext().any { (a, b) -> a.bounds[1] > b.bounds[1] }) return false
+        val digests = trailing.map { VerifiedOperatorCommand.digest(it.text.trim()) }
+        val sequenceDigest = VerifiedOperatorCommand.digest(digests.joinToString(""))
+        if (sequenceDigest !in mediaSeqProofs) return false
+        if (trailing.size == 1) {
+            val sole = trailing[0]
+            if (!sole.hasBubbleContainerProof || !sole.hasCorroboratedConfidence) return false
+        } else {
+            if (digests.toSet().size < 2 || trailing.none { it.hasBubbleContainerProof }) return false
+        }
+        val lastBottom = trailing.last().bounds[3]
+        if (lastBottom !in 780..895) return false
+        if (leftAvatar != null && leftAvatar.bounds[3] > lastBottom + 15) return false
+        var sawVerifiedMediaCoverage = false
+        for (block in blocks) {
+            val box = block.boundsNorm
+            if (box.size != 4) return false
+            val media = block.historyMediaBoundaryObservation
+            if (media != null) {
+                if (media.status == HistoryMediaBoundaryStatus.UNIQUE_COMPLETE &&
+                    media.candidateCount == 1 &&
+                    media.hasInputBarStructure &&
+                    !media.hasUnexplainedContentBelowMedia &&
+                    media.hasNeutralBottomWhitespace &&
+                    media.mediaBoundsNorm.size == 4 &&
+                    media.mediaBoundsNorm[3] <= lastBottom + 20
+                ) {
+                    sawVerifiedMediaCoverage = true
+                } else {
+                    return false
+                }
+            }
+            if (box[1] in (lastBottom + 1)..895) return false
+        }
+        return sawVerifiedMediaCoverage
+    }
+
     fun reliableTail(
         parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
         blocks: List<OcrLineBlock>,
