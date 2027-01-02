@@ -287,6 +287,7 @@ class TrialPolicyTest {
             line("11:16", 156, 460),
         )
         assertTrue(scope.semanticDetailCandidate(detailLines, postAt + 120_000L))
+        assertFalse(scope.semanticDetailCandidate(detailLines + line("另一段正文", 156, 200), postAt + 120_000L))
         assertFalse(scope.semanticDetailCandidate(detailLines + line("已有评论", 240, 540), postAt + 120_000L))
 
         val withPhotoComment = listOf(

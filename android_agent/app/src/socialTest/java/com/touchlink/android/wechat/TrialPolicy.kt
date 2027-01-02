@@ -63,6 +63,8 @@ internal data class TrialPolicy(
         val stamp = lines.filter {
             it.boundsNorm[0] in 135..225 && it.cy - markerLine.cy in 22..560 && parseMomentTimestamp(it.label, now) != null
         }.minByOrNull { it.cy } ?: return false
+        if (lines.any { it !== markerLine && it.cy in (authorLine.cy + 8)..(stamp.cy - 8) &&
+                it.boundsNorm[0] in 135..315 && it.label.isNotEmpty() }) return false
         val stampEpoch = parseMomentTimestamp(stamp.label, now) ?: return false
         if (stampEpoch <= after) return false
         if (detailAt > 0L) {
