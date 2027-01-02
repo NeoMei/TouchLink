@@ -22,9 +22,17 @@ internal object AttachmentPolicy {
             "com.tencent.mm.plugin.gallery.ui.MediaTabAlbumUI",
             "com.tencent.mm.plugin.gallery.ui.ImagePreviewUI",
             "com.tencent.mm.plugin.gallery.ui.VideoPreviewUI",
+            "com.tencent.mm.plugin.picker.LocalMediaPickerUI",
+            "com.tencent.mm.plugin.picker.LocalMediaPreviewUI",
             "com.tencent.mm.pluginsdk.ui.tools.FileSelectorUI",
             "com.tencent.mm.pluginsdk.ui.tools.NewFileSelectorUI",
         )
+    }
+
+    fun isTranslucentSheetPicker(activity: String): Boolean {
+        val clean = activity.trim()
+        val normalized = if (clean.startsWith('.')) WECHAT_PACKAGE + clean else clean
+        return normalized == "com.tencent.mm.plugin.picker.LocalMediaPickerUI"
     }
 
     private val FOLDER_SUFFIX_RE = Regex("""^(TL[0-9a-fA-F]{12})(?:\s*[\(（]\s*1\s*[\)）]|\s+1)?$""")
@@ -148,10 +156,10 @@ internal object AttachmentPolicy {
         isNonBackground: (px: Int, py: Int) -> Boolean,
     ): Pair<Int, Int>? {
         if (w < 200 || h < 400) return null
-        val topNorm = gridTopNorm.coerceIn(95, 170)
+        val topNorm = gridTopNorm.coerceIn(95, 390)
         val tileHeightNorm = ((250f * w) / h).toInt().coerceIn(70, 180)
         val y1 = ((topNorm + 12) * h / 1000).coerceIn(0, h - 1)
-        val y2 = ((topNorm + tileHeightNorm - 12) * h / 1000).coerceIn(y1 + 10, (h * 450) / 1000)
+        val y2 = ((topNorm + tileHeightNorm - 12) * h / 1000).coerceIn(y1 + 10, (h * 680) / 1000)
         val occupied = BooleanArray(4)
         for (col in 0 until 4) {
             val x1 = ((col * 250 + 25) * w / 1000).coerceIn(0, w - 1)
@@ -250,9 +258,14 @@ internal object AttachmentPolicy {
         return VerifiedSendOcrPolicy.sameSession(if (picker) owner.copy(windowId = live.windowId) else owner, live)
     }
 
-    fun trustedWindow(meta: VisibleWindowMeta, ownerWindow: Int, picker: Boolean): Boolean =
+    fun trustedWindow(
+        meta: VisibleWindowMeta,
+        ownerWindow: Int,
+        picker: Boolean,
+        allowPickerSheet: Boolean = false,
+    ): Boolean =
         meta.pkg == WECHAT_PACKAGE && meta.windowId > 0 && meta.rootReadable && meta.isFocused &&
-            !meta.isDialog && meta.osWindowUserMatchPrimary != false &&
+            (!meta.isDialog || (picker && allowPickerSheet)) && meta.osWindowUserMatchPrimary != false &&
             (meta.windowId == ownerWindow || picker) &&
             !WeChatInAppAccountDetector.hasCloneTitleMarker(meta.windowTitle)
 

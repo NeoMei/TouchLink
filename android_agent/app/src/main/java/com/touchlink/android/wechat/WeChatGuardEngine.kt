@@ -4632,7 +4632,7 @@ class WeChatGuardEngine(
         val matchesStoredOrPickerOrigin = (storedWin != null && storedWin > 0 && eventWindowId == storedWin) ||
             (hasActiveAttachmentPickerOrReturnLocked(nowMs) && pickerOriginSession?.windowId == eventWindowId)
         if (matchesStoredOrPickerOrigin &&
-            !singleWeChatWin.isDialog &&
+            (!singleWeChatWin.isDialog || hasActiveAttachmentPickerOrReturnLocked(nowMs)) &&
             !isWindowCloneSignal(singleWeChatWin) &&
             singleWeChatWin.osWindowUserMatchPrimary != false &&
             (hasTransferableConfirmedOcrContactSessionLocked(nowMs) ||
@@ -4722,6 +4722,7 @@ class WeChatGuardEngine(
         }
 
         val singleWeChatWin = visibleWindows.singleOrNull()?.takeIf { isWindowWeChatSignal(it) }
+            ?: resolveTranslucentPickerWindowLocked(nowMs, visibleWindows, activity.ifBlank { currentActivity })
         val cleanPkg = if (!trustedProjection && singleWeChatWin != null) {
             singleWeChatWin.pkg.ifBlank { WECHAT_PACKAGE }
         } else {
@@ -5113,6 +5114,7 @@ class WeChatGuardEngine(
         }
 
         val singleWeChatWin = input.visibleWindows.singleOrNull()?.takeIf { isWindowWeChatSignal(it) }
+            ?: resolveTranslucentPickerWindowLocked(input.nowMs, input.visibleWindows, input.activity.ifBlank { currentActivity })
         val cleanPkg = if (singleWeChatWin != null) {
             singleWeChatWin.pkg.ifBlank { WECHAT_PACKAGE }
         } else {
@@ -5821,8 +5823,50 @@ class WeChatGuardEngine(
             }
         ) return false
         val wxWins = visibleWindows.filter { isWindowWeChatSignal(it) }
+        if (wxWins.size == 2 && enteringPicker && AttachmentPolicy.isTranslucentSheetPicker(effectiveActivity)) {
+            val originId = pinned!!.windowId
+            val hasOrigin = wxWins.any { it.windowId == originId }
+            val sheet = wxWins.singleOrNull { it.windowId == effectiveWindowId && it.windowId != originId && it.isFocused }
+            return hasOrigin && sheet != null
+        }
         if (wxWins.size > 1) return false
         return wxWins.singleOrNull()?.windowId == effectiveWindowId
+    }
+
+    private fun resolveTranslucentPickerWindowLocked(
+        nowMs: Long,
+        visibleWindows: List<VisibleWindowMeta>,
+        activity: String,
+    ): VisibleWindowMeta? {
+        val pinned = pickerSession ?: return null
+        if (nowMs !in (pickerDeadline - 60_000L)..pickerDeadline) return null
+        if (!AttachmentPolicy.isTranslucentSheetPicker(activity)) return null
+        if (pinned.windowId <= 0 || pinned.role != ContactVerificationRole.CUSTOMER ||
+            pinned.cloneSlot != "primary" || pinned.androidUserId != 0
+        ) return null
+        if (inAppAccountSwitched || currentSource != WeChatWindowSource.PRIMARY_VERIFIED) return null
+        val boundId = config.boundWechatId.trim()
+        if (boundId.isBlank() || verifiedPrimaryWechatId != boundId || !isMeTabProofWithinConfigTtlLocked(nowMs)) return null
+        if (visibleWindows.size != 2) return null
+        if (visibleWindows.any { w ->
+                !isWindowWeChatSignal(w) ||
+                    !w.rootReadable ||
+                    isWindowCloneSignal(w) ||
+                    w.osWindowUserMatchPrimary == false ||
+                    WeChatInAppAccountDetector.hasCloneTitleMarker(w.windowTitle)
+            }
+        ) return null
+        if (visibleWindows.none { it.windowId == pinned.windowId }) return null
+        return visibleWindows.singleOrNull { it.windowId > 0 && it.windowId != pinned.windowId && it.isFocused }
+    }
+
+    internal fun isTranslucentAttachmentPicker(
+        owner: VerifiedContactSession,
+        windowId: Int,
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
+    ): Boolean = synchronized(lock) {
+        val now = resolveWallNow(nowMs)
+        isAttachmentPicker(owner, windowId, now) && AttachmentPolicy.isTranslucentSheetPicker(currentActivity)
     }
 
     private fun pickerContactLocked(now: Long): VerifiedContactSession? {
@@ -8669,6 +8713,9 @@ class WeChatGuardEngine(
             )
         }
         if (wechatWindows.size > 1) {
+            if (resolveTranslucentPickerWindowLocked(nowMs, visibleWindows, fallbackActivity.ifBlank { currentActivity }) != null) {
+                return null
+            }
             discardConsentLocked(
                 code = "MULTIPLE_WINDOWS",
                 ownership = OcrConsentWindowOwnership.MULTIPLE_WECHAT,
