@@ -482,11 +482,20 @@ internal object PatrolRecovery {
     private val SYNTHETIC_MEDIA_SUMMARY_RE =
         Regex("""^客户发来消息：\[(视频号|视频|图片|动画表情|语音|音乐|链接|小程序|文件|位置|聊天记录|名片|直播)\]""")
 
+    private fun canonicalSelfAnchor(text: String): String =
+        text.trim()
+            .replace('，', ',')
+            .replace('？', '?')
+            .replace('！', '!')
+            .replace('～', '~')
+            .replace('〜', '~')
+
     /**
      * Read-only reconciliation proof when the server's latest confirmed inbound event is a
      * TouchLink synthetic rich-media summary (e.g. "客户发来消息：[视频号] ...") whose underlying
      * card OCR bubbles were already ingested in verified live chat after the last outgoing reply.
-     * Binds to exact trailing sequence order, count, and multiplicity via SHA-256 sequence digests.
+     * Binds to BOTH the visible preceding verified RIGHT_SELF anchor (current occurrence) AND exact
+     * trailing sequence order, count, and multiplicity via SHA-256 sequence digests.
      * Never used to enqueue or synthesize any inbound event; strictly passive reconcile only.
      */
     fun confirmedSyntheticMediaTail(
@@ -504,7 +513,7 @@ internal object PatrolRecovery {
                 (!tailDigest.isNullOrBlank() &&
                     tailDigest == mediaSummaryProof &&
                     cleanSummary.codePointCount(0, cleanSummary.length) >= 160)
-        if (mediaSummaryProof.isNullOrBlank() || mediaSeqProofs.isEmpty() ||
+        if (mediaSummaryProof.isNullOrBlank() || mediaSeqProofs.isEmpty() || mediaSelfProof.isNullOrBlank() ||
             !SYNTHETIC_MEDIA_SUMMARY_RE.containsMatchIn(cleanSummary) ||
             !summaryMatches ||
             !parsed.ok || parsed.isGroupDetected || blocks.isEmpty() ||
@@ -518,7 +527,12 @@ internal object PatrolRecovery {
         }
         if (nonSystem.isEmpty()) return false
         val lastRightIdx = nonSystem.indexOfLast { it.side == right }
-        val trailingRaw = if (lastRightIdx >= 0) nonSystem.subList(lastRightIdx + 1, nonSystem.size) else nonSystem
+        if (lastRightIdx < 0) return false
+        val selfAnchor = nonSystem[lastRightIdx]
+        if (!selfAnchor.hasBubbleContainerProof ||
+            VerifiedOperatorCommand.digest(canonicalSelfAnchor(selfAnchor.text)) != mediaSelfProof
+        ) return false
+        val trailingRaw = nonSystem.subList(lastRightIdx + 1, nonSystem.size)
         if (trailingRaw.isEmpty()) return false
         var leftAvatar: WeChatChatBackfillVerifier.ParsedChatItem? = null
         val trailing = ArrayList<WeChatChatBackfillVerifier.ParsedChatItem>(trailingRaw.size)
@@ -541,9 +555,6 @@ internal object PatrolRecovery {
         if (trailing.size == 1) {
             val sole = trailing[0]
             if (!sole.hasBubbleContainerProof || !sole.hasCorroboratedConfidence) return false
-            if (mediaSelfProof != null && (lastRightIdx < 0 ||
-                    VerifiedOperatorCommand.digest(nonSystem[lastRightIdx].text.trim()) != mediaSelfProof)
-            ) return false
         } else {
             if (digests.toSet().size < 2 || trailing.none { it.hasBubbleContainerProof }) return false
         }

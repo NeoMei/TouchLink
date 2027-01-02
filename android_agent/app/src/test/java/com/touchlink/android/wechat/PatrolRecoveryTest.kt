@@ -898,8 +898,8 @@ class PatrolRecoveryTest {
         val ambiguous = WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS
         val summary = "客户发来消息：[视频号] 测试博主视频"
         val summaryProof = VerifiedOperatorCommand.digest(summary)
-        val selfText = "您刚发来的消息已收到，稍后为您确认"
-        val selfProof = VerifiedOperatorCommand.digest(selfText)
+        val selfText = "您刚发来的消息已收到～稍后为您确认"
+        val selfProof = VerifiedOperatorCommand.digest("您刚发来的消息已收到~稍后为您确认")
         val selfItem = WeChatChatBackfillVerifier.ParsedChatItem(
             selfText, right, "text", "", intArrayOf(220, 200, 830, 320),
             hasBubbleContainerProof = true, hasCorroboratedConfidence = true,
@@ -952,6 +952,11 @@ class PatrolRecoveryTest {
         assertTrue(check())
         // Verified 1-line OCR drift variant sequence also matches.
         assertTrue(check(f = parsed.copy(items = listOf(selfItem, b1Variant, b2, b3))))
+        // Resent identical multi-line card after the self anchor scrolled offscreen MUST fail closed.
+        assertFalse(check(f = parsed.copy(items = listOf(b1, b2, b3))))
+        assertFalse(check(rProof = null))
+        assertFalse(check(f = parsed.copy(items = listOf(selfItem.copy(text = "另一条回复"), b1, b2, b3))))
+        assertFalse(check(f = parsed.copy(items = listOf(selfItem.copy(hasBubbleContainerProof = false), b1, b2, b3))))
         // Appended duplicate, inline duplicate, reordered, and truncated sequences MUST all fail closed.
         val dupTail = b1.copy(bounds = intArrayOf(180, 860, 660, 892))
         assertFalse(check(f = parsed.copy(items = listOf(selfItem, b1, b2, b3, dupTail))))

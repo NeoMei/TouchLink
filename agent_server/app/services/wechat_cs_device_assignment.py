@@ -537,6 +537,13 @@ def _ocr_line_variant_match(a: str, b: str) -> bool:
     return difflib.SequenceMatcher(None, a, b).ratio() >= 0.85
 
 
+_SELF_ANCHOR_PUNCT = str.maketrans("，？！～〜", ",?!~~")
+
+
+def _canonical_self_anchor(text: str) -> str:
+    return (text or "").strip().translate(_SELF_ANCHOR_PUNCT)
+
+
 def _matches_notification(summary: str, text: str) -> bool:
     # Do not fold digits, whitespace, case, or other compatibility characters.
     return bool(summary) and (
@@ -776,12 +783,13 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
                         seq_digests.append(dig)
                     if len(seq_digests) >= _MAX_MEDIA_SEQ_PROOFS:
                         break
-                if seq_digests:
+                if seq_digests and last_reply is not None and _canonical_self_anchor(last_reply.reply_text):
                     result["media_summary:" + sid] = hashlib.sha256(event.content_text.strip().encode()).hexdigest()
                     for idx, dig in enumerate(seq_digests):
                         result[f"media_seq:{sid}:{idx}"] = dig
-                    if last_reply is not None and (last_reply.reply_text or "").strip():
-                        result["media_self:" + sid] = hashlib.sha256(last_reply.reply_text.strip().encode()).hexdigest()
+                    result["media_self:" + sid] = hashlib.sha256(
+                        _canonical_self_anchor(last_reply.reply_text).encode()
+                    ).hexdigest()
     return result
 
 

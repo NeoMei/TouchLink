@@ -5916,10 +5916,20 @@ class AgentForegroundService : Service() {
                     )
                     seqDigest in mediaSeqProofs
                 } else false
+                val lastRightBubble = visibleBubbles.lastOrNull {
+                    it.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
+                }
+                val selfMatched = mediaSelfProof != null && lastRightBubble != null &&
+                    lastRightBubble.hasBubbleContainerProof &&
+                    VerifiedOperatorCommand.digest(
+                        lastRightBubble.text.trim()
+                            .replace('，', ',').replace('？', '?').replace('！', '!')
+                            .replace('～', '~').replace('〜', '~')
+                    ) == mediaSelfProof
                 AgentRuntime.log(
                     "AUTO_DUTY",
                     "patrol_reconcile_passive_candidates cands=${candidates.size} vis=${visibleBubbles.size} " +
-                        "media=${mediaSummaryProof != null}:${mediaSeqProofs.size}:$seqMatched:${trailingAfterSelf.size} " +
+                        "media=${mediaSummaryProof != null}:${mediaSeqProofs.size}:$seqMatched:$selfMatched:${trailingAfterSelf.size} " +
                         "endY2=${tail?.bounds?.getOrNull(3)} box=${tail?.hasBubbleContainerProof} " +
                         "corrob=${tail?.hasCorroboratedConfidence} unc=${parsedBubbles.uncertainDetail} " +
                         "mStat=${mediaObs?.status} mUnexp=${mediaObs?.hasUnexplainedContentBelowMedia} " +

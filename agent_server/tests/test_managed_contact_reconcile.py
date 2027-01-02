@@ -820,10 +820,18 @@ async def test_synthetic_media_tail_proofs_bind_verified_card_bubbles_and_fail_c
 
             proofs = await reconcile_tail_proofs(session, sub)
             assert proofs["media_summary:quukk2026"] == hashlib.sha256(summary.encode()).hexdigest()
-            assert proofs["media_self:quukk2026"] == hashlib.sha256(reply_txt.encode()).hexdigest()
+            assert proofs["media_self:quukk2026"] == hashlib.sha256(
+                reply_txt.translate(str.maketrans("，？！～〜", ",?!~~")).encode()
+            ).hexdigest()
             expected_seq = seq_digest(["视频卡片标题第一行测试", "视频卡片正文描述第二行测试内容", "w 测试博主"])
             assert proofs["media_seq:quukk2026:0"] == expected_seq
             assert "media_seq:quukk2026:1" not in proofs
+            # Without a verified preceding self-reply anchor, media proofs must not be emitted.
+            sent.status = "failed"
+            await session.flush()
+            assert "media_summary:quukk2026" not in await reconcile_tail_proofs(session, sub)
+            sent.status = "ui_displayed"
+            await session.flush()
             # Appended duplicates and reordered sequences must never match the emitted digest.
             assert expected_seq != seq_digest(["视频卡片标题第一行测试", "视频卡片正文描述第二行测试内容", "w 测试博主", "视频卡片标题第一行测试"])
             assert expected_seq != seq_digest(["视频卡片标题第一行测试", "w 测试博主", "视频卡片正文描述第二行测试内容"])
