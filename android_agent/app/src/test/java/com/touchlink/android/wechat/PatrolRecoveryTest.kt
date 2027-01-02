@@ -927,7 +927,7 @@ class PatrolRecoveryTest {
         val items = listOf(selfItem, b1, b2, b3)
         val cardMedia = HistoryMediaBoundaryObservation(
             HistoryMediaBoundaryStatus.UNIQUE_COMPLETE, 1, 1080, 2376, intArrayOf(), intArrayOf(),
-            intArrayOf(), intArrayOf(170, 380, 680, 860), false, 30, intArrayOf(), intArrayOf(),
+            intArrayOf(), intArrayOf(170, 380, 680, 860), true, 30, intArrayOf(), intArrayOf(),
             hasUnexplainedContentBelowMedia = false, hasInputBarStructure = true, coveredSelfTopNorm = null,
         )
         val blocks = items.mapIndexed { idx, it ->
@@ -964,6 +964,8 @@ class PatrolRecoveryTest {
             hasBubbleContainerProof = false, hasCorroboratedConfidence = true, isSystemNotice = true,
         )
         assertTrue(check(f = parsed.copy(items = listOf(selfItem, timeDivider, b1, b2, b3))))
+        assertTrue(check(f = parsed.copy(items = listOf(selfItem, timeDivider.copy(text = "昨天"), b1, b2, b3))))
+        assertTrue(check(f = parsed.copy(items = listOf(selfItem, timeDivider.copy(text = "12月22日"), b1, b2, b3))))
         val recallNotice = timeDivider.copy(text = "对方撤回了一条消息")
         assertFalse(check(f = parsed.copy(items = listOf(selfItem, recallNotice, b1, b2, b3))))
         val newMsgDivider = timeDivider.copy(text = "以下为新消息")
@@ -1007,7 +1009,13 @@ class PatrolRecoveryTest {
         val midAmb = avatar.copy(bounds = intArrayOf(200, 800, 420, 845))
         assertFalse(check(f = parsed.copy(items = listOf(selfItem, b1, b2, midAmb, b3))))
 
-        // Rejects unexplained pixels below media, missing input bar, lower media, or duplicate candidates.
+        // Rejects missing/NONE media coverage, non-neutral bottom whitespace, unexplained pixels, missing input bar, lower media, or duplicate candidates.
+        val noMediaBlocks = items.map { OcrLineBlock(it.text, it.bounds) }
+        assertFalse(check(bl = noMediaBlocks))
+        val noneMedia = cardMedia.copy(status = HistoryMediaBoundaryStatus.NONE)
+        assertFalse(check(bl = listOf(blocks.first().copy(historyMediaBoundaryObservation = noneMedia)) + blocks.drop(1)))
+        val nonNeutralMedia = cardMedia.copy(hasNeutralBottomWhitespace = false)
+        assertFalse(check(bl = listOf(blocks.first().copy(historyMediaBoundaryObservation = nonNeutralMedia)) + blocks.drop(1)))
         val unexplainedMedia = cardMedia.copy(hasUnexplainedContentBelowMedia = true)
         assertFalse(check(bl = listOf(blocks.first().copy(historyMediaBoundaryObservation = unexplainedMedia)) + blocks.drop(1)))
         val noInputBarMedia = cardMedia.copy(hasInputBarStructure = false)
@@ -1021,9 +1029,12 @@ class PatrolRecoveryTest {
         val shifted = b3.copy(bounds = intArrayOf(180, 690, 420, 740))
         assertFalse(check(f = parsed.copy(items = listOf(selfItem, b1, b2, shifted))))
 
-        // Single-bubble match requires corroborated container + matching preceding self proof when provided.
+        // Single-bubble match requires positive media coverage + corroborated container + matching preceding self proof.
         val singleItem = b1.copy(bounds = intArrayOf(180, 810, 660, 860))
-        val singleBlocks = listOf(OcrLineBlock(selfItem.text, selfItem.bounds), OcrLineBlock(singleItem.text, singleItem.bounds))
+        val singleBlocks = listOf(
+            OcrLineBlock(selfItem.text, selfItem.bounds, historyMediaBoundaryObservation = cardMedia),
+            OcrLineBlock(singleItem.text, singleItem.bounds),
+        )
         val singleSeqProofs = setOf(seqDigest(singleItem.text))
         assertTrue(check(f = parsed.copy(items = listOf(selfItem, singleItem)), bl = singleBlocks, sProofs = singleSeqProofs))
         assertFalse(check(

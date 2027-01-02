@@ -697,17 +697,18 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
             recent_rows = (await session.scalars(recent_q)).all()
             stripped_media = event.content_text.strip().removeprefix("客户发来消息：")
             card_rows_desc: list[WeChatCsInboundEvent] = []
+            accounted_texts: list[str] = [stripped_media]
             blocked_by_unconfirmed = False
             for row in recent_rows:
                 if row.seq == event.seq:
                     continue
                 if row.event_type == "unread_detected":
-                    if not card_rows_desc:
-                        blocked_by_unconfirmed = True
+                    blocked_by_unconfirmed = True
                     break
                 if row.event_type == "notification_hint":
                     info = row.meta_json or {}
-                    same_media_hint = (
+                    hint_summary = (row.raw_summary or "").strip()
+                    hint_verified_source = (
                         row.needs_read_confirm
                         and not row.is_group
                         and row.device_id == event.device_id
@@ -718,11 +719,13 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
                         and info.get("real_device") is True
                         and type(info.get("android_user_id")) is int
                         and info["android_user_id"] == 0
-                        and (row.raw_summary or "").strip() == stripped_media
                     )
-                    if not same_media_hint:
-                        if not card_rows_desc:
-                            blocked_by_unconfirmed = True
+                    hint_accounted = hint_verified_source and bool(hint_summary) and (
+                        hint_summary == stripped_media
+                        or any(_matches_notification(hint_summary, seen) for seen in accounted_texts)
+                    )
+                    if not hint_accounted:
+                        blocked_by_unconfirmed = True
                         break
                     continue
                 if row.event_type == "inbound_message":
@@ -733,12 +736,13 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
                         and type(rmeta.get("android_user_id")) is int
                         and rmeta["android_user_id"] == 0
                     ):
-                        if not card_rows_desc:
-                            blocked_by_unconfirmed = True
+                        blocked_by_unconfirmed = True
                         break
                     txt = row.content_text.strip()
                     if _is_synthetic_rich_media_summary(txt):
+                        accounted_texts.append(txt.removeprefix("客户发来消息："))
                         continue
+                    accounted_texts.append(txt)
                     card_rows_desc.append(row)
             if not blocked_by_unconfirmed and card_rows_desc:
                 card_rows_asc = list(reversed(card_rows_desc))

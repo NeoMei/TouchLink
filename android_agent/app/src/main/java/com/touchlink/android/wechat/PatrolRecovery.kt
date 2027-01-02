@@ -483,8 +483,9 @@ internal object PatrolRecovery {
         Regex("""^客户发来消息：\[(视频号|视频|图片|动画表情|语音|音乐|链接|小程序|文件|位置|聊天记录|名片|直播)\]""")
 
     private val CHAT_TIME_DIVIDER_RE = Regex(
-        "^(?:(?:昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|\\d{4}年\\d{1,2}月\\d{1,2}日|\\d{1,2}月\\d{1,2}日|\\d{4}[-/]\\d{1,2}[-/]\\d{1,2})\\s*)?" +
-            "(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}[:：]\\d{2}$"
+        "^(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}[:：]\\d{2}$|" +
+            "^(?:昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|\\d{4}年\\d{1,2}月\\d{1,2}日|\\d{1,2}月\\d{1,2}日)(?:\\s*(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}[:：]\\d{2})?$|" +
+            "^\\d{4}[-/]\\d{1,2}[-/]\\d{1,2}(?:\\s+(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}[:：]\\d{2})?$"
     )
 
     private fun canonicalSelfAnchor(text: String): String =
@@ -572,22 +573,28 @@ internal object PatrolRecovery {
         val lastBottom = trailing.last().bounds[3]
         if (lastBottom !in 780..895) return false
         if (leftAvatar != null && leftAvatar.bounds[3] > lastBottom + 15) return false
+        var sawVerifiedMediaCoverage = false
         for (block in blocks) {
             val box = block.boundsNorm
             if (box.size != 4) return false
             val media = block.historyMediaBoundaryObservation
-            if (media != null && media.status != HistoryMediaBoundaryStatus.NONE) {
-                if (media.status != HistoryMediaBoundaryStatus.UNIQUE_COMPLETE ||
-                    media.candidateCount != 1 ||
-                    !media.hasInputBarStructure ||
-                    media.hasUnexplainedContentBelowMedia ||
-                    media.mediaBoundsNorm.size != 4 ||
-                    media.mediaBoundsNorm[3] > lastBottom + 20
-                ) return false
+            if (media != null) {
+                if (media.status == HistoryMediaBoundaryStatus.UNIQUE_COMPLETE &&
+                    media.candidateCount == 1 &&
+                    media.hasInputBarStructure &&
+                    !media.hasUnexplainedContentBelowMedia &&
+                    media.hasNeutralBottomWhitespace &&
+                    media.mediaBoundsNorm.size == 4 &&
+                    media.mediaBoundsNorm[3] <= lastBottom + 20
+                ) {
+                    sawVerifiedMediaCoverage = true
+                } else {
+                    return false
+                }
             }
             if (box[1] in (lastBottom + 1)..895) return false
         }
-        return true
+        return sawVerifiedMediaCoverage
     }
 
     fun reliableTail(
