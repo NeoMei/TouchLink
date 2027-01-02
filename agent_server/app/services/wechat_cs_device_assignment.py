@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -512,6 +513,14 @@ async def disable_managed_device_assignment(
 
 
 _OCR_PUNCTUATION = str.maketrans("，？！", ",?!")
+_SYNTHETIC_RICH_MEDIA_SUMMARY_RE = re.compile(
+    r"^客户发来消息：\[(视频号|视频|图片|动画表情|语音|音乐|链接|小程序|文件|位置|聊天记录|名片|直播)\]"
+)
+_MAX_MEDIA_BUBBLE_PROOFS = 6
+
+
+def _is_synthetic_rich_media_summary(text: str) -> bool:
+    return bool(_SYNTHETIC_RICH_MEDIA_SUMMARY_RE.match((text or "").strip()))
 
 
 def _matches_notification(summary: str, text: str) -> bool:
@@ -623,6 +632,104 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
         if len(texts) == 3 and len(set(texts)) == 3:
             joined = "".join(hashlib.sha256(t.encode()).hexdigest() for t in texts)
             result["inbound:" + sid] = hashlib.sha256(joined.encode()).hexdigest()
+        ev_meta = event.meta_json or {}
+        if (
+            verified_text(event)
+            and _is_synthetic_rich_media_summary(event.content_text)
+            and ev_meta.get("real_device") is True
+            and type(ev_meta.get("android_user_id")) is int
+            and ev_meta["android_user_id"] == 0
+        ):
+            sent = WeChatCsOutboundMessage
+            last_reply = await session.scalar(
+                select(sent)
+                .where(
+                    sent.subscription_id == sub.id,
+                    sent.user_id == sub.user_id,
+                    sent.customer_id == customer.id,
+                    sent.device_id == sub.bound_device_id,
+                    sent.wechat_clone_slot == "primary",
+                    sent.channel_type == "device_wechat",
+                    sent.expected_binding_version == sub.binding_version,
+                    sent.expected_takeover_version == customer.takeover_version,
+                    sent.status == "ui_displayed",
+                    sent.delivery_confidence == "ui_verified",
+                    sent.completed_at.is_not(None),
+                    sent.completed_at < customer.last_inbound_at,
+                )
+                .order_by(sent.completed_at.desc())
+                .limit(1)
+            )
+            recent_q = (
+                select(ev)
+                .where(
+                    ev.subscription_id == sub.id,
+                    ev.customer_id == customer.id,
+                    ev.event_type.in_(("notification_hint", "unread_detected", "inbound_message")),
+                    ev.seq <= event.seq,
+                )
+                .order_by(ev.seq.desc())
+                .limit(24)
+            )
+            if last_reply is not None and last_reply.completed_at is not None:
+                recent_q = recent_q.where(ev.created_at > last_reply.completed_at)
+            recent_rows = (await session.scalars(recent_q)).all()
+            stripped_media = event.content_text.strip().removeprefix("客户发来消息：")
+            distinct_card_texts: list[str] = []
+            seen_card_texts: set[str] = set()
+            blocked_by_unconfirmed = False
+            for row in recent_rows:
+                if row.seq == event.seq:
+                    continue
+                if row.event_type == "unread_detected":
+                    if not distinct_card_texts:
+                        blocked_by_unconfirmed = True
+                    break
+                if row.event_type == "notification_hint":
+                    info = row.meta_json or {}
+                    same_media_hint = (
+                        row.needs_read_confirm
+                        and not row.is_group
+                        and row.device_id == event.device_id
+                        and row.wechat_clone_slot == "primary"
+                        and row.binding_version == sub.binding_version
+                        and isinstance(info, dict)
+                        and info.get("source_proof") == "notification_listener_user_handle"
+                        and info.get("real_device") is True
+                        and type(info.get("android_user_id")) is int
+                        and info["android_user_id"] == 0
+                        and (row.raw_summary or "").strip() == stripped_media
+                    )
+                    if not same_media_hint:
+                        if not distinct_card_texts:
+                            blocked_by_unconfirmed = True
+                        break
+                    continue
+                if row.event_type == "inbound_message":
+                    rmeta = row.meta_json or {}
+                    if not (
+                        verified_text(row)
+                        and rmeta.get("real_device") is True
+                        and type(rmeta.get("android_user_id")) is int
+                        and rmeta["android_user_id"] == 0
+                    ):
+                        if not distinct_card_texts:
+                            blocked_by_unconfirmed = True
+                        break
+                    txt = row.content_text.strip()
+                    if _is_synthetic_rich_media_summary(txt):
+                        continue
+                    if txt not in seen_card_texts:
+                        seen_card_texts.add(txt)
+                        distinct_card_texts.append(txt)
+                        if len(distinct_card_texts) >= _MAX_MEDIA_BUBBLE_PROOFS:
+                            break
+            if not blocked_by_unconfirmed and distinct_card_texts:
+                result["media_summary:" + sid] = hashlib.sha256(event.content_text.strip().encode()).hexdigest()
+                for idx, txt in enumerate(distinct_card_texts):
+                    result[f"media_bubble:{sid}:{idx}"] = hashlib.sha256(txt.encode()).hexdigest()
+                if last_reply is not None and (last_reply.reply_text or "").strip():
+                    result["media_self:" + sid] = hashlib.sha256(last_reply.reply_text.strip().encode()).hexdigest()
     return result
 
 

@@ -698,3 +698,200 @@ async def test_live_inbound_dedup_across_repeated_media_and_reconnect_convergenc
             assert profile["known_contact_tails"]["quukk2026"] == "客户发来消息：[视频号] 测试摘要"
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_synthetic_media_tail_proofs_bind_verified_card_bubbles_and_fail_closed():
+    from app.db.models import WeChatCsInboundEvent
+
+    db = DatabaseManager("sqlite+aiosqlite:///:memory:")
+    await db.init_db()
+    try:
+        async with db.session_factory() as session:
+            now = datetime.now(timezone.utc)
+            sub = ServiceSubscription(
+                id="s_media",
+                user_id="u_m",
+                service_code="wechat_cs",
+                status="active",
+                channel_type="device_wechat",
+                bound_device_id="dev_rec",
+                binding_version=2,
+                wechat_id="neomei",
+                wechat_clone_slot="primary",
+                needs_unread_reconcile=True,
+                channel_config_json=_base_perm_config(),
+            )
+            summary = "客户发来消息：[视频号] 测试博主视频"
+            reply_txt = "您刚发来的消息已收到，稍后为您确认"
+            cust = WeChatCsCustomer(
+                subscription_id="s_media",
+                user_id="u_m",
+                id="c_m",
+                customer_name="test",
+                stable_contact_id="quukk2026",
+                stable_contact_binding_version=2,
+                stable_contact_verified=True,
+                last_message_at=now,
+                last_inbound_at=now,
+                last_inbound_seq=6,
+                takeover_version=9,
+                last_incoming_text=summary,
+                last_reply_text=reply_txt,
+            )
+            sent = WeChatCsOutboundMessage(
+                id="wcout_prev",
+                subscription_id="s_media",
+                user_id="u_m",
+                client_request_id="req_prev",
+                customer_id="c_m",
+                customer_name="test",
+                device_id="dev_rec",
+                wechat_clone_slot="primary",
+                channel_type="device_wechat",
+                reply_text=reply_txt,
+                expected_binding_version=2,
+                expected_takeover_version=9,
+                expected_last_inbound_seq=1,
+                status="ui_displayed",
+                delivery_confidence="ui_verified",
+                completed_at=now - timedelta(minutes=10),
+            )
+
+            def mk_live(seq: int, text: str, delta_sec: int):
+                return WeChatCsInboundEvent(
+                    subscription_id="s_media",
+                    user_id="u_m",
+                    customer_id="c_m",
+                    device_id="dev_rec",
+                    seq=seq,
+                    binding_version=2,
+                    event_type="inbound_message",
+                    content_text=text,
+                    created_at=now - timedelta(seconds=delta_sec),
+                    meta_json={
+                        "role": "customer",
+                        "takeover_version": 9,
+                        "stable_contact_id": "quukk2026",
+                        "stable_contact_id_verified": True,
+                        "source_proof": "media_projection_verified_live_chat",
+                        "real_device": True,
+                        "android_user_id": 0,
+                    },
+                )
+
+            hint = WeChatCsInboundEvent(
+                subscription_id="s_media",
+                user_id="u_m",
+                customer_id="c_m",
+                device_id="dev_rec",
+                seq=2,
+                binding_version=2,
+                event_type="notification_hint",
+                raw_summary="[视频号] 测试博主视频",
+                needs_read_confirm=True,
+                created_at=now - timedelta(minutes=5),
+                meta_json={
+                    "source_proof": "notification_listener_user_handle",
+                    "real_device": True,
+                    "android_user_id": 0,
+                },
+            )
+            card1 = mk_live(3, "视频卡片标题第一行测试", 280)
+            card2 = mk_live(4, "视频卡片正文描述第二行测试内容", 279)
+            card3 = mk_live(5, "w 测试博主", 278)
+            synth = mk_live(6, summary, 0)
+            session.add_all([
+                User(id="u_m", username="u_m"),
+                Device(id="dev_rec", owner_user_id="u_m", token_hash="tok"),
+                sub,
+                cust,
+                sent,
+                hint,
+                card1,
+                card2,
+                card3,
+                synth,
+            ])
+            await session.commit()
+
+            proofs = await reconcile_tail_proofs(session, sub)
+            assert proofs["media_summary:quukk2026"] == hashlib.sha256(summary.encode()).hexdigest()
+            assert proofs["media_self:quukk2026"] == hashlib.sha256(reply_txt.encode()).hexdigest()
+            bubble_digests = {
+                proofs[f"media_bubble:quukk2026:{i}"]
+                for i in range(3)
+            }
+            assert bubble_digests == {
+                hashlib.sha256(t.encode()).hexdigest()
+                for t in ("视频卡片标题第一行测试", "视频卡片正文描述第二行测试内容", "w 测试博主")
+            }
+            epoch_good = compute_reconcile_epoch(sub, proofs)
+
+            # A newer unconfirmed notification_hint must revoke media proofs and rotate epoch.
+            newer_hint = WeChatCsInboundEvent(
+                subscription_id="s_media",
+                user_id="u_m",
+                customer_id="c_m",
+                device_id="dev_rec",
+                seq=7,
+                binding_version=2,
+                event_type="notification_hint",
+                raw_summary="有新文字消息",
+                needs_read_confirm=True,
+                created_at=now + timedelta(seconds=1),
+                meta_json={
+                    "source_proof": "notification_listener_user_handle",
+                    "real_device": True,
+                    "android_user_id": 0,
+                },
+            )
+            session.add(newer_hint)
+            await session.flush()
+            revoked = await reconcile_tail_proofs(session, sub)
+            assert "media_summary:quukk2026" not in revoked
+            assert "media_bubble:quukk2026:0" not in revoked
+            assert compute_reconcile_epoch(sub, revoked) != epoch_good
+            await session.delete(newer_hint)
+            await session.flush()
+
+            # A non-matching notification_hint between the card bubbles and the synthetic summary must also fail closed.
+            mid_hint = WeChatCsInboundEvent(
+                subscription_id="s_media",
+                user_id="u_m",
+                customer_id="c_m",
+                device_id="dev_rec",
+                seq=6,
+                binding_version=2,
+                event_type="notification_hint",
+                raw_summary="另一条文字消息",
+                needs_read_confirm=True,
+                created_at=now - timedelta(seconds=5),
+                meta_json={
+                    "source_proof": "notification_listener_user_handle",
+                    "real_device": True,
+                    "android_user_id": 0,
+                },
+            )
+            synth.seq = 7
+            cust.last_inbound_seq = 7
+            await session.flush()
+            session.add(mid_hint)
+            await session.flush()
+            assert "media_summary:quukk2026" not in await reconcile_tail_proofs(session, sub)
+            await session.delete(mid_hint)
+            await session.flush()
+            synth.seq = 6
+            cust.last_inbound_seq = 6
+            await session.flush()
+
+            # Human takeover or history flag must fail closed.
+            cust.human_takeover = True
+            await session.flush()
+            assert "media_summary:quukk2026" not in await reconcile_tail_proofs(session, sub)
+            cust.human_takeover = False
+            synth.meta_json = dict(synth.meta_json, is_history=True)
+            await session.flush()
+            assert "media_summary:quukk2026" not in await reconcile_tail_proofs(session, sub)
+    finally:
+        await db.close()

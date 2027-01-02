@@ -478,6 +478,86 @@ internal object PatrolRecovery {
         return VerifiedOperatorCommand.digest(ordered) == proof
     }
 
+    const val MAX_MEDIA_BUBBLE_PROOFS = 6
+    private val SYNTHETIC_MEDIA_SUMMARY_RE =
+        Regex("""^客户发来消息：\[(视频号|视频|图片|动画表情|语音|音乐|链接|小程序|文件|位置|聊天记录|名片|直播)\]""")
+
+    /**
+     * Read-only reconciliation proof when the server's latest confirmed inbound event is a
+     * TouchLink synthetic rich-media summary (e.g. "客户发来消息：[视频号] ...") whose underlying
+     * card OCR bubbles were already ingested in verified live chat after the last outgoing reply.
+     * Never used to enqueue or synthesize any inbound event; strictly passive reconcile only.
+     */
+    fun confirmedSyntheticMediaTail(
+        parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
+        blocks: List<OcrLineBlock>,
+        serverTail: String,
+        mediaSummaryProof: String?,
+        mediaBubbleProofs: Set<String>,
+        mediaSelfProof: String? = null,
+    ): Boolean {
+        val cleanSummary = serverTail.trim()
+        if (mediaSummaryProof.isNullOrBlank() || mediaBubbleProofs.isEmpty() ||
+            !SYNTHETIC_MEDIA_SUMMARY_RE.containsMatchIn(cleanSummary) ||
+            VerifiedOperatorCommand.digest(cleanSummary) != mediaSummaryProof ||
+            !parsed.ok || parsed.isGroupDetected || blocks.isEmpty() ||
+            WeChatChatBackfillVerifier.hasNotAtBottomOcrEvidence(blocks)
+        ) return false
+        val left = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
+        val right = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
+        val ambiguous = WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS
+        val nonSystem = parsed.items.filter {
+            !it.isSystemNotice && it.side != WeChatChatBackfillVerifier.ChatBubbleSide.CENTER_SYSTEM
+        }
+        if (nonSystem.isEmpty()) return false
+        val lastRightIdx = nonSystem.indexOfLast { it.side == right }
+        val trailingRaw = if (lastRightIdx >= 0) nonSystem.subList(lastRightIdx + 1, nonSystem.size) else nonSystem
+        if (trailingRaw.isEmpty()) return false
+        var leftAvatar: WeChatChatBackfillVerifier.ParsedChatItem? = null
+        val trailing = ArrayList<WeChatChatBackfillVerifier.ParsedChatItem>(trailingRaw.size)
+        for (item in trailingRaw) {
+            if (item.bounds.size != 4) return false
+            if (item.side == ambiguous && leftAvatar == null && !item.hasBubbleContainerProof &&
+                item.bounds[0] in 16..65 && item.bounds[2] in 100..142
+            ) {
+                leftAvatar = item
+                continue
+            }
+            if (item.side != left || item.text.isBlank()) return false
+            trailing.add(item)
+        }
+        if (trailing.isEmpty()) return false
+        if (trailing.zipWithNext().any { (a, b) -> a.bounds[1] > b.bounds[1] }) return false
+        val digests = trailing.map { VerifiedOperatorCommand.digest(it.text.trim()) }
+        if (digests.any { it !in mediaBubbleProofs }) return false
+        if (trailing.size == 1) {
+            val sole = trailing[0]
+            if (!sole.hasBubbleContainerProof || !sole.hasCorroboratedConfidence) return false
+            if (mediaSelfProof != null && (lastRightIdx < 0 ||
+                    VerifiedOperatorCommand.digest(nonSystem[lastRightIdx].text.trim()) != mediaSelfProof)
+            ) return false
+        } else {
+            if (digests.toSet().size < 2 || trailing.none { it.hasBubbleContainerProof }) return false
+        }
+        val lastBottom = trailing.last().bounds[3]
+        if (lastBottom !in 780..895) return false
+        if (leftAvatar != null && leftAvatar.bounds[3] > lastBottom + 15) return false
+        for (block in blocks) {
+            val box = block.boundsNorm
+            if (box.size != 4) return false
+            val media = block.historyMediaBoundaryObservation
+            if (media != null && media.status != HistoryMediaBoundaryStatus.NONE) {
+                if (media.status != HistoryMediaBoundaryStatus.UNIQUE_COMPLETE ||
+                    media.candidateCount != 1 ||
+                    media.mediaBoundsNorm.size != 4 ||
+                    media.mediaBoundsNorm[3] > lastBottom + 20
+                ) return false
+            }
+            if (box[1] in (lastBottom + 1)..895) return false
+        }
+        return true
+    }
+
     fun reliableTail(
         parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
         blocks: List<OcrLineBlock>,

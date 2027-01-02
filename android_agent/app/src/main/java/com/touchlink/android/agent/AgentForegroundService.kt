@@ -5657,9 +5657,15 @@ class AgentForegroundService : Service() {
 
             if (activeContact.bindingVersion == null || (visibleBubbles.isEmpty() && richMediaHint.isEmpty())) {
                 if (activeContact.bindingVersion != null && parsedBubbles.ok && !parsedBubbles.isGroupDetected) {
+                    if (autoEnteredForReconcile) {
+                        AgentRuntime.log(
+                            "AUTO_DUTY",
+                            "patrol_reconcile_no_bubbles parsed=${parsedBubbles.ok} items=${parsedBubbles.items.size}",
+                        )
+                    }
                     exitReconcileChatIfNeeded()
-                } else if (hasExplicitTrigger) {
-                    AgentRuntime.log("AUTO_DUTY", "patrol_no_bubbles parsed=${parsedBubbles.ok}")
+                } else if (hasExplicitTrigger || autoEnteredForReconcile) {
+                    AgentRuntime.log("AUTO_DUTY", "patrol_no_bubbles parsed=${parsedBubbles.ok} group=${parsedBubbles.isGroupDetected}")
                 }
                 return
             }
@@ -5874,8 +5880,54 @@ class AgentForegroundService : Service() {
                 }
             }
 
+            val mediaSummaryProof = profile.reconcileTailProofs["media_summary:$sid"]
+            val mediaSelfProof = profile.reconcileTailProofs["media_self:$sid"]
+            val mediaBubbleProofs = (0 until PatrolRecovery.MAX_MEDIA_BUBBLE_PROOFS)
+                .mapNotNull { profile.reconcileTailProofs["media_bubble:$sid:$it"] }
+                .toSet()
+            val confirmedMediaTail = autoEnteredForReconcile && !hasExplicitTrigger && !hasFreshNotif &&
+                pendingPrimaryNotifications.isEmpty() && sameRound() &&
+                PatrolRecovery.confirmedSyntheticMediaTail(
+                    parsed = parsedBubbles,
+                    blocks = frame.blocks,
+                    serverTail = serverTail,
+                    mediaSummaryProof = mediaSummaryProof,
+                    mediaBubbleProofs = mediaBubbleProofs,
+                    mediaSelfProof = mediaSelfProof,
+                )
+            if (confirmedMediaTail) {
+                markCustomerReconciledIfApplicable(wrappedReceipt = true)
+                exitReconcileChatIfNeeded()
+                return
+            }
+
             if (autoEnteredForReconcile && !hasExplicitTrigger && candidates.isNotEmpty()) {
                 // A passive visit cannot certify new inbound messages. Wait for live evidence.
+                val tail = visibleBubbles.lastOrNull()
+                val mediaObs = frame.blocks.firstNotNullOfOrNull { it.historyMediaBoundaryObservation }
+                val trailingAfterSelf = visibleBubbles.let { list ->
+                    val idx = list.indexOfLast { it.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF }
+                    if (idx >= 0) list.subList(idx + 1, list.size) else list
+                }
+                val matchedMediaCount = if (mediaBubbleProofs.isNotEmpty()) {
+                    trailingAfterSelf.count { VerifiedOperatorCommand.digest(it.text.trim()) in mediaBubbleProofs }
+                } else 0
+                AgentRuntime.log(
+                    "AUTO_DUTY",
+                    "patrol_reconcile_passive_candidates cands=${candidates.size} vis=${visibleBubbles.size} " +
+                        "media=${mediaSummaryProof != null}:${mediaBubbleProofs.size}:$matchedMediaCount/${trailingAfterSelf.size} " +
+                        "endY2=${tail?.bounds?.getOrNull(3)} box=${tail?.hasBubbleContainerProof} " +
+                        "corrob=${tail?.hasCorroboratedConfidence} unc=${parsedBubbles.uncertainDetail} " +
+                        "mStat=${mediaObs?.status} mUnexp=${mediaObs?.hasUnexplainedContentBelowMedia} " +
+                        "mY2=${mediaObs?.mediaBoundsNorm?.getOrNull(3)} " +
+                        "raw=${parsedBubbles.items.takeLast(5).joinToString("") {
+                            when (it.side) {
+                                WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF -> if (it.hasBubbleContainerProof) "R" else "r"
+                                WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND -> if (it.hasBubbleContainerProof) "L" else "l"
+                                else -> "X"
+                            }
+                        }}",
+                )
                 exitReconcileChatIfNeeded()
                 return
             }
