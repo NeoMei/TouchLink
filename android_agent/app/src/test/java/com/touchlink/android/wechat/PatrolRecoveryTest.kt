@@ -771,4 +771,98 @@ class PatrolRecoveryTest {
         tracker.recordAttempt("quukk2026", 1_360_000L) // 6th attempt -> hard cap reached for this epoch
         assertNull(tracker.nextPendingContactId(ids, 9_999_999L))
     }
+
+    @Test
+    fun patrolMediaDedupBlocksSameScreenAndTailOnlySynthesisWhileAllowingNewNotifOrChangedScreen() {
+        val left = WeChatChatBackfillVerifier.ParsedChatItem(
+            text = "[视频]",
+            side = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND,
+            msgType = "non_text",
+            sectionTimeHint = "",
+            bounds = intArrayOf(160, 500, 420, 760),
+            isSystemNotice = false,
+        )
+        val blocksA = listOf(
+            OcrLineBlock("酷客", intArrayOf(440, 60, 560, 92)),
+            OcrLineBlock("11:26", intArrayOf(450, 420, 550, 445)),
+            OcrLineBlock("00:05", intArrayOf(310, 710, 390, 735), provenBubbleSide = 1),
+        )
+        val blocksBClockTick = listOf(
+            OcrLineBlock("酷客", intArrayOf(440, 60, 560, 92)),
+            OcrLineBlock("11:52", intArrayOf(450, 420, 550, 445)),
+            OcrLineBlock("00:05", intArrayOf(310, 710, 390, 735), provenBubbleSide = 1),
+        )
+        val digestA = PatrolMediaDedup.screenContentDigest(listOf(left), blocksA)
+        val digestB = PatrolMediaDedup.screenContentDigest(listOf(left), blocksBClockTick)
+        assertEquals(digestA, digestB)
+
+        val hint = "[视频号] 测试视频摘要"
+        // 1. Tail-mismatch patrol without red badge / clock advance / notification must NOT synthesize media message.
+        val homeKey = PatrolMediaDedup.mediaTriggerKey(hint, hasFreshNotif = false, notifPostMs = 0L, screenDigest = digestA)
+        assertFalse(
+            PatrolMediaDedup.shouldSynthesizeRichMedia(
+                richMediaHint = hint,
+                hasFreshNotif = false,
+                hasUnreadHomeEvidence = false,
+                triggerKey = homeKey,
+                screenDigest = digestA,
+                lastTriggerKey = null,
+                lastScreenDigest = null,
+            )
+        )
+
+        // 2. Real HomeList unread evidence on unseen screen succeeds once with deterministic screen nonce.
+        assertTrue(
+            PatrolMediaDedup.shouldSynthesizeRichMedia(
+                richMediaHint = hint,
+                hasFreshNotif = false,
+                hasUnreadHomeEvidence = true,
+                triggerKey = homeKey,
+                screenDigest = digestA,
+                lastTriggerKey = null,
+                lastScreenDigest = null,
+            )
+        )
+        val nonce1 = PatrolMediaDedup.mediaDedupeNonce(false, 0L, digestA)
+        val nonce2 = PatrolMediaDedup.mediaDedupeNonce(false, 0L, digestB)
+        assertEquals(nonce1, nonce2)
+
+        // 3. Re-scanning the exact same screen (even after clock ticks) MUST block repeat synthesis.
+        assertFalse(
+            PatrolMediaDedup.shouldSynthesizeRichMedia(
+                richMediaHint = hint,
+                hasFreshNotif = false,
+                hasUnreadHomeEvidence = true,
+                triggerKey = homeKey,
+                screenDigest = digestB,
+                lastTriggerKey = homeKey,
+                lastScreenDigest = digestA,
+            )
+        )
+
+        // 4. A genuinely new notification timestamp with the same summary text IS allowed once.
+        val notifKey = PatrolMediaDedup.mediaTriggerKey(hint, hasFreshNotif = true, notifPostMs = 1700000001000L, screenDigest = digestA)
+        assertTrue(
+            PatrolMediaDedup.shouldSynthesizeRichMedia(
+                richMediaHint = hint,
+                hasFreshNotif = true,
+                hasUnreadHomeEvidence = false,
+                triggerKey = notifKey,
+                screenDigest = digestA,
+                lastTriggerKey = homeKey,
+                lastScreenDigest = digestA,
+            )
+        )
+        assertFalse(
+            PatrolMediaDedup.shouldSynthesizeRichMedia(
+                richMediaHint = hint,
+                hasFreshNotif = true,
+                hasUnreadHomeEvidence = false,
+                triggerKey = notifKey,
+                screenDigest = digestA,
+                lastTriggerKey = notifKey,
+                lastScreenDigest = digestA,
+            )
+        )
+    }
 }

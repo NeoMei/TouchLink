@@ -713,3 +713,77 @@ internal class ManagedContactReconcileTracker {
         }
     }
 }
+
+internal object PatrolMediaDedup {
+    private val CLOCK_LINE_RE = Regex("""^(?:凌晨|早上|上午|中午|下午|晚上)?\s*\d{1,2}:\d{2}$""")
+
+    fun screenContentDigest(
+        visibleBubbles: List<WeChatChatBackfillVerifier.ParsedChatItem>,
+        blocks: List<OcrLineBlock>,
+    ): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        fun feed(tag: String, value: String) {
+            val bytes = "$tag:$value\n".toByteArray(Charsets.UTF_8)
+            md.update(bytes)
+        }
+        for (item in visibleBubbles) {
+            val norm = WeChatOcrChatNavigator.normalizeBubbleKey(item.text)
+            if (norm.isNotEmpty()) {
+                feed("b", "${item.side.name}:${item.msgType}:$norm")
+            }
+        }
+        val bodyBlocks = blocks.filter { b ->
+            if (b.boundsNorm.size != 4) return@filter false
+            val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+            val t = b.text.trim()
+            t.isNotEmpty() && cy in 135..885 && !CLOCK_LINE_RE.matches(t)
+        }.sortedWith(compareBy<OcrLineBlock> { it.boundsNorm[1] }.thenBy { it.boundsNorm[0] })
+        for (blk in bodyBlocks) {
+            val norm = WeChatOcrChatNavigator.normalizeBubbleKey(blk.text)
+            if (norm.isNotEmpty()) {
+                feed("o", "${blk.provenBubbleSide}:$norm")
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun mediaTriggerKey(
+        richMediaHint: String,
+        hasFreshNotif: Boolean,
+        notifPostMs: Long,
+        screenDigest: String,
+    ): String {
+        val normHint = WeChatOcrChatNavigator.normalizeBubbleKey(richMediaHint)
+        return if (hasFreshNotif && notifPostMs > 0L) {
+            "notif:$notifPostMs:$normHint"
+        } else {
+            "home:$normHint:$screenDigest"
+        }
+    }
+
+    fun mediaDedupeNonce(
+        hasFreshNotif: Boolean,
+        notifPostMs: Long,
+        screenDigest: String,
+    ): String = if (hasFreshNotif && notifPostMs > 0L) {
+        "notif_$notifPostMs"
+    } else {
+        "scr_${screenDigest.take(16)}"
+    }
+
+    fun shouldSynthesizeRichMedia(
+        richMediaHint: String,
+        hasFreshNotif: Boolean,
+        hasUnreadHomeEvidence: Boolean,
+        triggerKey: String,
+        screenDigest: String,
+        lastTriggerKey: String?,
+        lastScreenDigest: String?,
+    ): Boolean {
+        if (richMediaHint.isBlank()) return false
+        if (!hasFreshNotif && !hasUnreadHomeEvidence) return false
+        if (!lastTriggerKey.isNullOrBlank() && lastTriggerKey == triggerKey) return false
+        if (!hasFreshNotif && !lastScreenDigest.isNullOrBlank() && lastScreenDigest == screenDigest) return false
+        return true
+    }
+}

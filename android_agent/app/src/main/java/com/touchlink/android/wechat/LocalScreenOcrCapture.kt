@@ -2328,7 +2328,8 @@ object LocalScreenOcrCapture {
             if (isWxId && b.confidence < 0.88f) return@filter true
             b.confidence < WeChatChatBackfillVerifier.MIN_OCR_CONFIDENCE &&
                 (b.secondaryText.isBlank() || b.secondaryConfidence < WeChatChatBackfillVerifier.MIN_OCR_CONFIDENCE) &&
-                b.boundsNorm[1] in 75..890 &&
+                (b.boundsNorm[1] in 75..890 ||
+                    (b.boundsNorm[1] in 45..74 && b.boundsNorm[0] >= 200 && b.boundsNorm[2] <= 800)) &&
                 b.boundsNorm[2] > b.boundsNorm[0] &&
                 b.boundsNorm[3] > b.boundsNorm[1]
         }.sortedWith(compareBy<IndexedValue<OcrLineBlock>> {

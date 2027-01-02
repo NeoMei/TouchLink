@@ -80,6 +80,7 @@ import com.touchlink.android.wechat.WeChatPrivacySanitizer
 import com.touchlink.android.wechat.WeChatUiGuidance
 import com.touchlink.android.wechat.WECHAT_PACKAGE
 import android.provider.Settings
+import com.touchlink.android.wechat.PatrolMediaDedup
 import com.touchlink.android.wechat.PatrolRecovery
 import com.touchlink.android.wechat.PrimaryWeChatLaunch
 import com.touchlink.android.wechat.InPlaceReply
@@ -4050,9 +4051,13 @@ class AgentForegroundService : Service() {
     private val lastSeenHomeRowTimeByContact = ConcurrentHashMap<String, String>()
     private val deliveredBubbleNormsByContact = ConcurrentHashMap<String, LinkedHashSet<String>>()
     private val deliveredAfterSelfPairByContact = ConcurrentHashMap<String, Pair<String, Int>>()
+    private val lastMediaSynthTriggerKeyByContact = ConcurrentHashMap<String, String>()
+    private val lastMediaSynthScreenDigestByContact = ConcurrentHashMap<String, String>()
+    private val hydratedDedupScopeKeyByContact = ConcurrentHashMap<String, String>()
     private val unreadHomeTriggerAtMs = ConcurrentHashMap<String, Long>()
     private val unreadHomeTriggerCountByContact = ConcurrentHashMap<String, Int>()
     private val unreadHomePreviewByContact = ConcurrentHashMap<String, String>()
+    private val unreadHomeHasEvidenceByContact = ConcurrentHashMap<String, Boolean>()
     private val wechatRichMediaPreviewRe =
         Regex("""^\[(视频号|视频|图片|动画表情|语音|音乐|链接|小程序|文件|位置|聊天记录|名片|直播)\]""")
     private val wechatCardWithOcrPreviewRe =
@@ -4435,12 +4440,81 @@ class AgentForegroundService : Service() {
         lastCustomerTailAnchor.clear()
         deliveredBubbleNormsByContact.clear()
         deliveredAfterSelfPairByContact.clear()
+        lastMediaSynthTriggerKeyByContact.clear()
+        lastMediaSynthScreenDigestByContact.clear()
+        hydratedDedupScopeKeyByContact.clear()
         lastSeenHomePreviewByContact.clear()
         checkedServerTailPairByContact.clear()
         lastSeenHomeRowTimeByContact.clear()
+        unreadHomeHasEvidenceByContact.clear()
         hasReportedCleanSinceConnect.set(false)
         managedReconcileTracker.reset()
         lastHomeCleanReportAtMs = 0L
+    }
+
+    private fun dedupPrefs() = getSharedPreferences("patrol_dedup_state_v1", MODE_PRIVATE)
+
+    private fun dedupScopeKey(subscriptionId: String, bindingVersion: Int?, sid: String): String {
+        val sub = subscriptionId.trim()
+        val bv = bindingVersion ?: 0
+        return if (sub.isNotEmpty() && bv > 0 && sid.isNotBlank()) "$sub|$bv|$sid" else ""
+    }
+
+    private fun hydratePatrolDedupIfNeeded(subscriptionId: String, bindingVersion: Int?, sid: String) {
+        val scopeKey = dedupScopeKey(subscriptionId, bindingVersion, sid)
+        if (scopeKey.isEmpty() || hydratedDedupScopeKeyByContact[sid] == scopeKey) return
+        hydratedDedupScopeKeyByContact[sid] = scopeKey
+        val raw = runCatching { dedupPrefs().getString(scopeKey, null) }.getOrNull().orEmpty()
+        if (raw.isBlank()) return
+        runCatching {
+            val obj = JSONObject(raw)
+            val arr = obj.optJSONArray("delivered")
+            if (arr != null) {
+                val set = deliveredBubbleNormsByContact.computeIfAbsent(sid) { LinkedHashSet() }
+                synchronized(set) {
+                    for (i in 0 until arr.length()) {
+                        val v = arr.optString(i).trim()
+                        if (v.isNotEmpty()) set.add(v)
+                    }
+                    while (set.size > 32) {
+                        val it = set.iterator()
+                        if (it.hasNext()) { it.next(); it.remove() } else break
+                    }
+                }
+            }
+            val tail = obj.optString("tail", "").trim()
+            if (tail.isNotEmpty() && lastCustomerTailAnchor[sid].isNullOrBlank()) {
+                lastCustomerTailAnchor[sid] = tail
+            }
+            val selfKey = obj.optString("selfKey", "").trim()
+            val selfOcc = obj.optInt("selfOcc", -1)
+            if (selfKey.isNotEmpty() && selfOcc >= 0 && deliveredAfterSelfPairByContact[sid] == null) {
+                deliveredAfterSelfPairByContact[sid] = selfKey to selfOcc
+            }
+            val mediaScreen = obj.optString("mediaScreen", "").trim()
+            if (mediaScreen.isNotEmpty()) lastMediaSynthScreenDigestByContact[sid] = mediaScreen
+            val mediaTrigger = obj.optString("mediaTrigger", "").trim()
+            if (mediaTrigger.isNotEmpty()) lastMediaSynthTriggerKeyByContact[sid] = mediaTrigger
+        }
+    }
+
+    private fun persistPatrolDedup(subscriptionId: String, bindingVersion: Int?, sid: String) {
+        val scopeKey = dedupScopeKey(subscriptionId, bindingVersion, sid)
+        if (scopeKey.isEmpty()) return
+        val delivered = deliveredBubbleNormsByContact[sid]?.let { set ->
+            synchronized(set) { set.toList() }
+        }.orEmpty()
+        val obj = JSONObject().apply {
+            put("delivered", org.json.JSONArray(delivered))
+            put("tail", lastCustomerTailAnchor[sid].orEmpty())
+            deliveredAfterSelfPairByContact[sid]?.let { (k, o) ->
+                put("selfKey", k)
+                put("selfOcc", o)
+            }
+            put("mediaScreen", lastMediaSynthScreenDigestByContact[sid].orEmpty())
+            put("mediaTrigger", lastMediaSynthTriggerKeyByContact[sid].orEmpty())
+        }
+        runCatching { dedupPrefs().edit().putString(scopeKey, obj.toString()).apply() }
     }
 
     private suspend fun autoDutyTick() {
@@ -5194,6 +5268,7 @@ class AgentForegroundService : Service() {
                 }
                 unreadHomeTriggerAtMs[hit.contact.stableContactId] = System.currentTimeMillis()
                 unreadHomeTriggerCountByContact[hit.contact.stableContactId] = hit.unreadCountHint
+                unreadHomeHasEvidenceByContact[hit.contact.stableContactId] = hit.hasUnreadEvidence
                 if (hit.preview.isNotBlank()) {
                     unreadHomePreviewByContact[hit.contact.stableContactId] = hit.preview
                 }
@@ -5480,13 +5555,16 @@ class AgentForegroundService : Service() {
 
         if (activeContact.role == ContactVerificationRole.CUSTOMER) {
             val sid = activeContact.stableContactId
+            hydratePatrolDedupIfNeeded(activeContact.subscriptionId, activeContact.bindingVersion, sid)
             val now = System.currentTimeMillis()
             if (!PatrolRecovery.freshWake(now, unreadHomeTriggerAtMs[sid] ?: 0L)) {
                 unreadHomeTriggerAtMs.remove(sid)
                 unreadHomeTriggerCountByContact.remove(sid)
                 unreadHomePreviewByContact.remove(sid)
+                unreadHomeHasEvidenceByContact.remove(sid)
             }
             val unreadHomeCount = unreadHomeTriggerCountByContact[sid] ?: 0
+            val hasUnreadHomeEvidence = unreadHomeHasEvidenceByContact[sid] == true
             val unreadHomePreview = unreadHomePreviewByContact[sid].orEmpty().trim()
             val recentNotif = recentNotifTextByContact[sid]
             val hasFreshNotif = recentNotif != null && PatrolRecovery.freshWake(System.currentTimeMillis(), recentNotif.second)
@@ -5510,7 +5588,9 @@ class AgentForegroundService : Service() {
                         else -> s.trim()
                     }
                 }
-            val richMediaHint = if (hasExplicitTrigger && wechatRichMediaPreviewRe.containsMatchIn(strippedPreview)) {
+            val richMediaHint = if ((hasFreshNotif || hasUnreadHomeEvidence) &&
+                wechatRichMediaPreviewRe.containsMatchIn(strippedPreview)
+            ) {
                 strippedPreview
             } else {
                 ""
@@ -5706,36 +5786,61 @@ class AgentForegroundService : Service() {
 
             var extraNormKeysToMark: List<String> = emptyList()
             var screenTailOverride: String? = null
+            var synthMediaTriggerToRecord: Pair<String, String>? = null
+            val screenContentDigest = PatrolMediaDedup.screenContentDigest(visibleBubbles, frame.blocks)
+            val notifPostMs = if (hasFreshNotif) recentNotif?.second ?: 0L else 0L
             val candidates: List<WeChatOcrChatNavigator.InboundBubbleCandidate> = when {
                 rawCandidates.isEmpty() && richMediaHint.isNotEmpty() -> {
-                    val lastSelfText = visibleBubbles
-                        .lastOrNull { it.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF }
-                        ?.text
-                        ?.trim()
-                        .orEmpty()
-                    val selfKey = if (WeChatOcrChatNavigator.matchesVerifiedTail(lastSelfText, verifiedSentReplies)) {
-                        WeChatOcrChatNavigator.normalizeBubbleKey(lastSelfText).take(48)
-                    } else {
-                        "media_only"
-                    }
-                    val nextOcc = if (trackedPair != null && trackedPair.first == selfKey) {
-                        trackedPair.second + 1
-                    } else {
-                        1
-                    }
-                    val synthText = "客户发来消息：$richMediaHint"
-                    val synthKey = WeChatOcrChatNavigator.normalizeBubbleKey("$richMediaHint#$selfKey#$nextOcc")
-                    if (synthKey in deliveredSnapshot) {
+                    val triggerKey = PatrolMediaDedup.mediaTriggerKey(
+                        richMediaHint = richMediaHint,
+                        hasFreshNotif = hasFreshNotif,
+                        notifPostMs = notifPostMs,
+                        screenDigest = screenContentDigest,
+                    )
+                    if (!PatrolMediaDedup.shouldSynthesizeRichMedia(
+                            richMediaHint = richMediaHint,
+                            hasFreshNotif = hasFreshNotif,
+                            hasUnreadHomeEvidence = hasUnreadHomeEvidence,
+                            triggerKey = triggerKey,
+                            screenDigest = screenContentDigest,
+                            lastTriggerKey = lastMediaSynthTriggerKeyByContact[sid],
+                            lastScreenDigest = lastMediaSynthScreenDigestByContact[sid],
+                        )
+                    ) {
                         emptyList()
                     } else {
-                        listOf(
-                            WeChatOcrChatNavigator.InboundBubbleCandidate(
-                                text = synthText,
-                                normKey = synthKey,
-                                rightSelfAnchorKey = selfKey,
-                                occurrenceAfterRightSelf = nextOcc,
-                            )
+                        val lastSelfText = visibleBubbles
+                            .lastOrNull { it.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF }
+                            ?.text
+                            ?.trim()
+                            .orEmpty()
+                        val selfKey = if (WeChatOcrChatNavigator.matchesVerifiedTail(lastSelfText, verifiedSentReplies)) {
+                            WeChatOcrChatNavigator.normalizeBubbleKey(lastSelfText).take(48)
+                        } else {
+                            "media_only"
+                        }
+                        val nonce = PatrolMediaDedup.mediaDedupeNonce(
+                            hasFreshNotif = hasFreshNotif,
+                            notifPostMs = notifPostMs,
+                            screenDigest = screenContentDigest,
                         )
+                        val synthText = "客户发来消息：$richMediaHint"
+                        val synthKey = WeChatOcrChatNavigator.normalizeBubbleKey("$richMediaHint#$selfKey#$nonce")
+                        if (synthKey in deliveredSnapshot) {
+                            emptyList()
+                        } else {
+                            screenTailOverride = richMediaHint
+                            synthMediaTriggerToRecord = triggerKey to screenContentDigest
+                            listOf(
+                                WeChatOcrChatNavigator.InboundBubbleCandidate(
+                                    text = synthText,
+                                    normKey = synthKey,
+                                    rightSelfAnchorKey = selfKey,
+                                    occurrenceAfterRightSelf = 0,
+                                    dedupeNonce = nonce,
+                                )
+                            )
+                        }
                     }
                 }
                 WeChatOcrChatNavigator.canMergeCard(rawCandidates) && richMediaHint.isNotEmpty() && wechatCardWithOcrPreviewRe.containsMatchIn(richMediaHint) -> {
@@ -5781,7 +5886,8 @@ class AgentForegroundService : Service() {
             var newlyDeliveredCount = 0
             for (cand in candidates) {
                 val occSuffix = if (cand.rightSelfAnchorKey.isNotEmpty()) {
-                    "|${cand.rightSelfAnchorKey}#${cand.occurrenceAfterRightSelf}"
+                    val occTag = cand.dedupeNonce.ifBlank { cand.occurrenceAfterRightSelf.toString() }
+                    "|${cand.rightSelfAnchorKey}#$occTag"
                 } else {
                     ""
                 }
@@ -5838,10 +5944,15 @@ class AgentForegroundService : Service() {
                             }
                         }
                     }
-                    if (cand.rightSelfAnchorKey.isNotEmpty()) {
+                    if (cand.rightSelfAnchorKey.isNotEmpty() && cand.dedupeNonce.isBlank()) {
                         deliveredAfterSelfPairByContact[sid] = cand.rightSelfAnchorKey to cand.occurrenceAfterRightSelf
                     }
                     lastCustomerTailAnchor[sid] = screenTailOverride ?: cand.text
+                    synthMediaTriggerToRecord?.let { (tKey, scrDigest) ->
+                        lastMediaSynthTriggerKeyByContact[sid] = tKey
+                        lastMediaSynthScreenDigestByContact[sid] = scrDigest
+                    }
+                    persistPatrolDedup(activeContact.subscriptionId, activeContact.bindingVersion, sid)
                     AgentRuntime.log(
                         "AUTO_DUTY",
                         "patrol_live_ack duplicate=${ack?.optBoolean("deduplicated", false)}",
@@ -5866,10 +5977,11 @@ class AgentForegroundService : Service() {
             }
 
             if (newlyDeliveredCount < candidates.size) return
-            if (newlyDeliveredCount > 0) {
+            if (newlyDeliveredCount > 0 || (parsedBubbles.ok && !parsedBubbles.isGroupDetected)) {
                 unreadHomeTriggerAtMs.remove(sid)
                 unreadHomeTriggerCountByContact.remove(sid)
                 unreadHomePreviewByContact.remove(sid)
+                unreadHomeHasEvidenceByContact.remove(sid)
                 if (recentNotif != null) recentNotifTextByContact.remove(sid, recentNotif)
             }
             val tail = visibleBubbles.lastOrNull()
