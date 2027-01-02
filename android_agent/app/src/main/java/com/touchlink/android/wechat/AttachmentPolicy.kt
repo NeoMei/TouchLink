@@ -14,13 +14,17 @@ internal object AttachmentPolicy {
         "pptx" to "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     )
 
-    fun isPicker(activity: String): Boolean = activity in setOf(
-        "com.tencent.mm.plugin.gallery.ui.AlbumPreviewUI",
-        "com.tencent.mm.plugin.gallery.ui.ImagePreviewUI",
-        "com.tencent.mm.plugin.gallery.ui.VideoPreviewUI",
-        "com.tencent.mm.pluginsdk.ui.tools.FileSelectorUI",
-        "com.tencent.mm.pluginsdk.ui.tools.NewFileSelectorUI",
-    )
+    fun isPicker(activity: String): Boolean {
+        val clean = activity.trim()
+        val normalized = if (clean.startsWith('.')) WECHAT_PACKAGE + clean else clean
+        return normalized in setOf(
+            "com.tencent.mm.plugin.gallery.ui.AlbumPreviewUI",
+            "com.tencent.mm.plugin.gallery.ui.ImagePreviewUI",
+            "com.tencent.mm.plugin.gallery.ui.VideoPreviewUI",
+            "com.tencent.mm.pluginsdk.ui.tools.FileSelectorUI",
+            "com.tencent.mm.pluginsdk.ui.tools.NewFileSelectorUI",
+        )
+    }
 
     fun valid(filename: String, type: String, kind: String, original: Boolean, size: Int): Boolean =
         name.matches(filename) && mime[filename.substringAfterLast('.').lowercase()] == type &&
@@ -39,7 +43,7 @@ internal object AttachmentPolicy {
     fun trustedWindow(meta: VisibleWindowMeta, ownerWindow: Int, picker: Boolean): Boolean =
         meta.pkg == WECHAT_PACKAGE && meta.windowId > 0 && meta.rootReadable && meta.isFocused &&
             !meta.isDialog && meta.osWindowUserMatchPrimary != false &&
-            (meta.windowId == ownerWindow || (picker && meta.osWindowUserMatchPrimary == true)) &&
+            (meta.windowId == ownerWindow || picker) &&
             !WeChatInAppAccountDetector.hasCloneTitleMarker(meta.windowTitle)
 
     fun previewSampleSize(width: Int, height: Int): Int {

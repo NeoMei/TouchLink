@@ -159,10 +159,72 @@ internal object WeChatAttachmentSender {
             return rows
         }
 
+        private fun titleMatchesHeader(nodeLabel: String, expected: String): Boolean {
+            val clean = nodeLabel.trim()
+            return clean == expected || WeChatInAppAccountDetector.titlesMatch(clean, expected)
+        }
+
+        private fun hasVoiceComposerToggle(rows: List<AccessibilityNodeInfo>): AccessibilityNodeInfo? =
+            rows.firstOrNull {
+                it.box.centerY() > screen.second * 3 / 4 &&
+                    it.label in setOf("切换到键盘", "按住 说话", "按住说话")
+            }
+
         private fun chat(rows: List<AccessibilityNodeInfo>): Boolean {
             val title = owner.chatWindowTitle.ifBlank { owner.displayTitle }
-            return title.isNotBlank() && rows.count { it.box.centerY() < screen.second / 6 && it.label == title } == 1 &&
+            return title.isNotBlank() &&
+                rows.count { it.box.centerY() < screen.second / 6 && titleMatchesHeader(it.label, title) } == 1 &&
                 rows.count { it.isEditable && (it.text.isNullOrBlank() || it.isShowingHintText) } == 1
+        }
+
+        private fun chatReadyOrVoiceClean(rows: List<AccessibilityNodeInfo>): Boolean {
+            if (chat(rows)) return true
+            val title = owner.chatWindowTitle.ifBlank { owner.displayTitle }
+            if (title.isBlank() || rows.count { it.box.centerY() < screen.second / 6 && titleMatchesHeader(it.label, title) } != 1) {
+                return false
+            }
+            if (rows.any { it.isEditable }) return false
+            val hasPlus = rows.any {
+                it.box.centerY() > screen.second * 2 / 3 &&
+                    it.label in setOf("更多功能按钮，已折叠", "更多功能按钮,已折叠", "更多功能", "更多功能按钮", "加号")
+            }
+            return hasPlus && hasVoiceComposerToggle(rows) != null
+        }
+
+        private suspend fun waitSingleNode(
+            timeoutMs: Long = 3_500L,
+            predicate: (AccessibilityNodeInfo) -> Boolean,
+        ): AccessibilityNodeInfo {
+            val deadline = SystemClock.elapsedRealtime() + timeoutMs
+            var lastErr: Throwable? = null
+            while (true) {
+                val res = runCatching {
+                    val hits = nodes().filter(predicate)
+                    check(hits.size <= 1)
+                    hits.single()
+                }
+                if (res.isSuccess) return res.getOrThrow()
+                lastErr = res.exceptionOrNull()
+                if (SystemClock.elapsedRealtime() >= deadline || !valid()) {
+                    throw (lastErr ?: IllegalStateException("node not found"))
+                }
+                delay(250)
+            }
+        }
+
+        private suspend fun waitForRows(
+            timeoutMs: Long = 3_500L,
+            condition: (List<AccessibilityNodeInfo>) -> Boolean,
+        ): List<AccessibilityNodeInfo> {
+            val deadline = SystemClock.elapsedRealtime() + timeoutMs
+            while (true) {
+                val rows = runCatching { nodes() }.getOrNull()
+                if (rows != null && condition(rows)) return rows
+                if (SystemClock.elapsedRealtime() >= deadline || !valid()) {
+                    return nodes().also { check(condition(it)) }
+                }
+                delay(250)
+            }
         }
 
         private suspend fun click(n: AccessibilityNodeInfo, commit: Boolean = false) {
@@ -188,7 +250,7 @@ internal object WeChatAttachmentSender {
         }
 
         private suspend fun choose(vararg titles: String) {
-            click(nodes().single { it.label in titles })
+            click(waitSingleNode { it.label in titles })
         }
 
         private suspend fun matches(rect: Rect): Boolean {
@@ -223,12 +285,21 @@ internal object WeChatAttachmentSender {
             }
         }
 
-        fun readableChat(): Boolean = runCatching { chat(nodes()) }.getOrDefault(false)
+        fun readableChat(): Boolean = runCatching { chatReadyOrVoiceClean(nodes()) }.getOrDefault(false)
 
         suspend fun select() {
-            val start = nodes()
+            var start = nodes()
             check(start.first().windowId == owner.windowId)
-            check(chat(start))
+            check(chatReadyOrVoiceClean(start))
+            if (!chat(start)) {
+                val kbdBtn = start.firstOrNull {
+                    it.box.centerY() > screen.second * 3 / 4 && it.label == "切换到键盘"
+                } ?: start.first {
+                    it.box.centerY() > screen.second * 3 / 4 && it.label in setOf("按住 说话", "按住说话")
+                }
+                click(kbdBtn)
+                start = waitForRows(timeoutMs = 2_000L) { chat(it) }
+            }
             engine.startAttachmentPicker(owner)
             job.previous = outgoing(start)
             check(job.previous == 0)
@@ -236,32 +307,48 @@ internal object WeChatAttachmentSender {
                 it.label in setOf("更多功能按钮，已折叠", "更多功能按钮,已折叠", "更多功能", "更多功能按钮", "加号") })
             if (store.kind == "file") {
                 choose("文件")
-                if (nodes().none { it.label == "手机文件" }) choose("聊天中的文件", "微信中的文件")
+                val fileStep = waitForRows { r ->
+                    r.any { it.label in setOf("手机文件", "聊天中的文件", "微信中的文件") }
+                }
+                if (fileStep.none { it.label == "手机文件" }) choose("聊天中的文件", "微信中的文件")
                 choose("手机文件")
-                if (nodes().none { it.label == store.folder }) choose("Download", "下载")
+                val folderStep = waitForRows { r ->
+                    r.any { it.label == store.folder || it.label in setOf("Download", "下载") }
+                }
+                if (folderStep.none { it.label == store.folder }) choose("Download", "下载")
                 choose(store.folder)
-                val directory = nodes()
-                check(directory.any { it.label == store.folder })
+                val directory = waitForRows { it.any { n -> n.label == store.folder } && it.any { n -> n.label == store.display } }
                 click(directory.single { it.label == store.display })
             } else {
                 choose("相册")
                 choose("图片和视频", "图片和视频，切换相册", "全部图片和视频", "所有图片")
-                click(nodes().single { it.label.substringBefore(" (").substringBefore("（") == store.folder })
-                val album = nodes()
-                check(album.any { it.label == store.folder })
+                click(waitSingleNode { it.label.substringBefore(" (").substringBefore("（") == store.folder })
+                val album = waitForRows { r ->
+                    r.any { it.label == store.folder } && r.count {
+                        it.className == "android.widget.ImageView" &&
+                            it.box.width() >= screen.first / 6 && it.box.height() >= screen.first / 6 &&
+                            it.box.top > screen.second / 14 && it.box.bottom < screen.second * 9 / 10
+                    } == 1
+                }
                 val media = album.single { it.className == "android.widget.ImageView" &&
                     it.box.width() >= screen.first / 6 && it.box.height() >= screen.first / 6 &&
                     it.box.top > screen.second / 14 && it.box.bottom < screen.second * 9 / 10 }
                 click(media)
                 preview()
                 if (store.kind == "image") {
-                    val original = nodes().single { it.label == "原图" }
+                    val original = waitSingleNode { it.label == "原图" }
                     check(original.isCheckable)
                     if (original.isChecked != store.original) click(original)
                 }
-                if (nodes().none { it.label in setOf("发送(1)", "发送（1）") }) choose("选择", "选中")
+                val preSend = waitForRows { r ->
+                    r.any { it.label.replace(" ", "") in setOf("发送(1)", "发送（1）") } ||
+                        r.any { it.label in setOf("选择", "选中") }
+                }
+                if (preSend.none { it.label.replace(" ", "") in setOf("发送(1)", "发送（1）") }) choose("选择", "选中")
             }
-            val send = selected(nodes())
+            val send = waitForRows { r ->
+                runCatching { selected(r) }.isSuccess
+            }.let { selected(it) }
             check(engine.isAttachmentPicker(owner, send.windowId))
             job.selected = send.box.flattenToString()
             job.window = send.windowId
@@ -287,17 +374,58 @@ internal object WeChatAttachmentSender {
             return candidates.count { store.kind == "file" || matches(it.box) }
         }
 
+        private suspend fun ocrVerifyFileOutgoing(window: Int): Boolean {
+            if (store.kind != "file") return false
+            val title = owner.chatWindowTitle.ifBlank { owner.displayTitle }
+            if (title.isBlank()) return false
+            return svc.withSingleWeChatWindowBitmap(window, gate, { verifiedWindow() == window }) { bmp: Bitmap ->
+                val scan = WeChatVerifiedSendOcr.scanBitmap(
+                    bmp = bmp,
+                    expectedDisplayName = title,
+                    includeBubbles = true,
+                    includeMessageBubbles = true,
+                )
+                if (!scan.ok || scan.inputText.isNotEmpty()) return@withSingleWeChatWindowBitmap false
+                val msgTop = (bmp.height * 0.14f).toInt()
+                val msgBottom = ((scan.inputGeometry?.boxNorm?.getOrNull(1) ?: 890) * bmp.height / 1000).coerceAtLeast(msgTop + 40)
+                val blocks = WeChatVerifiedSendOcr.recognizeRegion(bmp, 0, msgTop, bmp.width, msgBottom, scale = 1)
+                if (blocks.any {
+                        val t = it.text.trim()
+                        t.contains("发送失败") || t.contains("重新发送") || t.contains("发送中") || t.contains("上传中")
+                    }
+                ) return@withSingleWeChatWindowBitmap false
+                val rightMatches = blocks.count { b ->
+                    val cx = (b.boundsNorm[0] + b.boundsNorm[2]) / 2
+                    val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                    cx > 480 && cy in 140..890 && b.text.trim() == store.display
+                }
+                rightMatches == job.previous + 1
+            } == true
+        }
+
         suspend fun verify(): Boolean {
             var consistent = 0
             repeat(20) {
                 delay(if (store.kind == "video") 1500 else 800)
                 if (!valid()) return false
-                val rows = nodes()
-                if (rows.any { it.label.contains("发送失败") || it.label.contains("重新发送") }) return false
-                val pending = rows.any { it.className == "android.widget.ProgressBar" ||
-                    it.label.contains("发送中") || it.label.contains("上传中") }
-                if (!pending && verifiedWindow() == owner.windowId && chat(rows) && VerifiedSendOcrPolicy.sameSession(owner, engine.getActiveVerifiedContact()) &&
-                    outgoing(rows) == job.previous + 1) consistent++ else consistent = 0
+                val curWin = verifiedWindow()
+                val rows = runCatching { nodes() }.getOrNull()
+                if (rows != null) {
+                    if (rows.any { it.label.contains("发送失败") || it.label.contains("重新发送") }) return false
+                    val pending = rows.any { it.className == "android.widget.ProgressBar" ||
+                        it.label.contains("发送中") || it.label.contains("上传中") }
+                    if (!pending && curWin == owner.windowId && chat(rows) &&
+                        VerifiedSendOcrPolicy.sameSession(owner, engine.getActiveVerifiedContact()) &&
+                        outgoing(rows) == job.previous + 1
+                    ) consistent++ else consistent = 0
+                } else if (curWin == owner.windowId &&
+                    VerifiedSendOcrPolicy.sameSession(owner, engine.getActiveVerifiedContact()) &&
+                    ocrVerifyFileOutgoing(curWin)
+                ) {
+                    consistent++
+                } else {
+                    consistent = 0
+                }
                 if (consistent >= 2 && valid()) return true
             }
             return false
