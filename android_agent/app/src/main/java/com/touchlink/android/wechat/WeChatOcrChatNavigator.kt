@@ -1206,14 +1206,32 @@ internal object WeChatOcrChatNavigator {
             text.isNotBlank() && candidateTextsForRow(this).size == 1 &&
             !hasBubbleContainerProof && provenBubbleSide == 0
 
-    private fun OcrLineBlock.corroboratedLabel(allowWechatIdColonFold: Boolean = false): Boolean =
-        boundsNorm.size == 4 &&
-            WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(
-                this,
-                allowWechatIdLabelColonFold = allowWechatIdColonFold,
-            ) &&
-            text.isNotBlank() && candidateTextsForRow(this).size == 1 &&
-            !hasBubbleContainerProof && provenBubbleSide == 0
+    private fun OcrLineBlock.corroboratedLabel(allowWechatIdColonFold: Boolean = false): Boolean {
+        if (boundsNorm.size != 4 || text.isBlank() || hasBubbleContainerProof || provenBubbleSide != 0) return false
+        val cands = candidateTextsForRow(this)
+        if (cands.isEmpty()) return false
+        val idFoldConsensus = allowWechatIdColonFold &&
+            cands.map { normalizedIdLabel(it) }.let { ids -> ids.all { !it.isNullOrBlank() } && ids.distinct().size == 1 }
+        val confOk = WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(
+            this,
+            allowWechatIdLabelColonFold = allowWechatIdColonFold,
+        ) || (idFoldConsensus &&
+            WeChatChatBackfillVerifier.isEligibleForSecondPass(confidence) &&
+            WeChatChatBackfillVerifier.hasValidHighConfidence(secondaryConfidence) &&
+            normalizedIdLabel(text) != null && normalizedIdLabel(text) == normalizedIdLabel(secondaryText))
+        if (!confOk) return false
+        return cands.size == 1 || idFoldConsensus
+    }
+
+    private fun OcrLineBlock.corroboratedQueryFor(id: String, fts: Boolean): Boolean {
+        if (boundsNorm.size != 4 || text.isBlank() || hasBubbleContainerProof || provenBubbleSide != 0) return false
+        val cands = candidateTextsForRow(this)
+        if (cands.isEmpty() || !cands.all { matchesQuery(it, id, fts) }) return false
+        if (WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(this)) return true
+        return WeChatChatBackfillVerifier.isEligibleForSecondPass(confidence) &&
+            WeChatChatBackfillVerifier.hasValidHighConfidence(secondaryConfidence) &&
+            matchesQuery(text, id, fts) && matchesQuery(secondaryText, id, fts)
+    }
 
     private fun isFts(activity: String) = activity == "com.tencent.mm.plugin.fts.ui.FTSMainUI"
 
@@ -1224,15 +1242,16 @@ internal object WeChatOcrChatNavigator {
         if (isFts(activity)) {
             val field = rows.singleOrNull { it.centerY() in 45..115 && it.boundsNorm[0] in 20..290 &&
                 it.boundsNorm[2] in 210..900 && it.text.isNotBlank() && it.provenBubbleSide == 0 &&
-                !it.hasBubbleContainerProof } ?: return false
+                !it.hasBubbleContainerProof &&
+                !Regex("""^\d{1,2}:\d{2}$""").matches(it.text.trim()) } ?: return false
             val body = rows.filter { it.centerY() in 135..800 }
             val placeholder = candidateTextsForRow(field).any { it.contains("搜索本地") && it.contains("网络") }
             if (placeholder && body.any { b -> b.boundsNorm[0] < 150 && candidateTextsForRow(b).any { label ->
                     SEARCH_PAGE_BODY_LANDMARKS.any { label.startsWith(it) }
                 } }) return true
-            return field.corroboratedLabel() && body.any { b ->
-                val id = normalizedIdLabel(b.text)
-                id != null && id.isNotBlank() && matchesQuery(field.text, id, true)
+            return body.any { b ->
+                val id = candidateTextsForRow(b).firstNotNullOfOrNull { normalizedIdLabel(it) }
+                !id.isNullOrBlank() && field.corroboratedQueryFor(id, true)
             }
         }
         if (blocks.any { b -> b.hasBubbleContainerProof || b.provenBubbleSide != 0 ||
@@ -1255,7 +1274,10 @@ internal object WeChatOcrChatNavigator {
 
     private fun normalizedIdLabel(text: String): String? {
         val label = text.trim().replace('：', ':')
-        return if (label.startsWith("微信号:")) label.substringAfter(':').trim() else null
+        if (label.startsWith("微信号:")) return label.substringAfter(':').trim().takeIf { it.isNotEmpty() }
+        Regex("""^微信号\s+([A-Za-z][A-Za-z0-9_-]{3,63})$""").matchEntire(label)?.let { return it.groupValues[1] }
+        Regex("""^微信号([A-Za-z][A-Za-z0-9_-]{3,63})$""").matchEntire(label)?.let { return it.groupValues[1] }
+        return null
     }
 
     // ML Kit merges the magnifier and a separator into FTS queries. Never accept a partial ID.
@@ -1284,7 +1306,7 @@ internal object WeChatOcrChatNavigator {
                 it.boundsNorm[2] in 210..900 &&
                 !Regex("""^\d{1,2}:\d{2}$""").matches(it.text.trim())
         } ?: return null
-        if (!query.corroboratedLabel() || !matchesQuery(query.text, sid, fts)) return null
+        if (!query.corroboratedQueryFor(sid, fts)) return null
         val cutoff = rows.filter { b ->
             b.centerY() >= 125 && candidateTextsForRow(b).any { label ->
                 val text = label.replace('：', ':').trim()
@@ -1305,6 +1327,39 @@ internal object WeChatOcrChatNavigator {
         } ?: return null
         return title.takeIf { id.corroboratedLabel(allowWechatIdColonFold = true) && id.centerY() - title.centerY() in 12..56 &&
             kotlin.math.abs(id.boundsNorm[0] - title.boundsNorm[0]) <= 50 }
+    }
+
+    private fun uniqueSearchResultDiag(
+        blocks: List<OcrLineBlock>, name: String, sid: String, activity: String,
+    ): String {
+        val rows = blocks.filter { it.boundsNorm.size == 4 }
+        val fts = isFts(activity)
+        val layout = isSearchLayout(blocks, activity)
+        val queryMinX = if (fts) 20 else 90
+        val qHits = rows.filter {
+            it.centerY() in 45..120 && it.boundsNorm[0] in queryMinX..290 &&
+                it.boundsNorm[2] in 210..900 && !Regex("""^\d{1,2}:\d{2}$""").matches(it.text.trim())
+        }
+        val q = qHits.singleOrNull()
+        val qOk = q?.corroboratedQueryFor(sid, fts) == true
+        val cutoff = rows.filter { b ->
+            b.centerY() >= 125 && candidateTextsForRow(b).any { label ->
+                val text = label.replace('：', ':').trim()
+                SEARCH_SECTION_CUTOFF_MARKERS.any { marker ->
+                    (text == marker && (b.boundsNorm[0] < 150 || text != name)) ||
+                        text.startsWith("$marker:") || text.startsWith("$marker ") && text != name
+                }
+            }
+        }.minOfOrNull { it.boundsNorm[1] } ?: 780
+        val results = rows.filter { it.centerY() in 140 until cutoff && it.boundsNorm[0] in 110..450 }
+        val t = results.singleOrNull { name in candidateTextsForRow(it) }
+        val tOk = t?.searchTitleMatches(name, fts) == true
+        val id = results.singleOrNull { row ->
+            candidateTextsForRow(row).any { normalizedIdLabel(it) == sid }
+        }
+        val idOk = id?.corroboratedLabel(allowWechatIdColonFold = true) == true
+        val dy = if (t != null && id != null) id.centerY() - t.centerY() else -1
+        return "fts=$fts layout=$layout qHits=${qHits.size} qOk=$qOk cutoff=$cutoff res=${results.size} tHit=${t != null} tOk=$tOk idHit=${id != null} idOk=$idOk dy=$dy"
     }
 
     internal fun confirmedArrivalTitle(frame: WindowOcrFrame, name: String): Boolean {
@@ -1754,7 +1809,8 @@ internal object WeChatOcrChatNavigator {
                 return NavigationOutcome(false, errorCode = "WINDOW_CONTEXT_CHANGED")
             }
             targetResult = uniqueSearchResult(searchFrame.blocks, cleanName, cleanStableId, searchFrame.activity)
-            AgentRuntime.log("AUTO_DUTY", "patrol_search_settled ok=${targetResult != null}")
+            val diag = if (targetResult == null) " " + uniqueSearchResultDiag(searchFrame.blocks, cleanName, cleanStableId, searchFrame.activity) else ""
+            AgentRuntime.log("AUTO_DUTY", "patrol_search_settled ok=${targetResult != null}$diag")
         }
         if (targetResult == null) {
             checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
