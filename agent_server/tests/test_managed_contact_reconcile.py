@@ -857,7 +857,31 @@ async def test_synthetic_media_tail_proofs_bind_verified_card_bubbles_and_fail_c
                 expected_seq,
                 expected_clean_footer_seq,
             }
+            def edges_digest(head: str, count: int, creator: str) -> str:
+                hd = hashlib.sha256(canon(head).encode()).hexdigest()
+                fd = hashlib.sha256(canon(creator).encode()).hexdigest()
+                return hashlib.sha256(f"{hd}:{count}:{fd}".encode()).hexdigest()
+
+            emitted_edges = {
+                drift_proofs[f"media_channels_edges:quukk2026:{i}"]
+                for i in range(2)
+                if f"media_channels_edges:quukk2026:{i}" in drift_proofs
+            }
+            assert emitted_edges == {
+                edges_digest("视频卡片标题第一行测式", 3, "测试博主"),
+                edges_digest("视频卡片标题第一行测试", 3, "测试博主"),
+            }
             await session.delete(drift_line)
+            await session.flush()
+
+            # Already-clean creator footer still emits media_channels_edges for single-card interior OCR drift.
+            card3.content_text = "测试博主"
+            await session.flush()
+            clean_footer_proofs = await reconcile_tail_proofs(session, sub)
+            assert clean_footer_proofs.get("media_channels_edges:quukk2026:0") == edges_digest(
+                "视频卡片标题第一行测试", 3, "测试博主"
+            )
+            card3.content_text = "w 测试博主"
             await session.flush()
 
             # A verified post-reply text bubble >5s before the card burst (even with an accounted-for notification hint between them) must stay in the ordered proof sequence.
@@ -893,6 +917,7 @@ async def test_synthetic_media_tail_proofs_bind_verified_card_bubbles_and_fail_c
             assert multi_burst_proofs["media_seq:quukk2026:0"] == seq_digest(
                 ["先发一条文字再发视频", "视频卡片标题第一行测试", "视频卡片正文描述第二行测试内容", "w 测试博主"]
             )
+            assert "media_channels_edges:quukk2026:0" not in multi_burst_proofs
             await session.delete(earlier_text)
             await session.delete(earlier_hint)
             await session.flush()

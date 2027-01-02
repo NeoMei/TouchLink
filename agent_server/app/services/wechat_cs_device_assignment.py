@@ -527,20 +527,31 @@ def _is_synthetic_rich_media_summary(text: str) -> bool:
     return bool(_SYNTHETIC_RICH_MEDIA_SUMMARY_RE.match((text or "").strip()))
 
 
-def _channels_footer_creator(summary: str, tail_line: str) -> str | None:
+def _channels_matched_creator(summary: str, tail_line: str) -> str | None:
     m = _CHANNELS_CREATOR_RE.match((summary or "").strip())
     if not m:
         return None
     creator = m.group(1).strip()
     c_canon = _canonical_media_text(creator)
     t_canon = _canonical_media_text(tail_line)
-    if len(c_canon) < 3 or len(t_canon) > 32 or c_canon == t_canon:
+    if len(c_canon) < 3 or len(t_canon) > 32:
         return None
+    if c_canon == t_canon:
+        return creator
     if abs(len(t_canon) - len(c_canon)) > 4:
         return None
     if difflib.SequenceMatcher(None, t_canon, c_canon).ratio() >= 0.65:
         return creator
     return None
+
+
+def _channels_footer_creator(summary: str, tail_line: str) -> str | None:
+    creator = _channels_matched_creator(summary, tail_line)
+    if not creator:
+        return None
+    if _canonical_media_text(creator) == _canonical_media_text(tail_line):
+        return None
+    return creator
 
 
 _MEDIA_CANONICAL_PUNCT = str.maketrans("，。！？：；（）【】、～〜", ",.!?:;()[],~~")
@@ -554,6 +565,12 @@ def _canonical_media_text(text: str) -> str:
 def _sequence_digest(texts: list[str]) -> str:
     joined = "".join(hashlib.sha256(_canonical_media_text(t).encode()).hexdigest() for t in texts)
     return hashlib.sha256(joined.encode()).hexdigest()
+
+
+def _channels_edges_digest(head_text: str, count: int, creator_text: str) -> str:
+    head_dig = hashlib.sha256(_canonical_media_text(head_text).encode()).hexdigest()
+    foot_dig = hashlib.sha256(_canonical_media_text(creator_text).encode()).hexdigest()
+    return hashlib.sha256(f"{head_dig}:{count}:{foot_dig}".encode()).hexdigest()
 
 
 def _ocr_line_variant_match(a: str, b: str) -> bool:
@@ -795,6 +812,7 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
                     prev_ts = cur_ts
                 current_seq = list(bursts[0])
                 candidate_seqs: list[list[str]] = [list(current_seq)]
+                appended_bursts = 1
                 for burst in bursts[1:]:
                     if len(burst) == 1 and len(current_seq) >= 2:
                         match_indices = [
@@ -810,9 +828,11 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
                     if len(current_seq) + len(burst) > _MAX_MEDIA_BURST_ITEMS:
                         candidate_seqs = []
                         break
+                    appended_bursts += 1
                     current_seq.extend(burst)
                     candidate_seqs = [seq + list(burst) for seq in candidate_seqs]
                 expanded_seqs: list[list[str]] = []
+                channels_edge_digests: list[str] = []
                 for seq_texts in candidate_seqs:
                     if not seq_texts or len(seq_texts) > _MAX_MEDIA_BURST_ITEMS:
                         continue
@@ -821,6 +841,11 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
                         creator = _channels_footer_creator(event.content_text, seq_texts[-1])
                         if creator:
                             expanded_seqs.append(seq_texts[:-1] + [creator])
+                        edge_creator = creator or _channels_matched_creator(event.content_text, seq_texts[-1])
+                        if edge_creator and appended_bursts == 1 and len(seq_texts) >= 3 and _canonical_media_text(seq_texts[0]):
+                            edge_dig = _channels_edges_digest(seq_texts[0], len(seq_texts), edge_creator)
+                            if edge_dig not in channels_edge_digests and len(channels_edge_digests) < 2:
+                                channels_edge_digests.append(edge_dig)
                 seq_digests: list[str] = []
                 for seq_texts in expanded_seqs:
                     dig = _sequence_digest(seq_texts)
@@ -832,6 +857,8 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
                     result["media_summary:" + sid] = hashlib.sha256(event.content_text.strip().encode()).hexdigest()
                     for idx, dig in enumerate(seq_digests):
                         result[f"media_seq:{sid}:{idx}"] = dig
+                    for idx, dig in enumerate(channels_edge_digests):
+                        result[f"media_channels_edges:{sid}:{idx}"] = dig
                     result["media_self:" + sid] = hashlib.sha256(
                         _canonical_media_text(last_reply.reply_text).encode()
                     ).hexdigest()

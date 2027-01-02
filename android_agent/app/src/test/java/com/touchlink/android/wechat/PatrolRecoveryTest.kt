@@ -1086,5 +1086,88 @@ class PatrolRecoveryTest {
             bl = singleBlocks,
             sProofs = singleSeqProofs,
         ))
+
+        // Wide green self-bubble split as RIGHT_SELF + AMBIGUOUS/CENTER_SYSTEM + RIGHT_SELF (R+X+R) reconstructs self anchor,
+        // and Channels edge proof matches when middle thumbnail OCR drifts by a character while head+count+creator footer match.
+        val wideSelf1 = selfItem.copy(
+            side = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF,
+            text = "您刚连发的几条消息都收到啦～",
+            bounds = intArrayOf(155, 455, 850, 505),
+            hasBubbleContainerProof = true,
+            hasCorroboratedConfidence = true,
+        )
+        val wideSelf2 = selfItem.copy(
+            side = WeChatChatBackfillVerifier.ChatBubbleSide.CENTER_SYSTEM,
+            text = "如需了解部署配置或",
+            bounds = intArrayOf(155, 507, 853, 555),
+            hasBubbleContainerProof = true,
+            hasCorroboratedConfidence = true,
+        )
+        val wideSelf3 = selfItem.copy(
+            side = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF,
+            text = "直接告诉我即可哦。",
+            bounds = intArrayOf(155, 557, 680, 595),
+            hasBubbleContainerProof = true,
+            hasCorroboratedConfidence = true,
+        )
+        val wideSelfProof = VerifiedOperatorCommand.digest(
+            PatrolRecovery.canonicalMediaText(wideSelf1.text + wideSelf2.text + wideSelf3.text),
+        )
+        val cardHead = b1.copy(bounds = intArrayOf(160, 675, 520, 710))
+        val cardBodyDrifted = b2.copy(text = "视频卡片正文描述第二行测式内容", bounds = intArrayOf(160, 715, 525, 868))
+        val cardFoot = b3.copy(text = "测试博主", bounds = intArrayOf(165, 872, 340, 890), hasBubbleContainerProof = true)
+        val edgeItems = listOf(wideSelf1, wideSelf2, wideSelf3, cardHead, cardBodyDrifted, cardFoot)
+        val edgeBlocks = edgeItems.mapIndexed { idx, it ->
+            OcrLineBlock(it.text, it.bounds, historyMediaBoundaryObservation = if (idx == 0) noneFlushMedia else null)
+        }
+        val edgeProofs = setOf(PatrolRecovery.channelsEdgesDigest(cardHead.text, 3, cardFoot.text))
+        assertTrue(
+            PatrolRecovery.confirmedSyntheticMediaTail(
+                parsed = parsed.copy(items = edgeItems),
+                blocks = edgeBlocks,
+                serverTail = summary,
+                mediaSummaryProof = summaryProof,
+                mediaSeqProofs = seqProofs,
+                mediaSelfProof = wideSelfProof,
+                mediaChannelsEdgeProofs = edgeProofs,
+            ),
+        )
+        // Rejects Channels edge proof if a new bubble is appended or prepended (count mismatch) or outside card column/span.
+        val extraAfter = cardFoot.copy(text = "新消息", bounds = intArrayOf(165, 875, 340, 892))
+        assertFalse(
+            PatrolRecovery.confirmedSyntheticMediaTail(
+                parsed = parsed.copy(items = listOf(wideSelf1, wideSelf2, wideSelf3, cardHead, cardBodyDrifted, cardFoot, extraAfter)),
+                blocks = edgeBlocks + OcrLineBlock(extraAfter.text, extraAfter.bounds),
+                serverTail = summary,
+                mediaSummaryProof = summaryProof,
+                mediaSeqProofs = seqProofs,
+                mediaSelfProof = wideSelfProof,
+                mediaChannelsEdgeProofs = edgeProofs,
+            ),
+        )
+        val wideSpanHead = cardHead.copy(bounds = intArrayOf(160, 580, 520, 610))
+        assertFalse(
+            PatrolRecovery.confirmedSyntheticMediaTail(
+                parsed = parsed.copy(items = listOf(wideSelf1, wideSelf2, wideSelf3, wideSpanHead, cardBodyDrifted, cardFoot)),
+                blocks = edgeBlocks,
+                serverTail = summary,
+                mediaSummaryProof = summaryProof,
+                mediaSeqProofs = seqProofs,
+                mediaSelfProof = wideSelfProof,
+                mediaChannelsEdgeProofs = edgeProofs,
+            ),
+        )
+        // Rejects unboxed or time-divider middle line in self anchor stitching.
+        assertFalse(
+            PatrolRecovery.confirmedSyntheticMediaTail(
+                parsed = parsed.copy(items = listOf(wideSelf1, wideSelf2.copy(hasBubbleContainerProof = false), wideSelf3, cardHead, cardBodyDrifted, cardFoot)),
+                blocks = edgeBlocks,
+                serverTail = summary,
+                mediaSummaryProof = summaryProof,
+                mediaSeqProofs = seqProofs,
+                mediaSelfProof = wideSelfProof,
+                mediaChannelsEdgeProofs = edgeProofs,
+            ),
+        )
     }
 }

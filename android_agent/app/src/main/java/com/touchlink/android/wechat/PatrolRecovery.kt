@@ -488,15 +488,69 @@ internal object PatrolRecovery {
             "^\\d{4}[-/]\\d{1,2}[-/]\\d{1,2}(?:\\s+(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}[:：]\\d{2})?$"
     )
 
+    const val MAX_CHANNELS_EDGE_PROOFS = 2
+
     internal fun canonicalMediaText(text: String): String =
         VerifiedSendOcrPolicy.canonicalForCompare(text).replace('～', '~').replace('〜', '~')
+
+    internal fun channelsEdgesDigest(headText: String, count: Int, footerText: String): String {
+        val headDig = VerifiedOperatorCommand.digest(canonicalMediaText(headText))
+        val footDig = VerifiedOperatorCommand.digest(canonicalMediaText(footerText))
+        return VerifiedOperatorCommand.digest("$headDig:$count:$footDig")
+    }
+
+    /**
+     * Reconstructs a multi-line boxed RIGHT_SELF anchor upward from [lastRightRawIdx].
+     * Wide green self bubbles (near-symmetric left/right margins below the top avatar) can have
+     * middle lines classified as AMBIGUOUS/CENTER_SYSTEM despite carrying bubble-container proof;
+     * allowing adjacent boxed non-divider lines within [-8..40] permille gap and [130..885] x-band
+     * remains strictly bound to the 256-bit cryptographic [mediaSelfProof].
+     */
+    internal fun matchJoinedSelfAnchor(
+        items: List<WeChatChatBackfillVerifier.ParsedChatItem>,
+        lastRightRawIdx: Int,
+        mediaSelfProof: String?,
+    ): Pair<Boolean, Int> {
+        if (mediaSelfProof.isNullOrBlank() || lastRightRawIdx !in items.indices) return false to 0
+        val selfAnchor = items[lastRightRawIdx]
+        val right = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
+        val left = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
+        if (selfAnchor.isSystemNotice || selfAnchor.side != right ||
+            !selfAnchor.hasBubbleContainerProof || selfAnchor.bounds.size != 4
+        ) return false to 0
+        var joinedSelf = selfAnchor.text
+        var selfTopY = selfAnchor.bounds[1]
+        if (VerifiedOperatorCommand.digest(canonicalMediaText(joinedSelf)) == mediaSelfProof) {
+            return true to joinedSelf.length
+        }
+        for (span in 1..6) {
+            val prevIdx = lastRightRawIdx - span
+            if (prevIdx < 0) break
+            val prev = items[prevIdx]
+            if (prev.isSystemNotice || prev.side == left || !prev.hasBubbleContainerProof ||
+                prev.bounds.size != 4 || selfTopY - prev.bounds[3] !in -8..40
+            ) break
+            if (prev.side != right) {
+                if (CHAT_TIME_DIVIDER_RE.matches(prev.text.trim()) ||
+                    prev.bounds[0] < 130 || prev.bounds[2] > 885
+                ) break
+            }
+            joinedSelf = prev.text + joinedSelf
+            selfTopY = prev.bounds[1]
+            if (VerifiedOperatorCommand.digest(canonicalMediaText(joinedSelf)) == mediaSelfProof) {
+                return true to joinedSelf.length
+            }
+        }
+        return false to joinedSelf.length
+    }
 
     /**
      * Read-only reconciliation proof when the server's latest confirmed inbound event is a
      * TouchLink synthetic rich-media summary (e.g. "客户发来消息：[视频号] ...") whose underlying
      * card OCR bubbles were already ingested in verified live chat after the last outgoing reply.
      * Binds to BOTH the visible preceding verified RIGHT_SELF anchor (current occurrence) AND exact
-     * trailing sequence order, count, and multiplicity via SHA-256 sequence digests, rejecting any
+     * trailing sequence order, count, and multiplicity via SHA-256 sequence digests (or exact
+     * head+count+creator-footer digest for multi-block Channels video cards), rejecting any
      * non-timestamp system notice (such as recall or new-message dividers) after the self anchor.
      * Never used to enqueue or synthesize any inbound event; strictly passive reconcile only.
      */
@@ -508,6 +562,7 @@ internal object PatrolRecovery {
         mediaSeqProofs: Set<String>,
         mediaSelfProof: String? = null,
         tailDigest: String? = null,
+        mediaChannelsEdgeProofs: Set<String> = emptySet(),
     ): Boolean {
         val cleanSummary = serverTail.trim()
         val summaryMatches =
@@ -527,27 +582,7 @@ internal object PatrolRecovery {
         val center = WeChatChatBackfillVerifier.ChatBubbleSide.CENTER_SYSTEM
         val lastRightRawIdx = parsed.items.indexOfLast { !it.isSystemNotice && it.side == right }
         if (lastRightRawIdx < 0) return false
-        val selfAnchor = parsed.items[lastRightRawIdx]
-        if (!selfAnchor.hasBubbleContainerProof || selfAnchor.bounds.size != 4) return false
-        var joinedSelf = selfAnchor.text
-        var selfTopY = selfAnchor.bounds[1]
-        var selfMatched = VerifiedOperatorCommand.digest(canonicalMediaText(joinedSelf)) == mediaSelfProof
-        if (!selfMatched) {
-            for (span in 1..6) {
-                val prevIdx = lastRightRawIdx - span
-                if (prevIdx < 0) break
-                val prev = parsed.items[prevIdx]
-                if (prev.isSystemNotice || prev.side != right || !prev.hasBubbleContainerProof ||
-                    prev.bounds.size != 4 || selfTopY - prev.bounds[3] !in -8..40
-                ) break
-                joinedSelf = prev.text + joinedSelf
-                selfTopY = prev.bounds[1]
-                if (VerifiedOperatorCommand.digest(canonicalMediaText(joinedSelf)) == mediaSelfProof) {
-                    selfMatched = true
-                    break
-                }
-            }
-        }
+        val (selfMatched, _) = matchJoinedSelfAnchor(parsed.items, lastRightRawIdx, mediaSelfProof)
         if (!selfMatched) return false
         val afterSelfAll = parsed.items.subList(lastRightRawIdx + 1, parsed.items.size)
         val trailingRaw = ArrayList<WeChatChatBackfillVerifier.ParsedChatItem>(afterSelfAll.size)
@@ -576,7 +611,19 @@ internal object PatrolRecovery {
         if (trailing.zipWithNext().any { (a, b) -> a.bounds[1] > b.bounds[1] }) return false
         val digests = trailing.map { VerifiedOperatorCommand.digest(canonicalMediaText(it.text)) }
         val sequenceDigest = VerifiedOperatorCommand.digest(digests.joinToString(""))
-        if (sequenceDigest !in mediaSeqProofs) return false
+        val exactSeqMatched = sequenceDigest in mediaSeqProofs
+        val channelsEdgeMatched = !exactSeqMatched &&
+            mediaChannelsEdgeProofs.isNotEmpty() &&
+            cleanSummary.startsWith("客户发来消息：[视频号]") &&
+            trailing.size in 3..6 &&
+            trailing.all { it.hasBubbleContainerProof && it.bounds[0] >= 120 && it.bounds[2] <= 620 } &&
+            (trailing.last().bounds[3] - trailing.first().bounds[1]) in 80..280 &&
+            trailing.zipWithNext().all { (a, b) ->
+                (b.bounds[1] - a.bounds[3]) in -12..160 &&
+                    minOf(a.bounds[2], b.bounds[2]) - maxOf(a.bounds[0], b.bounds[0]) >= 40
+            } &&
+            channelsEdgesDigest(trailing.first().text, trailing.size, trailing.last().text) in mediaChannelsEdgeProofs
+        if (!exactSeqMatched && !channelsEdgeMatched) return false
         if (trailing.size == 1) {
             val sole = trailing[0]
             if (!sole.hasBubbleContainerProof || !sole.hasCorroboratedConfidence) return false

@@ -5885,6 +5885,9 @@ class AgentForegroundService : Service() {
             val mediaSeqProofs = (0 until PatrolRecovery.MAX_MEDIA_SEQ_PROOFS)
                 .mapNotNull { profile.reconcileTailProofs["media_seq:$sid:$it"] }
                 .toSet()
+            val mediaChannelsEdgeProofs = (0 until PatrolRecovery.MAX_CHANNELS_EDGE_PROOFS)
+                .mapNotNull { profile.reconcileTailProofs["media_channels_edges:$sid:$it"] }
+                .toSet()
             val confirmedMediaTail = autoEnteredForReconcile && !hasExplicitTrigger && !hasFreshNotif &&
                 pendingPrimaryNotifications.isEmpty() && sameRound() &&
                 PatrolRecovery.confirmedSyntheticMediaTail(
@@ -5895,6 +5898,7 @@ class AgentForegroundService : Service() {
                     mediaSeqProofs = mediaSeqProofs,
                     mediaSelfProof = mediaSelfProof,
                     tailDigest = tailDigest,
+                    mediaChannelsEdgeProofs = mediaChannelsEdgeProofs,
                 )
             if (confirmedMediaTail) {
                 markCustomerReconciledIfApplicable(wrappedReceipt = true)
@@ -5918,41 +5922,28 @@ class AgentForegroundService : Service() {
                     )
                     seqDigest in mediaSeqProofs
                 } else false
+                val edgeMatched = mediaChannelsEdgeProofs.isNotEmpty() && trailingAfterSelf.size >= 3 &&
+                    PatrolRecovery.channelsEdgesDigest(
+                        trailingAfterSelf.first().text,
+                        trailingAfterSelf.size,
+                        trailingAfterSelf.last().text,
+                    ) in mediaChannelsEdgeProofs
                 val lastRightRawIdx = parsedBubbles.items.indexOfLast {
                     !it.isSystemNotice && it.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
                 }
-                var joinedSelfText = if (lastRightRawIdx >= 0) parsedBubbles.items[lastRightRawIdx].text else ""
-                var selfTopY = if (lastRightRawIdx >= 0) parsedBubbles.items[lastRightRawIdx].bounds.getOrNull(1) ?: -1 else -1
-                var selfMatched = mediaSelfProof != null && lastRightRawIdx >= 0 &&
-                    parsedBubbles.items[lastRightRawIdx].hasBubbleContainerProof &&
-                    VerifiedOperatorCommand.digest(PatrolRecovery.canonicalMediaText(joinedSelfText)) == mediaSelfProof
-                if (!selfMatched && mediaSelfProof != null && lastRightRawIdx >= 0 &&
-                    parsedBubbles.items[lastRightRawIdx].hasBubbleContainerProof && selfTopY >= 0
-                ) {
-                    for (span in 1..6) {
-                        val prevIdx = lastRightRawIdx - span
-                        if (prevIdx < 0) break
-                        val prev = parsedBubbles.items[prevIdx]
-                        if (prev.isSystemNotice || prev.side != WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF ||
-                            !prev.hasBubbleContainerProof || prev.bounds.size != 4 ||
-                            selfTopY - prev.bounds[3] !in -8..40
-                        ) break
-                        joinedSelfText = prev.text + joinedSelfText
-                        selfTopY = prev.bounds[1]
-                        if (VerifiedOperatorCommand.digest(PatrolRecovery.canonicalMediaText(joinedSelfText)) == mediaSelfProof) {
-                            selfMatched = true
-                            break
-                        }
-                    }
-                }
+                val (selfMatched, joinedSelfLen) = PatrolRecovery.matchJoinedSelfAnchor(
+                    parsedBubbles.items,
+                    lastRightRawIdx,
+                    mediaSelfProof,
+                )
                 val inTopNorm = mediaObs?.let {
                     if (it.frameHeightPx > 0 && it.inputBarTopPx > 0) (it.inputBarTopPx * 1000) / it.frameHeightPx else -1
                 } ?: -1
                 AgentRuntime.log(
                     "AUTO_DUTY",
                     "patrol_reconcile_passive_candidates cands=${candidates.size} vis=${visibleBubbles.size} " +
-                        "media=${mediaSummaryProof != null}:${mediaSeqProofs.size}:$seqMatched:$selfMatched:${trailingAfterSelf.size} " +
-                        "sLen=${if (lastRightRawIdx >= 0) parsedBubbles.items[lastRightRawIdx].text.length else -1}:${joinedSelfText.length} " +
+                        "media=${mediaSummaryProof != null}:${mediaSeqProofs.size}:$seqMatched:$edgeMatched:$selfMatched:${trailingAfterSelf.size} " +
+                        "sLen=${if (lastRightRawIdx >= 0) parsedBubbles.items[lastRightRawIdx].text.length else -1}:$joinedSelfLen " +
                         "bLens=${trailingAfterSelf.joinToString(".") { it.text.length.toString() }} " +
                         "endY2=${tail?.bounds?.getOrNull(3)} inTop=$inTopNorm box=${tail?.hasBubbleContainerProof} " +
                         "corrob=${tail?.hasCorroboratedConfidence} unc=${parsedBubbles.uncertainDetail} " +
