@@ -22,6 +22,7 @@ internal data class TrialPolicy(
     val binding: String, val alias: String, val group: String, val members: Int,
     val author: String, val marker: String, val after: Long,
     val detailAt: Long = 0L, val detailSignature: String = "", val detailRaster: String = "",
+    val emptyEditorRaster: String = "",
 ) {
     init {
         require(binding.matches(Regex("[a-f0-9]{64}")) && members in 3..500 && after > 0)
@@ -51,10 +52,13 @@ internal data class TrialPolicy(
 
     // A raster pin is a separate, exact local proof. It covers the entire strip,
     // including the original avatar, timestamp, and empty comment area.
-    fun rasterDigest(width: Int, height: Int, argb: IntArray): String {
-        require(width > 0 && height > 0 && argb.size == width * (height * 410 / 1000 - height * 55 / 1000))
+    fun rasterDigest(width: Int, height: Int, argb: IntArray, editor: Boolean = false): String {
+        val rows = if (editor) height * 977 / 1000 - height * 900 / 1000
+            else height * 410 / 1000 - height * 55 / 1000
+        require(width > 0 && height > 0 && argb.size == width * rows)
         val md = MessageDigest.getInstance("SHA-256")
-        for (field in listOf("detail-v1", binding, author, marker, detailAt, detailSignature, width, height)) {
+        val domain = if (editor) "empty-editor-v1" else "detail-v1"
+        for (field in listOf(domain, binding, author, marker, detailAt, detailSignature, width, height)) {
             val bytes = field.toString().toByteArray()
             md.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.size).array())
             md.update(bytes)
@@ -67,6 +71,10 @@ internal data class TrialPolicy(
 
     fun pinnedDetail(lines: Lines, now: Long, observedRaster: String? = null): Boolean =
         detailCandidate(lines, now) && (detailRaster.isEmpty() || observedRaster == detailRaster)
+
+    fun verifiedEmptyEditor(observed: String): Boolean =
+        detailRaster.matches(Regex("[a-f0-9]{64}")) && emptyEditorRaster.matches(Regex("[a-f0-9]{64}")) &&
+            observed == emptyEditorRaster
 
     private val mention = Regex("(?:^|[\\s\\p{Z}])[@＠]" + Regex.escape(alias) + "(?=$|[\\s\\p{Z}，。！？、,!?：:])")
     private val name = group.compactText()

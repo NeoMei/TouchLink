@@ -39,7 +39,8 @@ internal object SocialTrial {
         val o = context.assets.open("social-test.json").bufferedReader().use { JSONObject(it.readText()) }
         return TrialPolicy(o.getString("binding"), o.getString("alias"), o.getString("group"),
             o.getInt("members"), o.getString("author"), o.getString("marker"), o.getLong("after"),
-            o.optLong("detailAt"), o.optString("detailSignature"), o.optString("detailRaster"))
+            o.optLong("detailAt"), o.optString("detailSignature"), o.optString("detailRaster"),
+            o.optString("emptyEditorRaster"))
     }
 
     fun isDetail(activity: String) = activity == "com.tencent.mm.plugin.sns.ui.SnsCommentDetailUI"
@@ -269,6 +270,28 @@ internal object SocialTrial {
             return matches == true && owned(f.windowId, cleanup) && isDetail(svc.getObservedWeChatActivityForWindow(f.windowId))
         }
 
+        private suspend fun emptyEditor(f: WindowOcrFrame): Pair<Int, Int> {
+            if (p.emptyEditorRaster.isEmpty()) {
+                val box = checkNotNull(f.blocks.singleOrNull {
+                    it.label.trimEnd('：', ':') == "发表评论" && it.boundsNorm[0] in 40..120 && it.cy in 895..975
+                })
+                check(f.blocks.count { it.label == "发送" && it.cx in 810..960 && abs(it.cy - box.cy) < 16 } == 1)
+                return box.cx to box.cy
+            }
+            val verified = svc.withSingleWeChatWindowBitmap(f.windowId, beforeShotCheck = { owned(f.windowId) }) { bmp ->
+                val top = bmp.height * 900 / 1000
+                val rows = bmp.height * 977 / 1000 - top
+                val pixels = IntArray(rows * bmp.width)
+                bmp.getPixels(pixels, 0, bmp.width, 0, top, bmp.width, rows)
+                p.verifiedEmptyEditor(p.rasterDigest(bmp.width, bmp.height, pixels, editor = true))
+            }
+            check(verified == true && !svc.inspectImeVisibleForReconcile() &&
+                isDetail(svc.getObservedWeChatActivityForWindow(f.windowId)))
+            // Only focus the body of this exact locally pinned empty editor. This
+            // point is never used for a send. The IME must independently report empty.
+            return 274 to 948
+        }
+
         suspend fun detail(first: WindowOcrFrame, key: String) {
             stage = "detail_proof"
             val id = first.windowId
@@ -276,13 +299,9 @@ internal object SocialTrial {
             val a = frame(id)
             check(pinned(a))
             stage = "detail_editor"
-            val box = checkNotNull(a.blocks.singleOrNull {
-                it.label.trimEnd('：', ':') == "发表评论" && it.boundsNorm[0] in 40..120 && it.cy in 895..975
-            })
-            stage = "detail_send_label"
-            check(a.blocks.count { it.label == "发送" && it.cx in 810..960 && abs(it.cy - box.cy) < 16 } == 1)
+            val point = emptyEditor(a)
             log("detail_verified")
-            tap(a, box.cx, box.cy)
+            tap(a, point.first, point.second)
             val text = "收到，朋友圈测试成功"
             editAndSend(id, text, false, ::pinned, {
                 !prefs.contains(key) && prefs.edit().putLong(key, System.currentTimeMillis()).commit()
@@ -386,7 +405,9 @@ internal object SocialTrial {
         ) {
             suspend fun editorFrame() = if (group) groupFrame(id) else frame(id)
             stage = "focus"
-            check(target(editorFrame(), false) && svc.focusedInputExactlyMatches("") && owned(id))
+            check(target(editorFrame(), false))
+            stage = "empty_input"
+            check(svc.focusedInputExactlyMatches("") && owned(id))
             var attempted = false
             var inserted = false
             try {
@@ -405,10 +426,19 @@ internal object SocialTrial {
                 stage = "button"
                 val a = editorFrame()
                 check(target(a, false))
-                val first = checkNotNull(p.send(a.blocks, text))
+                // The IME still has to read back the exact, unmodified string.
+                // Chinese and ASCII commas can be indistinguishable to the OCR.
+                fun buttonFor(f: WindowOcrFrame): OcrLineBlock? {
+                    if (!isDetail(f.activity)) return p.send(f.blocks, text)
+                    val lines = f.blocks.map { it.copy(text = it.text.replace(',', '，')) }
+                    return p.send(lines, text)
+                }
+                stage = "button_label"
+                val first = checkNotNull(buttonFor(a))
                 val b = editorFrame()
                 check(target(b, false))
-                val button = checkNotNull(p.send(b.blocks, text))
+                val button = checkNotNull(buttonFor(b))
+                stage = "button_color"
                 check(abs(button.cx - first.cx) < 4 && abs(button.cy - first.cy) < 4)
                 val green = svc.withSingleWeChatWindowBitmap(id, beforeShotCheck = { owned(id) }) { bmp ->
                     (-52..52 step 4).count { dx ->

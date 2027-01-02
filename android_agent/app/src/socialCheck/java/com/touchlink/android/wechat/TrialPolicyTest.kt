@@ -127,6 +127,17 @@ class TrialPolicyTest {
         assertFalse(scope.pinnedDetail(lines, stamp, scope.rasterDigest(2, 1000, pixels)))
     }
 
+    @Test fun editorPinCannotStandAloneOrAcceptChangedPixels() {
+        val pixels = IntArray(2 * 77) { it }
+        val digest = p.rasterDigest(2, 1000, pixels, editor = true)
+        assertFalse(p.verifiedEmptyEditor(""))
+        assertFalse(p.copy(emptyEditorRaster = digest).verifiedEmptyEditor(digest))
+        val scope = p.copy(detailRaster = "a".repeat(64), emptyEditorRaster = digest)
+        assertTrue(scope.verifiedEmptyEditor(digest))
+        pixels[pixels.lastIndex]++
+        assertFalse(scope.verifiedEmptyEditor(p.rasterDigest(2, 1000, pixels, editor = true)))
+    }
+
     @Test fun firstDiscoverEntryMustBeAnExactAndUniqueLabel() {
         val label = line("朋友圈",137,139,width=131)
         assertSame(label, p.entry(listOf(label)))
