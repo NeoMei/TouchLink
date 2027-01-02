@@ -95,12 +95,16 @@ class AttachmentPolicyTest {
         assertTrue(plus!!.first in 930..946 && plus.second in 940..954)
         assertNull(AttachmentPolicy.findPlusButtonCenterNorm(1080, 2376, intArrayOf(123, 925, 775, 970)) { _, _ -> false })
 
-        // Single grid tile in slot 0 only; rejects if slot 1 is also occupied
+        // Single grid tile in slot 0 only (including sparse white card with an 80x80 dark square); rejects if slot 1 is also occupied
         val singleTile = AttachmentPolicy.findSingleGridTileCenterNorm(1080, 2376, 120) { x, y ->
             x in 10..260 && y in 290..540
         }
         assertNotNull(singleTile)
         assertEquals(110, singleTile!!.first)
+        val sparseWhiteTile = AttachmentPolicy.findSingleGridTileCenterNorm(1080, 2376, 120) { x, y ->
+            x in 40..119 && y in 330..409
+        }
+        assertNotNull(sparseWhiteTile)
         val multiTile = AttachmentPolicy.findSingleGridTileCenterNorm(1080, 2376, 120) { x, y ->
             (x in 10..260 || x in 280..530) && y in 290..540
         }

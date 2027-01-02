@@ -606,14 +606,23 @@ internal object WeChatAttachmentSender {
 
                 job.step = "ocr_download_dir"
                 val curFileWin = waitForPickerWindow()
-                var enteredFolder = findAndTapScrollableOcr(curFileWin, 100, 920, maxScrolls = 1) {
+                val visibleBeforeScroll = captureOcrBlocks(curFileWin, 100, 920)
+                val directFolderHit = visibleBeforeScroll.singleOrNull {
                     AttachmentPolicy.matchesFolderLabel(it.text, store.folder)
                 }
+                var enteredFolder = if (directFolderHit != null) {
+                    val (fx2, fy2) = blockCenterNorm(directFolderHit)
+                    tapNormVerified(fx2, fy2, expectedWindow = curFileWin, settleMs = 750L)
+                    true
+                } else {
+                    false
+                }
                 if (!enteredFolder) {
-                    val storageHits = captureOcrBlocks(curFileWin, 100, 450).filter {
-                        AttachmentPolicy.normalizeOcrLabel(it.text) in setOf("手机存储", "内部存储")
+                    val storageHits = visibleBeforeScroll.filter {
+                        it.boundsNorm[1] < 450 &&
+                            AttachmentPolicy.normalizeOcrLabel(it.text) in setOf("手机存储", "内部存储")
                     }
-                    if (storageHits.size == 1 && captureOcrBlocks(curFileWin, 100, 920).none {
+                    if (storageHits.size == 1 && visibleBeforeScroll.none {
                             AttachmentPolicy.normalizeOcrLabel(it.text) in setOf("Download", "下载")
                         }
                     ) {
@@ -644,8 +653,10 @@ internal object WeChatAttachmentSender {
                 val sendBlock = waitOcrBlock(curFileWin, 35, 995, timeoutMs = 4_000L) {
                     AttachmentPolicy.isSingleSendLabel(it.text) && (it.boundsNorm[0] + it.boundsNorm[2]) / 2 > 650
                 }
-                val confirmBlocks = captureOcrBlocks(curFileWin, 35, 920)
-                check(confirmBlocks.any { AttachmentPolicy.normalizeOcrLabel(it.text) == targetNameNorm })
+                val confirmHeader = captureOcrBlocks(curFileWin, 35, 160)
+                check(confirmHeader.any { AttachmentPolicy.matchesFolderLabel(it.text, store.folder) })
+                val confirmBlocks = captureOcrBlocks(curFileWin, 100, 920)
+                check(confirmBlocks.count { AttachmentPolicy.normalizeOcrLabel(it.text) == targetNameNorm } == 1)
                 check(engine.isAttachmentPicker(owner, curFileWin))
                 job.sendBoxNorm = sendBlock.boundsNorm.copyOf()
                 job.selected = sendBlock.boundsNorm.joinToString(",")
@@ -758,8 +769,10 @@ internal object WeChatAttachmentSender {
                 }
             } else {
                 val targetNorm = AttachmentPolicy.normalizeOcrLabel(store.display)
-                val fileBlocks = captureOcrBlocks(curWin, 35, 920)
-                check(fileBlocks.any { AttachmentPolicy.normalizeOcrLabel(it.text) == targetNorm })
+                val headerBlocks = captureOcrBlocks(curWin, 35, 160)
+                check(headerBlocks.any { AttachmentPolicy.matchesFolderLabel(it.text, store.folder) })
+                val fileBlocks = captureOcrBlocks(curWin, 100, 920)
+                check(fileBlocks.count { AttachmentPolicy.normalizeOcrLabel(it.text) == targetNorm } == 1)
             }
             val liveSend = waitOcrBlock(curWin, 35, 995, timeoutMs = 2_500L) {
                 AttachmentPolicy.isSingleSendLabel(it.text) && (it.boundsNorm[0] + it.boundsNorm[2]) / 2 > 650
@@ -879,10 +892,11 @@ internal object WeChatAttachmentSender {
                         t.contains("发送失败") || t.contains("重新发送") || t.contains("发送中") || t.contains("上传中")
                     }
                 ) return@withSingleWeChatWindowBitmap false
+                val targetNorm = AttachmentPolicy.normalizeOcrLabel(store.display)
                 val rightMatches = blocks.count { b ->
                     val cx = (b.boundsNorm[0] + b.boundsNorm[2]) / 2
                     val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-                    cx > 480 && cy in 140..890 && b.text.trim() == store.display
+                    cx > 480 && cy in 140..890 && AttachmentPolicy.normalizeOcrLabel(b.text) == targetNorm
                 }
                 rightMatches == job.previous + 1
             } == true
@@ -919,12 +933,12 @@ internal object WeChatAttachmentSender {
                 delay(if (store.kind == "video") 1500 else 800)
                 if (!valid()) return false
                 val curWin = verifiedWindow()
-                val rows = runCatching { nodes() }.getOrNull()
-                if (rows != null) {
+                val rows = if (job.ocrMode) null else runCatching { nodes() }.getOrNull()
+                if (rows != null && chat(rows)) {
                     if (rows.any { it.label.contains("发送失败") || it.label.contains("重新发送") }) return false
                     val pending = rows.any { it.className == "android.widget.ProgressBar" ||
                         it.label.contains("发送中") || it.label.contains("上传中") }
-                    if (!pending && curWin == owner.windowId && chat(rows) &&
+                    if (!pending && curWin == owner.windowId &&
                         VerifiedSendOcrPolicy.sameSession(owner, engine.getActiveVerifiedContact()) &&
                         outgoing(rows) == job.previous + 1
                     ) consistent++ else consistent = 0

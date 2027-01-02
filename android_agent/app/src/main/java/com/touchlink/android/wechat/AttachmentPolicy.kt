@@ -164,7 +164,7 @@ internal object AttachmentPolicy {
                     if (isNonBackground(x, y)) nonBg++
                 }
             }
-            occupied[col] = total > 0 && nonBg * 100 >= total * 18
+            occupied[col] = total > 0 && nonBg >= 8 && nonBg * 100 >= total * 3
         }
         if (!occupied[0] || occupied[1] || occupied[2] || occupied[3]) return null
         // Tap slightly below-left of slot 0 center to stay clear of the top-right selection circle.
