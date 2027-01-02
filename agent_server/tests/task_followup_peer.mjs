@@ -25,7 +25,10 @@ const actor={tenantId,userId:'owner',role:'owner'};
 const iso=n=>new Date(Date.now()+n).toISOString();
 try{
  await db.migrate();
- for(const schema of [dispatchSchema,bindingSchema,...taskServiceSchemas])await db.query(schema);
+ const hasTasks=(await db.queryOne("SELECT to_regclass('task_drafts') AS ok"))?.ok;
+ if(!hasTasks){
+  for(const schema of [dispatchSchema,bindingSchema,...taskServiceSchemas])await db.query(schema);
+ }
  await db.transaction(async()=>{
   await db.query(`INSERT INTO tenants(tenant_id,name,created_at) VALUES ('team','fixture',now());
    INSERT INTO tenant_members(tenant_id,user_id,display_name,role,updated_at,auth_status)

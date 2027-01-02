@@ -110,6 +110,12 @@ async def device_ws_endpoint(
             try:
                 if method == "device.register":
                     reg = DeviceRegisterParams.model_validate(params)
+                    session_obj.registered_tasks = tuple(
+                        cap for cap in reg.capabilities if cap.startswith("superbots_task_")
+                        and reg.device_id == device_id and reg.device_type == "phone" and reg.android_api >= 29
+                        and "simulated_test_device" not in reg.capabilities
+                    )
+                    session_obj.reception.pop("tasks", None)
                     session_obj.registered_readers = tuple(
                         c for c in reg.capabilities if c.startswith("passive_")
                         and reg.device_id == device_id and reg.device_type == "phone" and reg.android_api >= 29
@@ -261,6 +267,7 @@ async def device_ws_endpoint(
                     session_obj.reception_mono = time.monotonic()
                     session_obj.reception = {
                         "readers": tuple(c for c in hb.capabilities if c.startswith("passive_")),
+                        "tasks": tuple(c for c in hb.capabilities if c.startswith("superbots_task_")),
                         "window_ocr": hb.wechat_window_ocr,
                         "listener_enabled": hb.wechat_listener_enabled,
                         "listener_connected": hb.wechat_listener_connected,

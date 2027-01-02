@@ -59,6 +59,11 @@ def create_app(
     bootstrap_demo: bool | None = None,
     start_background_loops: bool = True,
 ) -> FastAPI:
+    task_host = None
+    if settings.superbots_task_enabled:
+        # Import the proactive tables before init_db, only for opted-in hosts.
+        from app.services.task_host import TaskHost
+        task_host = TaskHost(settings, database_url or settings.database_url)
     db_mgr = DatabaseManager(database_url or settings.database_url)
     ws_hub = DeviceWsHub()
     lease_backend = create_lease_backend(redis_url if redis_url is not None else settings.redis_url)
@@ -88,6 +93,12 @@ def create_app(
     async def lifespan(app: FastAPI):
         settings.validate_runtime_config()
         await db_mgr.init_db()
+        if task_host:
+            try:
+                await task_host.start()
+            except BaseException:
+                await db_mgr.close()
+                raise
         if do_bootstrap:
             await bootstrap_demo_if_empty(db_mgr)
         await dispatcher.reconcile_orphaned_tasks()
@@ -161,6 +172,8 @@ def create_app(
     app.include_router(wechat_cs_superbots.router)
     app.include_router(login_verification.router)
     app.include_router(cutover_router)
+    if task_host:
+        task_host.mount(app, db_mgr, ws_hub)
     app.include_router(wechat_cs_device_assignment.router)
     app.include_router(blueprints.router)
     app.include_router(bounties.router)

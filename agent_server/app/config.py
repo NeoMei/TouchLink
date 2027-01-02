@@ -39,6 +39,11 @@ class Settings(BaseSettings):
     superbots_handoff_enabled: bool = False
     superbots_handoff_notices: bool = False
     superbots_manager_replies: bool = False
+    superbots_task_enabled: bool = False
+    superbots_task_secret: str = ""
+    superbots_task_issuer_secret: str = ""
+    superbots_task_sources_file: str = ""
+    superbots_task_submit_actions: list[str] = []
     public_base_url: str = ""  # Optional public origin override (e.g. https://touchlink.quukk.com)
 
     allow_private_webhooks: bool | None = None  # defaults: True in dev, False in prod
