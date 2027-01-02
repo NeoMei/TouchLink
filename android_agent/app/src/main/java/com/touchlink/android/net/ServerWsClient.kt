@@ -331,6 +331,9 @@ object WsManagedProfileProtocol {
                                 for (idx in 0 until com.touchlink.android.wechat.PatrolRecovery.MAX_MEDIA_SEQ_PROOFS) {
                                     add("media_seq:$id:$idx")
                                 }
+                                for (idx in 0 until com.touchlink.android.wechat.PatrolRecovery.MAX_CHANNELS_EDGE_PROOFS) {
+                                    add("media_channels_edges:$id:$idx")
+                                }
                             }
                         } else {
                             listOf(id)
