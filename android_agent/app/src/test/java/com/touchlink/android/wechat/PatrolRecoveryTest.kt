@@ -771,4 +771,124 @@ class PatrolRecoveryTest {
         tracker.recordAttempt("quukk2026", 1_360_000L) // 6th attempt -> hard cap reached for this epoch
         assertNull(tracker.nextPendingContactId(ids, 9_999_999L))
     }
+
+    @Test
+    fun patrolMediaDedupBlocksSameScreenAndTailOnlySynthesisWhileAllowingNewNotifOrChangedScreen() {
+        val left = WeChatChatBackfillVerifier.ParsedChatItem(
+            text = "[视频]",
+            side = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND,
+            msgType = "non_text",
+            sectionTimeHint = "",
+            bounds = intArrayOf(160, 500, 420, 760),
+            isSystemNotice = false,
+        )
+        val blocksA = listOf(
+            OcrLineBlock("酷客", intArrayOf(440, 60, 560, 92)),
+            OcrLineBlock("11:26", intArrayOf(450, 420, 550, 445)),
+            OcrLineBlock("00:05", intArrayOf(310, 710, 390, 735), provenBubbleSide = 1),
+        )
+        val blocksBClockTick = listOf(
+            OcrLineBlock("酷客", intArrayOf(440, 60, 560, 92)),
+            OcrLineBlock("11:52", intArrayOf(450, 420, 550, 445)),
+            OcrLineBlock("00:05", intArrayOf(310, 710, 390, 735), provenBubbleSide = 1),
+        )
+        val digestA = PatrolMediaDedup.screenContentDigest(listOf(left), blocksA)
+        val digestB = PatrolMediaDedup.screenContentDigest(listOf(left), blocksBClockTick)
+        assertEquals(digestA, digestB)
+
+        val hint = "[视频号] 测试视频摘要"
+        // 1. Tail-mismatch patrol without red badge / clock advance / notification must NOT synthesize media message.
+        val homeKey = PatrolMediaDedup.mediaTriggerKey(
+            hint, hasFreshNotif = false, notifPostMs = 0L,
+            homeTriggerAtMs = 1700000000100L, homeUnreadCount = 1, screenDigest = digestA,
+        )
+        assertFalse(
+            PatrolMediaDedup.shouldSynthesizeRichMedia(
+                richMediaHint = hint,
+                hasFreshNotif = false,
+                notifPostMs = 0L,
+                hasUnreadHomeEvidence = false,
+                homeTriggerAtMs = 0L,
+                triggerKey = homeKey,
+                lastTriggerKey = null,
+            )
+        )
+
+        // 2. Real HomeList unread evidence on unseen event succeeds once with deterministic event nonce.
+        assertTrue(
+            PatrolMediaDedup.shouldSynthesizeRichMedia(
+                richMediaHint = hint,
+                hasFreshNotif = false,
+                notifPostMs = 0L,
+                hasUnreadHomeEvidence = true,
+                homeTriggerAtMs = 1700000000100L,
+                triggerKey = homeKey,
+                lastTriggerKey = null,
+            )
+        )
+        val nonce1 = PatrolMediaDedup.mediaDedupeNonce(false, 0L, 1700000000100L, 1, digestA)
+        val nonce2 = PatrolMediaDedup.mediaDedupeNonce(false, 0L, 1700000000100L, 1, digestB)
+        assertEquals(nonce1, nonce2)
+
+        // 3. Re-scanning the exact same home event (even after clock ticks) MUST block repeat synthesis.
+        assertFalse(
+            PatrolMediaDedup.shouldSynthesizeRichMedia(
+                richMediaHint = hint,
+                hasFreshNotif = false,
+                notifPostMs = 0L,
+                hasUnreadHomeEvidence = true,
+                homeTriggerAtMs = 1700000000100L,
+                triggerKey = homeKey,
+                lastTriggerKey = homeKey,
+            )
+        )
+
+        // 3b. A distinct new HomeList unread event (new badge / timestamp) with identical OCR screen digest IS allowed once with distinct nonce.
+        val homeKey2 = PatrolMediaDedup.mediaTriggerKey(
+            hint, hasFreshNotif = false, notifPostMs = 0L,
+            homeTriggerAtMs = 1700000005500L, homeUnreadCount = 1, screenDigest = digestB,
+        )
+        assertNotEquals(homeKey, homeKey2)
+        val nonce3 = PatrolMediaDedup.mediaDedupeNonce(false, 0L, 1700000005500L, 1, digestB)
+        assertNotEquals(nonce1, nonce3)
+        assertTrue(
+            PatrolMediaDedup.shouldSynthesizeRichMedia(
+                richMediaHint = hint,
+                hasFreshNotif = false,
+                notifPostMs = 0L,
+                hasUnreadHomeEvidence = true,
+                homeTriggerAtMs = 1700000005500L,
+                triggerKey = homeKey2,
+                lastTriggerKey = homeKey,
+            )
+        )
+
+        // 4. A genuinely new notification timestamp with the same summary text IS allowed once.
+        val notifKey = PatrolMediaDedup.mediaTriggerKey(
+            hint, hasFreshNotif = true, notifPostMs = 1700000001000L,
+            homeTriggerAtMs = 0L, homeUnreadCount = 0, screenDigest = digestA,
+        )
+        assertTrue(
+            PatrolMediaDedup.shouldSynthesizeRichMedia(
+                richMediaHint = hint,
+                hasFreshNotif = true,
+                notifPostMs = 1700000001000L,
+                hasUnreadHomeEvidence = false,
+                homeTriggerAtMs = 0L,
+                triggerKey = notifKey,
+                lastTriggerKey = homeKey2,
+            )
+        )
+        assertFalse(
+            PatrolMediaDedup.shouldSynthesizeRichMedia(
+                richMediaHint = hint,
+                hasFreshNotif = true,
+                notifPostMs = 1700000001000L,
+                hasUnreadHomeEvidence = false,
+                homeTriggerAtMs = 0L,
+                triggerKey = notifKey,
+                lastTriggerKey = notifKey,
+            )
+        )
+    }
 }

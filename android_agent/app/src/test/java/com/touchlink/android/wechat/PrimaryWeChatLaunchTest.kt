@@ -1,6 +1,7 @@
 package com.touchlink.android.wechat
 
 import android.view.accessibility.AccessibilityEvent
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -37,5 +38,14 @@ class PrimaryWeChatLaunchTest {
         assertFalse(pair.copy(title = "选择默认打开的应用").isPrimaryPair())
         assertFalse(pair.copy(window = -1).isPrimaryPair())
         assertFalse(PrimaryWeChatLaunch.maySelect(pair.copy(labels = listOf("微信","更名")), pair, 8, 550, true))
+    }
+
+    @Test fun selectsTopmostFocusedChooserOverBackgroundLauncherDuringLaunch() {
+        val launcher = PrimaryWeChatLaunch.WindowEntry(id = 8, layer = 1, isActive = false, isFocused = false)
+        val chooser = PrimaryWeChatLaunch.WindowEntry(id = 42, layer = 2, isActive = true, isFocused = true)
+        assertEquals(8, PrimaryWeChatLaunch.selectForegroundWindowId(listOf(launcher.copy(isActive = true, isFocused = true)), requireSingle = true))
+        assertEquals(null, PrimaryWeChatLaunch.selectForegroundWindowId(listOf(launcher, chooser), requireSingle = true))
+        assertEquals(42, PrimaryWeChatLaunch.selectForegroundWindowId(listOf(launcher, chooser), requireSingle = false))
+        assertEquals(null, PrimaryWeChatLaunch.selectForegroundWindowId(listOf(launcher.copy(isFocused = true), chooser), requireSingle = false))
     }
 }

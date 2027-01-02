@@ -509,3 +509,192 @@ async def test_inbound_tail_requires_current_uninterrupted_verified_round():
             assert "inbound:quukk2026" not in await reconcile_tail_proofs(session, sub)
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_live_inbound_dedup_across_repeated_media_and_reconnect_convergence():
+    db = DatabaseManager("sqlite+aiosqlite:///:memory:")
+    await db.init_db()
+    t0 = datetime(2027, 1, 2, 4, 0, 0, tzinfo=timezone.utc)
+    try:
+        async with db.session_factory() as session:
+            u = User(id="u_live", username="live", role="user", status="active")
+            d = Device(
+                id="dev_rec",
+                owner_user_id="u_live",
+                token_hash="tok",
+                status="idle",
+                android_api=35,
+                capabilities=["intent", "a11y", "wechat_managed_profile_v1"],
+            )
+            sub = ServiceSubscription(
+                id="sub_live",
+                user_id="u_live",
+                service_code="wechat_cs",
+                status="active",
+                mode="external_mcp",
+                external_reply_only=True,
+                channel_type="device_wechat",
+                bound_device_id="dev_rec",
+                wechat_id="neomei",
+                wechat_account_name="梅雪峰",
+                wechat_clone_slot="primary",
+                binding_version=2,
+                needs_unread_reconcile=True,
+                last_device_reconnect_at=t0,
+                channel_config_json=_base_perm_config(),
+            )
+            cust = WeChatCsCustomer(
+                id="cust_live",
+                subscription_id="sub_live",
+                user_id="u_live",
+                customer_name="酷客",
+                stable_contact_id="quukk2026",
+                stable_contact_binding_version=2,
+                stable_contact_verified=True,
+                is_group=False,
+            )
+            auth = WeChatCsDeviceAuthorization(
+                id="wca_live",
+                device_code_hash="dch_live",
+                user_code="LIV-1234",
+                user_id="u_live",
+                subscription_id="sub_live",
+                status="claimed",
+                expires_at=t0 + timedelta(hours=1),
+            )
+            grant = WeChatCsChannelGrant(
+                id="wcg_live",
+                subscription_id="sub_live",
+                active_subscription_id="sub_live",
+                user_id="u_live",
+                authorization_id="wca_live",
+                token_hash="gth_live",
+                binding_version=2,
+                bound_device_id="dev_rec",
+                wechat_account_name="梅雪峰",
+                wechat_id="neomei",
+                wechat_clone_slot="primary",
+            )
+            assign = WeChatCsManagedDeviceAssignment(
+                id="asgn_live",
+                subscription_id="sub_live",
+                user_id="u_live",
+                grant_id="wcg_live",
+                device_id="dev_rec",
+                active_device_id="dev_rec",
+                enabled=True,
+                confirmed_primary_only=True,
+                wechat_id="neomei",
+                wechat_account_name="梅雪峰",
+                wechat_clone_slot="primary",
+                binding_version=2,
+            )
+            session.add_all([u, d, sub, cust, auth, grant, assign])
+            await session.commit()
+
+        ver_record = {
+            "device_id": "dev_rec",
+            "subscription_id": "sub_live",
+            "binding_version": 2,
+            "wechat_clone_slot": "primary",
+            "verified_wechat_id": "neomei",
+            "stable_contact_id": "quukk2026",
+            "contact_display_name": "酷客",
+            "live_role": "customer",
+            "source_proof": "media_projection_contact_profile",
+        }
+        hub = SimpleNamespace(
+            get_session=lambda _did: SimpleNamespace(
+                registered=True,
+                closed=False,
+                capabilities=["wechat_managed_profile_v1", "wechat_scoped_ingress_v1"],
+                supported_methods=["wechat.verifiedSendReply"],
+                is_simulated=False,
+            ),
+            is_connected=lambda _did: True,
+            get_wechat_contact_verification=lambda _did, ctv_id, allow_superseded=True: ver_record
+            if ctv_id == "ctv_cust_1"
+            else None,
+            refresh_wechat_login_verification=lambda *_a, **_kw: None,
+            clear_wechat_verifications=lambda *_a, **_kw: None,
+            invalidate_wechat_contact_verification=lambda *_a, **_kw: None,
+        )
+
+        # 1. Reconnect-driven scoped clean converges when all permanent verified contacts are visited.
+        async with db.session_factory() as session:
+            sub = await session.get(ServiceSubscription, "sub_live")
+            epoch = compute_reconcile_epoch(sub, await reconcile_tail_proofs(session, sub))
+        assert await channel.record_device_home_patrol_clean(
+            db,
+            hub,
+            device_id="dev_rec",
+            payload={
+                "subscription_id": "sub_live",
+                "verified_wechat_id": "neomei",
+                "binding_version": 2,
+                "android_user_id": 0,
+                "wechat_clone_slot": "primary",
+                "top_header_clean": False,
+                "verified_contacts_clean": True,
+                "reconcile_scope": "managed_contacts_complete",
+                "reconcile_epoch": epoch,
+                "reconcile_direct_visit": True,
+                "reconciled_stable_contact_ids": ["quukk2026", "DianDianMusic"],
+            },
+        )
+
+        # 2. Deterministic dedupe_key on media live inbound stops repeat ingestion while allowing distinct follow-ups.
+        media_digest = hashlib.sha256(b"sub_live|2|quukk2026|media_only#scr_abc").hexdigest()
+        base_live = {
+            "subscription_id": "sub_live",
+            "binding_version": 2,
+            "verified_wechat_id": "neomei",
+            "wechat_clone_slot": "primary",
+            "android_user_id": 0,
+            "is_clone": False,
+            "direction": "inbound",
+            "is_group": False,
+            "role": "customer",
+            "stable_contact_id": "quukk2026",
+            "stable_contact_id_verified": True,
+            "identity_confidence": "verified_device",
+            "observed_header_title": "酷客",
+            "contact_verification_id": "ctv_cust_1",
+            "source_proof": "media_projection_verified_live_chat",
+            "source_mode": "real_device_ocr",
+            "capture_consent_mode": "explicit_one_time_user_consent",
+            "content_text": "客户发来消息：[视频号] 测试摘要",
+            "occurred_at": "2027-01-02T04:01:00Z",
+            "source_msg_id": f"wcin_live_{media_digest}",
+            "dedupe_key": f"auto_live:{media_digest}",
+        }
+        first = await channel.record_device_chat_live_event(
+            db, hub, device_id="dev_rec", payload=base_live
+        )
+        assert first["ok"] is True and first["deduplicated"] is False
+        replay = await channel.record_device_chat_live_event(
+            db, hub, device_id="dev_rec", payload={**base_live, "occurred_at": "2027-01-02T04:05:00Z"}
+        )
+        assert replay["ok"] is True and replay["deduplicated"] is True and replay["seq"] == first["seq"]
+
+        next_digest = hashlib.sha256(b"sub_live|2|quukk2026|notif_1700000002").hexdigest()
+        second = await channel.record_device_chat_live_event(
+            db,
+            hub,
+            device_id="dev_rec",
+            payload={
+                **base_live,
+                "source_msg_id": f"wcin_live_{next_digest}",
+                "dedupe_key": f"auto_live:{next_digest}",
+                "occurred_at": "2027-01-02T04:06:00Z",
+            },
+        )
+        assert second["ok"] is True and second["deduplicated"] is False and second["seq"] > first["seq"]
+
+        async with db.session_factory() as session:
+            profile = await resolve_device_managed_profile(session, device_id="dev_rec", now=t0)
+            assert profile["needs_unread_reconcile"] is False
+            assert profile["known_contact_tails"]["quukk2026"] == "客户发来消息：[视频号] 测试摘要"
+    finally:
+        await db.close()

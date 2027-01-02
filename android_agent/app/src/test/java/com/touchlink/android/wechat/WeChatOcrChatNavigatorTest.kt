@@ -836,4 +836,98 @@ class WeChatOcrChatNavigatorTest {
         assertFalse(LocalScreenOcrCapture.hasUsableContrastBounds(intArrayOf(20, 250, 20, 300)))
         assertFalse(LocalScreenOcrCapture.hasUsableContrastBounds(intArrayOf(0, 1)))
     }
+
+    @Test fun trustedTitleAndSearchResultAcceptCorroboratedOcrWhileStayingFailClosed() {
+        val corrobHeader = blk("酷客", 447, 60, 549, 92).copy(
+            confidence = 0.61f,
+            secondaryText = "酷客",
+            secondaryConfidence = 0.96f,
+        )
+        val chatFrame = frameOf(corrobHeader, blk("你好", 182, 760, 360, 800), blk("按住说话", 365, 932, 599, 963))
+        assertTrue(WeChatOcrChatNavigator.trustedTitle(chatFrame, "酷客", "酷客"))
+        assertFalse(WeChatOcrChatNavigator.trustedTitle(chatFrame, "酷客", "其他"))
+        assertFalse(
+            WeChatOcrChatNavigator.trustedTitle(
+                frameOf(corrobHeader.copy(secondaryText = "", secondaryConfidence = 0f)),
+                "酷客",
+                "酷客",
+            )
+        )
+        assertTrue(
+            WeChatOcrChatNavigator.trustedTitle(
+                frameOf(corrobHeader.copy(secondaryText = "", secondaryConfidence = 0f, mlkitCropCorroborated = true)),
+                "酷客",
+                "酷客",
+            )
+        )
+
+        val q = blk("quukk2026", 166, 78, 472, 96).copy(confidence = 0.64f, mlkitCropCorroborated = true)
+        val n = blk("酷客", 161, 187, 275, 207).copy(
+            confidence = 0.62f, secondaryText = "酷客", secondaryConfidence = 0.95f,
+        )
+        val id = blk("微信号：quukk2026", 178, 218, 536, 232).copy(
+            confidence = 0.65f, mlkitCropCorroborated = true,
+        )
+        val hit = WeChatOcrChatNavigator.uniqueSearchResult(
+            listOf(q, n, id, blk("查找账号:quukk2026", 60, 283, 633, 304)),
+            "酷客",
+            "quukk2026",
+            "com.tencent.mm.plugin.fts.ui.FTSMainUI",
+        )
+        assertEquals(n, hit)
+    }
+
+    @Test fun homePreviewMatchesSyntheticMediaPrefixWithoutSpuriousTrigger() {
+        assertTrue(
+            WeChatOcrChatNavigator.homePreviewMatchesTail(
+                "[视频] 测试视频内容",
+                "客户发来消息：[视频] 测试视频内容",
+            )
+        )
+        assertTrue(
+            WeChatOcrChatNavigator.homePreviewMatchesTail(
+                "[2条] [视频] 测试视频内容",
+                "客户发来消息：[视频] 测试视频内容",
+            )
+        )
+        assertFalse(
+            WeChatOcrChatNavigator.homePreviewMatchesTail(
+                "[图片]",
+                "客户发来消息：[视频] 测试视频内容",
+            )
+        )
+    }
+
+    @Test fun collectNewInboundDoesNotReplayDeliveredBubbleWhenRightSelfScrollsOff() {
+        fun left(txt: String, top: Int) = WeChatChatBackfillVerifier.ParsedChatItem(
+            text = txt,
+            side = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND,
+            msgType = "text",
+            sectionTimeHint = "",
+            bounds = intArrayOf(60, top, 520, top + 36),
+            isSystemNotice = false,
+        )
+        fun right(txt: String, top: Int) = WeChatChatBackfillVerifier.ParsedChatItem(
+            text = txt,
+            side = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF,
+            msgType = "text",
+            sectionTimeHint = "",
+            bounds = intArrayOf(220, top, 820, top + 50),
+            isSystemNotice = false,
+        )
+        val alreadyDelivered = left("这是已入站的一条消息", 420)
+        val newerReply = right("收到，已记录", 220)
+        val deliveredSet = setOf(WeChatOcrChatNavigator.normalizeBubbleKey(alreadyDelivered.text))
+
+        // Suppose right-self OCR jittered slightly so trackedCount=0, while alreadyDelivered was already ACKed.
+        val res = WeChatOcrChatNavigator.collectNewInboundBubblesFromPrivateChat(
+            visibleBubbles = listOf(newerReply, left("上一条", 330), alreadyDelivered),
+            knownAnchors = listOf("上一条"),
+            deliveredNormKeys = deliveredSet,
+            lastDeliveredRightSelfPair = "旧的右侧回复" to 2,
+            hasExplicitUnreadTrigger = false,
+            unreadCountHint = 0,
+        )
+        assertTrue(res.isEmpty())
+    }
 }

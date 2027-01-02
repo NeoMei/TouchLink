@@ -14,17 +14,42 @@ import kotlinx.coroutines.delay
 internal object PrimaryWeChatLaunch {
     const val CHOOSER = "com.oplus.multiapp"
     private const val TIMEOUT_MS = 3_000L
+    private const val POST_CLICK_TIMEOUT_MS = 5_000L
     enum class Result { NOTIFICATION, HOME, DEFERRED, BLOCKED }
 
     // The general observation API deliberately hides TouchLink's own windows.
     // Inspect the actual focused application here instead of treating an empty list as idle.
-    private fun foreground(svc: AgentAccessibilityService): AccessibilityNodeInfo? {
+    // ColorOS shows the dual-app chooser as a focused TYPE_APPLICATION dialog over the idle host,
+    // so during launch monitoring (`requireSingle = false`) select the topmost focused/active window.
+    internal data class WindowEntry(
+        val id: Int,
+        val layer: Int,
+        val isActive: Boolean,
+        val isFocused: Boolean,
+    )
+
+    internal fun selectForegroundWindowId(entries: List<WindowEntry>, requireSingle: Boolean): Int? {
+        val valid = entries.filter { it.id > 0 }
+        val chosen = if (requireSingle) {
+            valid.singleOrNull()
+        } else {
+            val top = valid.sortedByDescending { it.layer }.firstOrNull()
+            top?.takeIf { topWin -> valid.none { it.id != topWin.id && (it.isFocused || it.isActive) } }
+        } ?: return null
+        return chosen.id.takeIf { chosen.isActive && chosen.isFocused && it > 0 }
+    }
+
+    private fun foreground(svc: AgentAccessibilityService, requireSingle: Boolean = true): AccessibilityNodeInfo? {
         val windows = svc.windows
         if (windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } &&
             svc.inspectImeVisibleForReconcile()
         ) return null
-        val win = windows.singleOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION } ?: return null
-        if (!win.isActive || !win.isFocused || win.id <= 0) return null
+        val appWindows = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.id > 0 }
+        val winId = selectForegroundWindowId(
+            appWindows.map { WindowEntry(it.id, it.layer, it.isActive, it.isFocused) },
+            requireSingle = requireSingle,
+        ) ?: return null
+        val win = appWindows.firstOrNull { it.id == winId } ?: return null
         return win.root?.takeIf { it.windowId == win.id }
     }
 
@@ -75,12 +100,13 @@ internal object PrimaryWeChatLaunch {
         var clicked = false
         val start = SystemClock.elapsedRealtime()
         fun elapsed() = SystemClock.elapsedRealtime() - start
+        fun limitMs() = if (clicked) POST_CLICK_TIMEOUT_MS else TIMEOUT_MS
         // Our own ACTION_CLICK can also emit VIEW_CLICKED. After the single click
         // we only observe the destination. There is no second selection attempt.
         fun allowed() = svc === AgentAccessibilityService.instance && (clicked || svc.selectionInputVersion == input) &&
-            svc.isDeviceInteractiveAndUnlocked() && stillCurrent() && elapsed() in 0L..TIMEOUT_MS
+            svc.isDeviceInteractiveAndUnlocked() && stillCurrent() && elapsed() in 0L..limitMs()
         if (Process.myUid() / 100_000 != 0 || !allowed()) return Result.BLOCKED
-        val origin = foreground(svc) ?: return Result.DEFERRED
+        val origin = foreground(svc, requireSingle = true) ?: return Result.DEFERRED
         val packages = listOf(origin.packageName?.toString().orEmpty())
         if (!PatrolRecovery.idleForeground(packages, svc.packageName, home) || !allowed()) return Result.DEFERRED
         var launched = false
@@ -93,7 +119,7 @@ internal object PrimaryWeChatLaunch {
 
         var prior: Choice? = null
         var sawWeChat = false
-        while (elapsed() < TIMEOUT_MS) {
+        while (elapsed() < limitMs()) {
             delay(150)
             if (!allowed()) return Result.BLOCKED
             if (WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc) != null) {
@@ -103,9 +129,9 @@ internal object PrimaryWeChatLaunch {
                 }
                 return if (chat) Result.NOTIFICATION else Result.HOME
             }
-            val root = foreground(svc)
+            val root = foreground(svc, requireSingle = false)
             if (root == null || root.windowId == origin.windowId) {
-                if (prior != null) return Result.BLOCKED
+                if (prior != null && !clicked) return Result.BLOCKED
                 continue
             }
             when (root.packageName?.toString()) {
@@ -126,7 +152,7 @@ internal object PrimaryWeChatLaunch {
                 svc.packageManager.getApplicationInfo(CHOOSER, 0).flags and ApplicationInfo.FLAG_SYSTEM != 0
             }.getOrDefault(false)
             if (!maySelect(prior, choice, origin.windowId, elapsed(), systemApp) ||
-                foreground(svc)?.windowId != choice.window || !allowed() ||
+                foreground(svc, requireSingle = false)?.windowId != choice.window || !allowed() ||
                 !row.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             ) return Result.BLOCKED
             clicked = true
