@@ -527,20 +527,31 @@ def _is_synthetic_rich_media_summary(text: str) -> bool:
     return bool(_SYNTHETIC_RICH_MEDIA_SUMMARY_RE.match((text or "").strip()))
 
 
-def _channels_footer_creator(summary: str, tail_line: str) -> str | None:
+def _channels_matched_creator(summary: str, tail_line: str) -> str | None:
     m = _CHANNELS_CREATOR_RE.match((summary or "").strip())
     if not m:
         return None
     creator = m.group(1).strip()
     c_canon = _canonical_media_text(creator)
     t_canon = _canonical_media_text(tail_line)
-    if len(c_canon) < 3 or len(t_canon) > 32 or c_canon == t_canon:
+    if len(c_canon) < 3 or len(t_canon) > 32:
         return None
+    if c_canon == t_canon:
+        return creator
     if abs(len(t_canon) - len(c_canon)) > 4:
         return None
     if difflib.SequenceMatcher(None, t_canon, c_canon).ratio() >= 0.65:
         return creator
     return None
+
+
+def _channels_footer_creator(summary: str, tail_line: str) -> str | None:
+    creator = _channels_matched_creator(summary, tail_line)
+    if not creator:
+        return None
+    if _canonical_media_text(creator) == _canonical_media_text(tail_line):
+        return None
+    return creator
 
 
 _MEDIA_CANONICAL_PUNCT = str.maketrans("，。！？：；（）【】、～〜", ",.!?:;()[],~~")
@@ -830,10 +841,11 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
                         creator = _channels_footer_creator(event.content_text, seq_texts[-1])
                         if creator:
                             expanded_seqs.append(seq_texts[:-1] + [creator])
-                            if appended_bursts == 1 and len(seq_texts) >= 3 and _canonical_media_text(seq_texts[0]):
-                                edge_dig = _channels_edges_digest(seq_texts[0], len(seq_texts), creator)
-                                if edge_dig not in channels_edge_digests and len(channels_edge_digests) < 2:
-                                    channels_edge_digests.append(edge_dig)
+                        edge_creator = creator or _channels_matched_creator(event.content_text, seq_texts[-1])
+                        if edge_creator and appended_bursts == 1 and len(seq_texts) >= 3 and _canonical_media_text(seq_texts[0]):
+                            edge_dig = _channels_edges_digest(seq_texts[0], len(seq_texts), edge_creator)
+                            if edge_dig not in channels_edge_digests and len(channels_edge_digests) < 2:
+                                channels_edge_digests.append(edge_dig)
                 seq_digests: list[str] = []
                 for seq_texts in expanded_seqs:
                     dig = _sequence_digest(seq_texts)
