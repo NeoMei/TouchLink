@@ -925,7 +925,7 @@ class PatrolRecoveryTest {
         val cardMedia = HistoryMediaBoundaryObservation(
             HistoryMediaBoundaryStatus.UNIQUE_COMPLETE, 1, 1080, 2376, intArrayOf(), intArrayOf(),
             intArrayOf(), intArrayOf(170, 380, 680, 860), false, 30, intArrayOf(), intArrayOf(),
-            hasUnexplainedContentBelowMedia = true, hasInputBarStructure = true, coveredSelfTopNorm = null,
+            hasUnexplainedContentBelowMedia = false, hasInputBarStructure = true, coveredSelfTopNorm = null,
         )
         val blocks = items.mapIndexed { idx, it ->
             OcrLineBlock(
@@ -943,9 +943,18 @@ class PatrolRecoveryTest {
             sProof: String? = summaryProof,
             bProofs: Set<String> = bubbleProofs,
             rProof: String? = selfProof,
-        ) = PatrolRecovery.confirmedSyntheticMediaTail(f, bl, sTail, sProof, bProofs, rProof)
+            tDigest: String? = summaryProof,
+        ) = PatrolRecovery.confirmedSyntheticMediaTail(f, bl, sTail, sProof, bProofs, rProof, tDigest)
 
         assertTrue(check())
+        // Long (>160 code points) synthetic summary preview binds to the full-tail server digest.
+        val longFullSummary = "客户发来消息：[视频号] " + "测".repeat(175)
+        val longPreview = longFullSummary.take(160)
+        val longProof = VerifiedOperatorCommand.digest(longFullSummary)
+        assertTrue(check(sTail = longPreview, sProof = longProof, tDigest = longProof))
+        assertFalse(check(sTail = longPreview, sProof = longProof, tDigest = null))
+        assertFalse(check(sTail = longPreview, sProof = longProof, tDigest = longProof.reversed()))
+        assertFalse(check(sTail = "客户发来消息：[视频号] 短摘要不匹配", sProof = longProof, tDigest = longProof))
         // Tolerates one left-gutter avatar tile alongside the verified card.
         val avatar = WeChatChatBackfillVerifier.ParsedChatItem(
             "图", ambiguous, "text", "", intArrayOf(30, 520, 125, 575),
@@ -971,7 +980,11 @@ class PatrolRecoveryTest {
         val midAmb = avatar.copy(bounds = intArrayOf(200, 800, 420, 845))
         assertFalse(check(f = parsed.copy(items = listOf(selfItem, b1, b2, midAmb, b3))))
 
-        // Rejects media extending below the verified card or duplicate media candidates.
+        // Rejects unexplained pixels below media, missing input bar, lower media, or duplicate candidates.
+        val unexplainedMedia = cardMedia.copy(hasUnexplainedContentBelowMedia = true)
+        assertFalse(check(bl = listOf(blocks.first().copy(historyMediaBoundaryObservation = unexplainedMedia)) + blocks.drop(1)))
+        val noInputBarMedia = cardMedia.copy(hasInputBarStructure = false)
+        assertFalse(check(bl = listOf(blocks.first().copy(historyMediaBoundaryObservation = noInputBarMedia)) + blocks.drop(1)))
         val lowerMedia = cardMedia.copy(mediaBoundsNorm = intArrayOf(170, 380, 680, 890))
         assertFalse(check(bl = listOf(blocks.first().copy(historyMediaBoundaryObservation = lowerMedia)) + blocks.drop(1)))
         val dupMedia = cardMedia.copy(status = HistoryMediaBoundaryStatus.DUPLICATE_OR_AMBIGUOUS, candidateCount = 2)

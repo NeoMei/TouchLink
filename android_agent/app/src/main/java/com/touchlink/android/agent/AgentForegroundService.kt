@@ -5894,6 +5894,7 @@ class AgentForegroundService : Service() {
                     mediaSummaryProof = mediaSummaryProof,
                     mediaBubbleProofs = mediaBubbleProofs,
                     mediaSelfProof = mediaSelfProof,
+                    tailDigest = tailDigest,
                 )
             if (confirmedMediaTail) {
                 markCustomerReconciledIfApplicable(wrappedReceipt = true)

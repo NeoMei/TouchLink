@@ -495,11 +495,17 @@ internal object PatrolRecovery {
         mediaSummaryProof: String?,
         mediaBubbleProofs: Set<String>,
         mediaSelfProof: String? = null,
+        tailDigest: String? = null,
     ): Boolean {
         val cleanSummary = serverTail.trim()
+        val summaryMatches =
+            VerifiedOperatorCommand.digest(cleanSummary) == mediaSummaryProof ||
+                (!tailDigest.isNullOrBlank() &&
+                    tailDigest == mediaSummaryProof &&
+                    cleanSummary.codePointCount(0, cleanSummary.length) >= 160)
         if (mediaSummaryProof.isNullOrBlank() || mediaBubbleProofs.isEmpty() ||
             !SYNTHETIC_MEDIA_SUMMARY_RE.containsMatchIn(cleanSummary) ||
-            VerifiedOperatorCommand.digest(cleanSummary) != mediaSummaryProof ||
+            !summaryMatches ||
             !parsed.ok || parsed.isGroupDetected || blocks.isEmpty() ||
             WeChatChatBackfillVerifier.hasNotAtBottomOcrEvidence(blocks)
         ) return false
@@ -549,6 +555,8 @@ internal object PatrolRecovery {
             if (media != null && media.status != HistoryMediaBoundaryStatus.NONE) {
                 if (media.status != HistoryMediaBoundaryStatus.UNIQUE_COMPLETE ||
                     media.candidateCount != 1 ||
+                    !media.hasInputBarStructure ||
+                    media.hasUnexplainedContentBelowMedia ||
                     media.mediaBoundsNorm.size != 4 ||
                     media.mediaBoundsNorm[3] > lastBottom + 20
                 ) return false
