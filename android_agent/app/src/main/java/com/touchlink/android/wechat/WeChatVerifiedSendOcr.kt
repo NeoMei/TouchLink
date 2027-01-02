@@ -1757,7 +1757,7 @@ internal object WeChatVerifiedSendOcr {
         return g >= 145 && (g - r) >= 65 && (g - b) >= 55 && r <= 80
     }
 
-    private fun findGreenButtonRect(bmp: Bitmap, x1: Int, y1: Int, x2: Int, y2: Int): IntArray? {
+    internal fun findGreenButtonRect(bmp: Bitmap, x1: Int, y1: Int, x2: Int, y2: Int): IntArray? {
         var minX = Int.MAX_VALUE
         var minY = Int.MAX_VALUE
         var maxX = Int.MIN_VALUE

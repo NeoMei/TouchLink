@@ -75,12 +75,14 @@ internal object SocialTrial {
         }
         val detail = isDetail(home.activity)
         if (!detail) lastDetailWindow = -1
-        if (detail && (n != null || p.detailAt == 0L || lastDetailWindow == home.windowId)) return false
+        val needsPinDetailAt = p.detailSignature.isNotEmpty() || p.detailRaster.isNotEmpty()
+        if (detail && (n != null || (needsPinDetailAt && p.detailAt == 0L) || lastDetailWindow == home.windowId)) return false
         val group = !detail && (n != null || !inspected)
         val key = "moment-" + (p.author + "\n" + p.marker).trialDigest()
         if (!group && (prefs.contains(key) || now - p.after !in 0..86_400_000L ||
                 (!detail && (p.detailAt != 0L || SystemClock.elapsedRealtime() < nextMoment)))) return false
-        if (detail && !p.detailCandidate(home.blocks, now)) {
+        val detailMatches = if (needsPinDetailAt) p.detailCandidate(home.blocks, now) else p.semanticDetailCandidate(home.blocks, now)
+        if (detail && !detailMatches) {
             log("detail_not_matched labels=" + home.blocks.count { it.cy in 115..217 })
             return false
         }
@@ -235,7 +237,11 @@ internal object SocialTrial {
             })
             val end = groupFrame(b.windowId)
             check(p.isGroup(end.blocks))
-            log(if (end.blocks.any { it.provenBubbleSide == 2 && it.label == text }) "group_visible" else "group_unknown")
+            val rightBlocks = end.blocks.filter { it.provenBubbleSide == 2 }
+            val rightGroups = WeChatVerifiedSendOcr.clusterRightBubbleGroups(rightBlocks)
+            val groupVisible = rightBlocks.any { VerifiedSendOcrPolicy.rightBubbleMatchesText(it.label, text) } ||
+                rightGroups.any { VerifiedSendOcrPolicy.rightBubbleMatchesText(it.text, text) }
+            log(if (groupVisible) "group_visible" else "group_unknown")
             if (svc.inspectImeVisibleForReconcile() && owned(end.windowId)) {
                 svc.performGlobalNamedAction("back")
                 delay(620)
@@ -244,6 +250,9 @@ internal object SocialTrial {
         }
 
         private fun pinMatches(f: WindowOcrFrame, bmp: android.graphics.Bitmap): Boolean {
+            if (p.detailSignature.isEmpty() && p.detailRaster.isEmpty()) {
+                return p.semanticDetailCandidate(f.blocks, System.currentTimeMillis())
+            }
             val digest = java.security.MessageDigest.getInstance("SHA-256")
             for (y in 117 until 215 step 2) for (x in 20 until 850 step 2) {
                 val v = bmp.getPixel(x * bmp.width / 1000, y * bmp.height / 1000)
@@ -275,7 +284,12 @@ internal object SocialTrial {
         }
 
         private suspend fun pinned(f: WindowOcrFrame, cleanup: Boolean = false): Boolean {
-            if (!isDetail(f.activity) || !p.detailCandidate(f.blocks, System.currentTimeMillis())) return false
+            if (!isDetail(f.activity)) return false
+            if (p.detailSignature.isEmpty() && p.detailRaster.isEmpty()) {
+                return p.semanticDetailCandidate(f.blocks, System.currentTimeMillis()) &&
+                    owned(f.windowId, cleanup) && isDetail(svc.getObservedWeChatActivityForWindow(f.windowId))
+            }
+            if (!p.detailCandidate(f.blocks, System.currentTimeMillis())) return false
             val matches = svc.withSingleWeChatWindowBitmap(f.windowId,
                 beforeShotCheck = { owned(f.windowId, cleanup) }) { bmp ->
                 pinMatches(f, bmp)
@@ -289,6 +303,12 @@ internal object SocialTrial {
                     it.label.trimEnd('：', ':') == "发表评论" && it.boundsNorm[0] in 40..120 && it.cy in 895..975
                 })
                 check(f.blocks.count { it.label == "发送" && it.cx in 810..960 && abs(it.cy - box.cy) < 16 } == 1)
+                val greenAbsent = svc.withSingleWeChatWindowBitmap(f.windowId, beforeShotCheck = { owned(f.windowId) }) { bmp ->
+                    WeChatVerifiedSendOcr.findGreenButtonRect(
+                        bmp, bmp.width * 72 / 100, bmp.height * 88 / 100, bmp.width * 99 / 100, bmp.height * 98 / 100,
+                    ) == null
+                }
+                check(greenAbsent == true)
                 return box.cx to box.cy
             }
             val verified = svc.withSingleWeChatWindowBitmap(f.windowId, beforeShotCheck = { owned(f.windowId) }) { bmp ->
@@ -366,12 +386,23 @@ internal object SocialTrial {
             val entry = timelineEntry(menu)
             stage = "timeline"
             tap(menu, entry.cx, entry.cy, true)
-            val a = frame()
+            var curFrame = frame()
             stage = "timeline_activity"
-            check(timeline(a))
-            val stamp = p.moment(a.blocks, System.currentTimeMillis())
+            check(timeline(curFrame))
+            var stamp = p.moment(curFrame.blocks, System.currentTimeMillis())
+            var swipes = 0
+            while (stamp == null && swipes < 3) {
+                if (!owned(curFrame.windowId)) break
+                check(svc.dispatchNormSwipe(500, 760, 500, 320, durationMs = 420))
+                delay(650)
+                curFrame = frame(curFrame.windowId)
+                check(timeline(curFrame))
+                stamp = p.moment(curFrame.blocks, System.currentTimeMillis())
+                swipes++
+            }
+            val a = curFrame
             val times = a.blocks.count { it.label.endsWith("前") && it.boundsNorm[0] in 145..218 }
-            log("moments_read times=$times match=" + (stamp != null))
+            log("moments_read times=$times swipes=$swipes match=" + (stamp != null))
             if (stamp != null) {
                 stage = "verify_post"
                 val b = frame(a.windowId)
@@ -392,8 +423,9 @@ internal object SocialTrial {
                 })
                 val result = frame(b.windowId)
                 check(timeline(result))
-                log(if (result.blocks.any { it.label.contains(text) && it.label.startsWith(p.alias) })
-                    "comment_visible" else "comment_unknown")
+                val resultStampY = p.moment(result.blocks, System.currentTimeMillis())?.cy ?: stamp2.cy
+                val visible = p.timelineCommentVisible(result.blocks, resultStampY, text)
+                log(if (visible) "comment_visible" else "comment_unknown")
             }
             stage = "return"
             if (timeline(frame(a.windowId))) back(a.windowId)
@@ -442,12 +474,32 @@ internal object SocialTrial {
                 val a = editorFrame()
                 check(target(a, false))
                 suspend fun buttonFor(f: WindowOcrFrame): Pair<Int, Int>? {
-                    if (!isDetail(f.activity) || p.filledEditorRasters.isEmpty()) {
+                    if (!isDetail(f.activity)) {
                         return p.send(f.blocks, text)?.let { it.cx to it.cy }
                     }
                     if (!svc.focusedInputExactlyMatches(text)) return null
+                    if (p.filledEditorRasters.isNotEmpty()) {
+                        return svc.withSingleWeChatWindowBitmap(id, beforeShotCheck = { owned(id) }) { bmp ->
+                            if (pinMatches(f, bmp)) filledPoint(bmp, text) else null
+                        }
+                    }
+                    p.send(f.blocks, text)?.let { return it.cx to it.cy }
                     return svc.withSingleWeChatWindowBitmap(id, beforeShotCheck = { owned(id) }) { bmp ->
-                        if (pinMatches(f, bmp)) filledPoint(bmp, text) else null
+                        if (!pinMatches(f, bmp)) return@withSingleWeChatWindowBitmap null
+                        val rect = WeChatVerifiedSendOcr.findGreenButtonRect(
+                            bmp, bmp.width * 72 / 100, bmp.height * 40 / 100, bmp.width * 99 / 100, bmp.height * 98 / 100,
+                        ) ?: return@withSingleWeChatWindowBitmap null
+                        val pad = 8
+                        val crop = WeChatVerifiedSendOcr.recognizeRegion(
+                            bmp,
+                            (rect[0] - pad).coerceAtLeast(0),
+                            (rect[1] - pad).coerceAtLeast(0),
+                            (rect[2] + pad).coerceAtMost(bmp.width),
+                            (rect[3] + pad).coerceAtMost(bmp.height),
+                            2,
+                        )
+                        if (crop.singleOrNull { it.label == "发送" } == null) return@withSingleWeChatWindowBitmap null
+                        ((rect[0] + rect[2]) * 500 / bmp.width) to ((rect[1] + rect[3]) * 500 / bmp.height)
                     }
                 }
                 stage = "button_label"
