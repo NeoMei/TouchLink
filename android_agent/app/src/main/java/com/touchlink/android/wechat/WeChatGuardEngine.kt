@@ -5843,6 +5843,10 @@ class WeChatGuardEngine(
         currentWindowId == windowId && pickerSession == owner && pickerContactLocked(now) != null
     }
 
+    internal fun currentActivityNameForDiag(): String = synchronized(lock) {
+        currentActivity.substringAfterLast('.')
+    }
+
     internal fun attachmentContact(nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS): VerifiedContactSession? = synchronized(lock) {
         val now = resolveWallNow(nowMs)
         pickerContactLocked(now) ?: activeVerifiedContactForWindowLocked(now, currentWindowId, lastObservedNodes)
