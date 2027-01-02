@@ -88,6 +88,20 @@ class AttachmentPolicyTest {
         assertFalse(AttachmentPolicy.isSingleSendLabel("发送"))
         assertFalse(AttachmentPolicy.isSingleSendLabel("发送(2)"))
         assertFalse(AttachmentPolicy.isSingleSendLabel("发送(10)"))
+
+        assertEquals("聊天文件", AttachmentPolicy.stripChevronSuffix("聊天文件 ▾"))
+        val inlinePt = AttachmentPolicy.findInlineLabelCenterNorm(
+            "聊天文件 收藏文件 手机文件",
+            intArrayOf(40, 120, 940, 160),
+            "手机文件",
+        )
+        assertNotNull(inlinePt)
+        assertTrue(inlinePt!!.first > 700 && inlinePt.second == 140)
+        assertNull(AttachmentPolicy.findInlineLabelCenterNorm("手机文件 手机文件", intArrayOf(40, 120, 940, 160), "手机文件"))
+        val slot0 = AttachmentPolicy.slot0PreviewTapCenterNorm(1080, 2376, 325)
+        assertNotNull(slot0)
+        assertEquals(110, slot0!!.first)
+        assertTrue(slot0.second in 370..410)
     }
 
     @Test fun visualLocatorsEnforceGeometryAndSingleItemConstraints() {

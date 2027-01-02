@@ -43,8 +43,8 @@ android {
         applicationId = "com.touchlink.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 89
-        versionName = "0.6.75"
+        versionCode = 90
+        versionName = "0.6.76"
         buildConfigField("boolean", "LISTENER_READY",
             (enableLoginVerification && providers.gradleProperty("touchlink.listenerReady").orNull == "true").toString())
         buildConfigField("boolean", "OWNER_CONFIRMATION",

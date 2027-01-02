@@ -626,20 +626,60 @@ internal object WeChatAttachmentSender {
                 logAtt("ocr entered file picker win=$fileWin act=${engine.currentActivityNameForDiag()}")
 
                 job.step = "ocr_phone_files"
-                val initialFileBlocks = captureOcrBlocks(fileWin, 35, 920)
-                val phoneFileNow = initialFileBlocks.singleOrNull { AttachmentPolicy.normalizeOcrLabel(it.text) == "手机文件" }
-                if (phoneFileNow == null) {
-                    val switcher = waitOcrBlock(fileWin, 35, 180) {
-                        AttachmentPolicy.normalizeOcrLabel(it.text) in setOf("聊天中的文件", "微信中的文件", "最近文件")
+                val fileSwitcherLabels = setOf("聊天中的文件", "微信中的文件", "聊天文件", "微信文件", "最近文件", "全部文件")
+                val phoneFileLabels = listOf("手机文件", "本地文件")
+                fun findPhoneFilePoint(blocks: List<OcrLineBlock>): Pair<Int, Int>? {
+                    val exact = blocks.filter { AttachmentPolicy.stripChevronSuffix(it.text) in phoneFileLabels }
+                    if (exact.size == 1) return blockCenterNorm(exact.single())
+                    val inline = blocks.filter { it.boundsNorm[1] in 35..260 }.mapNotNull { blk ->
+                        phoneFileLabels.firstNotNullOfOrNull { lbl ->
+                            AttachmentPolicy.findInlineLabelCenterNorm(blk.text, blk.boundsNorm, lbl)
+                        }
                     }
-                    val (sx, sy) = blockCenterNorm(switcher)
-                    tapNormVerified(sx, sy, expectedWindow = fileWin, settleMs = 650L)
+                    return inline.singleOrNull()
                 }
-                val phoneBtn = waitOcrBlock(fileWin, 40, 920) {
-                    AttachmentPolicy.normalizeOcrLabel(it.text) == "手机文件"
+                var initialFileBlocks: List<OcrLineBlock> = emptyList()
+                var phonePt: Pair<Int, Int>? = null
+                var switcherPt: Pair<Int, Int>? = null
+                val initDeadline = SystemClock.elapsedRealtime() + 4_500L
+                while (true) {
+                    check(verifiedWindow() == fileWin)
+                    initialFileBlocks = captureOcrBlocks(fileWin, 35, 920)
+                    phonePt = findPhoneFilePoint(initialFileBlocks)
+                    if (phonePt != null) break
+                    switcherPt = initialFileBlocks.filter { it.boundsNorm[1] in 35..260 }.mapNotNull { blk ->
+                        val stripped = AttachmentPolicy.stripChevronSuffix(blk.text)
+                        if (stripped in fileSwitcherLabels) {
+                            blockCenterNorm(blk)
+                        } else {
+                            fileSwitcherLabels.firstNotNullOfOrNull { lbl ->
+                                AttachmentPolicy.findInlineLabelCenterNorm(blk.text, blk.boundsNorm, lbl)
+                            }
+                        }
+                    }.singleOrNull()
+                    if (switcherPt != null || SystemClock.elapsedRealtime() >= initDeadline) break
+                    delay(280)
                 }
-                val (px, py) = blockCenterNorm(phoneBtn)
-                tapNormVerified(px, py, expectedWindow = fileWin, settleMs = 750L)
+                if (phonePt == null && switcherPt != null) {
+                    tapNormVerified(switcherPt.first, switcherPt.second, expectedWindow = fileWin, settleMs = 700L)
+                    val deadline = SystemClock.elapsedRealtime() + 4_000L
+                    while (phonePt == null) {
+                        check(verifiedWindow() == fileWin)
+                        phonePt = findPhoneFilePoint(captureOcrBlocks(fileWin, 35, 920))
+                        if (phonePt != null || SystemClock.elapsedRealtime() >= deadline) break
+                        delay(280)
+                    }
+                }
+                if (phonePt == null) {
+                    val chromeWhitelist = listOf("聊天文件", "聊天中的文件", "微信文件", "微信中的文件", "最近文件", "收藏文件", "手机相册", "手机文件", "本地文件", "腾讯文档", "微云", "发送", "搜索", "全部", "文件")
+                    val seenChrome = initialFileBlocks.filter { it.boundsNorm[1] in 35..260 }.flatMap { blk ->
+                        val n = AttachmentPolicy.normalizeOcrLabel(blk.text)
+                        chromeWhitelist.filter { n.contains(it) }
+                    }.distinct()
+                    logAtt("ocr_phone_files miss blocks=${initialFileBlocks.size} topChrome=${seenChrome.joinToString(",")}")
+                    error("phone file tab not found")
+                }
+                tapNormVerified(phonePt.first, phonePt.second, expectedWindow = fileWin, settleMs = 750L)
 
                 job.step = "ocr_download_dir"
                 val curFileWin = waitForPickerWindow()
@@ -711,38 +751,51 @@ internal object WeChatAttachmentSender {
 
                 job.step = "ocr_open_album_list"
                 val switcher = waitOcrBlock(albumWin, 35, 360, timeoutMs = 4_500L) {
-                    val norm = AttachmentPolicy.normalizeOcrLabel(it.text)
+                    val norm = AttachmentPolicy.stripChevronSuffix(it.text)
                     norm in setOf("图片和视频", "全部图片和视频", "所有图片", "最近项目", "照片") ||
                         norm.startsWith("图片和视频")
                 }
-                val (sx, sy) = blockCenterNorm(switcher)
-                tapNormVerified(sx, sy, expectedWindow = albumWin, settleMs = 750L)
+                if (engine.isTranslucentAttachmentPicker(owner, albumWin)) {
+                    // WeChat 8.0.81 LocalMediaPickerUI displays newly published MediaStore items at slot 0
+                    // under "最近项目" without a dropdown chevron. Tap slot 0 interior strictly to open the
+                    // full-screen preview, where preview() enforces exact 256-point RGB + aspect-ratio proof
+                    // before any selection or send tap is permitted.
+                    job.step = "ocr_open_recent_slot0_preview"
+                    val (sw, sh) = screen
+                    val gridTopNorm = (switcher.boundsNorm[3] + 18).coerceIn(100, 380)
+                    val tapPt = AttachmentPolicy.slot0PreviewTapCenterNorm(sw, sh, gridTopNorm)
+                        ?: error("slot0 preview center unavailable")
+                    tapNormVerified(tapPt.first, tapPt.second, expectedWindow = albumWin, settleMs = 950L)
+                } else {
+                    val (sx, sy) = blockCenterNorm(switcher)
+                    tapNormVerified(sx, sy, expectedWindow = albumWin, settleMs = 750L)
 
-                job.step = "ocr_find_folder"
-                val foundFolder = findAndTapScrollableOcr(albumWin, 90, 940, maxScrolls = 5) {
-                    AttachmentPolicy.matchesFolderLabel(it.text, store.folder)
-                }
-                check(foundFolder)
+                    job.step = "ocr_find_folder"
+                    val foundFolder = findAndTapScrollableOcr(albumWin, 90, 940, maxScrolls = 5) {
+                        AttachmentPolicy.matchesFolderLabel(it.text, store.folder)
+                    }
+                    check(foundFolder)
 
-                job.step = "ocr_open_single_tile"
-                val folderHeader = waitOcrBlock(albumWin, 35, 380, timeoutMs = 4_000L) {
-                    AttachmentPolicy.matchesFolderLabel(it.text, store.folder)
+                    job.step = "ocr_open_single_tile"
+                    val folderHeader = waitOcrBlock(albumWin, 35, 380, timeoutMs = 4_000L) {
+                        AttachmentPolicy.matchesFolderLabel(it.text, store.folder)
+                    }
+                    val gridTopNorm = (folderHeader.boundsNorm[3] + 18).coerceIn(100, 380)
+                    val (sw, sh) = screen
+                    val tileCenter = svc.withSingleWeChatWindowBitmap(albumWin, gate, { verifiedWindow() == albumWin }) { bmp: Bitmap ->
+                        if (bmp.width != sw || bmp.height !in (sh / 2)..sh) return@withSingleWeChatWindowBitmap null
+                        val yOffsetPx = sh - bmp.height
+                        val localTopNorm = (((gridTopNorm * sh) / 1000 - yOffsetPx).coerceAtLeast(0) * 1000 / bmp.height)
+                            .coerceIn(95, 390)
+                        val bgRgb = sampleChatCanvasRgb(bmp, (bmp.height * 55) / 100, (bmp.height * 75) / 100)
+                        val localPt = AttachmentPolicy.findSingleGridTileCenterNorm(bmp.width, bmp.height, localTopNorm) { px, py ->
+                            rgbDist(bmp.getPixel(px, py), bgRgb) > 24
+                        } ?: return@withSingleWeChatWindowBitmap null
+                        val screenY = ((yOffsetPx + (localPt.second * bmp.height) / 1000) * 1000 / sh).coerceIn(0, 1000)
+                        localPt.first to screenY
+                    } ?: error("single staging tile not verified")
+                    tapNormVerified(tileCenter.first, tileCenter.second, expectedWindow = albumWin, settleMs = 950L)
                 }
-                val gridTopNorm = (folderHeader.boundsNorm[3] + 18).coerceIn(100, 380)
-                val (sw, sh) = screen
-                val tileCenter = svc.withSingleWeChatWindowBitmap(albumWin, gate, { verifiedWindow() == albumWin }) { bmp: Bitmap ->
-                    if (bmp.width != sw || bmp.height !in (sh / 2)..sh) return@withSingleWeChatWindowBitmap null
-                    val yOffsetPx = sh - bmp.height
-                    val localTopNorm = (((gridTopNorm * sh) / 1000 - yOffsetPx).coerceAtLeast(0) * 1000 / bmp.height)
-                        .coerceIn(95, 390)
-                    val bgRgb = sampleChatCanvasRgb(bmp, (bmp.height * 55) / 100, (bmp.height * 75) / 100)
-                    val localPt = AttachmentPolicy.findSingleGridTileCenterNorm(bmp.width, bmp.height, localTopNorm) { px, py ->
-                        rgbDist(bmp.getPixel(px, py), bgRgb) > 24
-                    } ?: return@withSingleWeChatWindowBitmap null
-                    val screenY = ((yOffsetPx + (localPt.second * bmp.height) / 1000) * 1000 / sh).coerceIn(0, 1000)
-                    localPt.first to screenY
-                } ?: error("single staging tile not verified")
-                tapNormVerified(tileCenter.first, tileCenter.second, expectedWindow = albumWin, settleMs = 950L)
 
                 job.step = "ocr_preview_verify"
                 val previewDeadline = SystemClock.elapsedRealtime() + 5_500L

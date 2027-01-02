@@ -43,6 +43,32 @@ internal object AttachmentPolicy {
             .replace("）", ")")
             .replace(Regex("\\s+"), "")
 
+    fun stripChevronSuffix(text: String): String =
+        normalizeOcrLabel(text).trimEnd('v', 'V', '∨', '▾', '▼', '>', '›', '»')
+
+    fun findInlineLabelCenterNorm(text: String, boundsNorm: IntArray, target: String): Pair<Int, Int>? {
+        if (boundsNorm.size != 4) return null
+        val clean = normalizeOcrLabel(text)
+        val t = normalizeOcrLabel(target)
+        if (clean.isEmpty() || t.isEmpty()) return null
+        val cy = (boundsNorm[1] + boundsNorm[3]) / 2
+        if (clean == t || stripChevronSuffix(clean) == t) {
+            return ((boundsNorm[0] + boundsNorm[2]) / 2) to cy
+        }
+        if (clean.length > 24) return null
+        val idx = clean.indexOf(t)
+        if (idx < 0 || clean.indexOf(t, idx + 1) >= 0) return null
+        val cx = boundsNorm[0] + ((boundsNorm[2] - boundsNorm[0]) * (idx * 2 + t.length)) / (clean.length * 2)
+        return cx.coerceIn(boundsNorm[0], boundsNorm[2]) to cy
+    }
+
+    fun slot0PreviewTapCenterNorm(w: Int, h: Int, gridTopNorm: Int): Pair<Int, Int>? {
+        if (w < 200 || h < 400) return null
+        val topNorm = gridTopNorm.coerceIn(95, 390)
+        val tileHeightNorm = ((250f * w) / h).toInt().coerceIn(70, 180)
+        return 110 to (topNorm + (tileHeightNorm * 58) / 100)
+    }
+
     fun isSingleSendLabel(text: String): Boolean =
         normalizeOcrLabel(text) == "发送(1)"
 
