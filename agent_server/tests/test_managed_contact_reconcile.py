@@ -896,6 +896,46 @@ async def test_synthetic_media_tail_proofs_bind_verified_card_bubbles_and_fail_c
             cust.last_inbound_seq = 6
             await session.flush()
 
+            # An unresolved notification_hint arriving before the selected reply boundary (after expected_last_inbound_seq) must fail closed.
+            pre_reply_hint = WeChatCsInboundEvent(
+                subscription_id="s_media",
+                user_id="u_m",
+                customer_id="c_m",
+                device_id="dev_rec",
+                seq=20,
+                binding_version=2,
+                event_type="notification_hint",
+                raw_summary="回复前漏收的客户消息",
+                needs_read_confirm=True,
+                created_at=sent.completed_at - timedelta(seconds=1),
+                meta_json={
+                    "source_proof": "notification_listener_user_handle",
+                    "real_device": True,
+                    "android_user_id": 0,
+                },
+            )
+            # Keep seq ordering realistic: expected_last_inbound_seq=1, pre_reply_hint at seq=2 before card seqs 10..14.
+            hint.seq = 10
+            card1.seq = 11
+            card2.seq = 12
+            card3.seq = 13
+            synth.seq = 14
+            cust.last_inbound_seq = 14
+            await session.flush()
+            pre_reply_hint.seq = 2
+            session.add(pre_reply_hint)
+            await session.flush()
+            assert "media_summary:quukk2026" not in await reconcile_tail_proofs(session, sub)
+            await session.delete(pre_reply_hint)
+            await session.flush()
+            hint.seq = 2
+            card1.seq = 3
+            card2.seq = 4
+            card3.seq = 5
+            synth.seq = 6
+            cust.last_inbound_seq = 6
+            await session.flush()
+
             # A newer unconfirmed notification_hint must revoke media proofs and rotate epoch.
             newer_hint = WeChatCsInboundEvent(
                 subscription_id="s_media",

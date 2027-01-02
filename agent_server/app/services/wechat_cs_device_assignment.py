@@ -681,6 +681,19 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
                 .order_by(sent.completed_at.desc())
                 .limit(1)
             )
+            unresolved_pre_reply_hint = None
+            if last_reply is not None and last_reply.completed_at is not None:
+                unresolved_pre_reply_hint = await session.scalar(
+                    select(ev.id)
+                    .where(
+                        ev.subscription_id == sub.id,
+                        ev.customer_id == customer.id,
+                        ev.event_type.in_(("notification_hint", "unread_detected")),
+                        ev.seq > int(last_reply.expected_last_inbound_seq or 0),
+                        ev.created_at <= last_reply.completed_at,
+                    )
+                    .limit(1)
+                )
             recent_q = (
                 select(ev)
                 .where(
@@ -694,7 +707,7 @@ async def _confirmed_inbound_sequences(session: AsyncSession, sub: ServiceSubscr
             )
             if last_reply is not None and last_reply.completed_at is not None:
                 recent_q = recent_q.where(ev.created_at > last_reply.completed_at)
-            recent_rows = (await session.scalars(recent_q)).all()
+            recent_rows = [] if unresolved_pre_reply_hint is not None else (await session.scalars(recent_q)).all()
             stripped_media = event.content_text.strip().removeprefix("客户发来消息：")
             card_rows_desc: list[WeChatCsInboundEvent] = []
             accounted_texts: list[str] = [stripped_media]
