@@ -592,6 +592,7 @@ internal object PatrolRecovery {
                         media.candidateCount == 0 &&
                         media.hasInputBarStructure &&
                         !media.hasUnexplainedContentBelowMedia &&
+                        media.hasNeutralBottomWhitespace &&
                         trailing.all { it.hasBubbleContainerProof } &&
                         lastBottom in 865..895 &&
                         inputTopNorm in lastBottom..(lastBottom + 35)

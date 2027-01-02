@@ -5934,7 +5934,7 @@ class AgentForegroundService : Service() {
                         "sLen=${lastRightBubble?.text?.length ?: -1} bLens=${trailingAfterSelf.joinToString(".") { it.text.length.toString() }} " +
                         "endY2=${tail?.bounds?.getOrNull(3)} inTop=$inTopNorm box=${tail?.hasBubbleContainerProof} " +
                         "corrob=${tail?.hasCorroboratedConfidence} unc=${parsedBubbles.uncertainDetail} " +
-                        "mStat=${mediaObs?.status} mUnexp=${mediaObs?.hasUnexplainedContentBelowMedia} " +
+                        "mStat=${mediaObs?.status} mNeut=${mediaObs?.hasNeutralBottomWhitespace} mUnexp=${mediaObs?.hasUnexplainedContentBelowMedia} " +
                         "mY2=${mediaObs?.mediaBoundsNorm?.getOrNull(3)} " +
                         "raw=${parsedBubbles.items.takeLast(5).joinToString("") {
                             when (it.side) {
