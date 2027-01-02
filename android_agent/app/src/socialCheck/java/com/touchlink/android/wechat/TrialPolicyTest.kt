@@ -81,6 +81,101 @@ class TrialPolicyTest {
         assertNull(p.moment(listOf(who,marker,time.copy(text="昨天")), now))
     }
 
+    @Test fun detailNeedsAnExplicitSameDayPinAndTheWholePost() {
+        val stamp = java.time.LocalDateTime.of(2027, 1, 5, 9, 45)
+            .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val scope = p.copy(after = stamp - 60_000, detailAt = stamp, detailSignature = "a".repeat(64))
+        val good = listOf(line("详情",450,79), line(scope.author,156,135),
+            line(scope.marker,156,165), line("09:45",153,199))
+        val checked = stamp + 180_000
+        assertTrue(scope.pinnedDetail(good,checked))
+        assertFalse(p.pinnedDetail(good,checked))
+        assertFalse(scope.copy(detailSignature="").pinnedDetail(good,checked))
+        assertFalse(scope.copy(after=stamp).pinnedDetail(good,checked))
+        assertFalse(scope.pinnedDetail(good,stamp - 1))
+        assertFalse(scope.pinnedDetail(good,stamp + 16 * 3_600_000L))
+        assertFalse(scope.pinnedDetail(good,stamp + 86_400_000L))
+        for (i in good.indices) {
+            assertFalse(scope.pinnedDetail(good.minus(good[i]), checked))
+            assertFalse(scope.pinnedDetail(good + good[i], checked))
+        }
+        assertFalse(scope.pinnedDetail(good + line("已有评论",180,308), checked))
+        assertFalse(scope.copy(marker="朋友圈测试 1011").pinnedDetail(good,checked))
+        assertFalse(scope.copy(author="小李同学").pinnedDetail(good,checked))
+        assertFalse(scope.copy(detailAt=stamp+60_000).pinnedDetail(good,checked))
+    }
+
+    @Test fun detailRasterNeedsEveryPixelAndItsBoundScopeEvenWhenTextLooksRight() {
+        val stamp = java.time.LocalDateTime.of(2027, 1, 5, 9, 45)
+            .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val base = p.copy(after = stamp - 60_000, detailAt = stamp, detailSignature = "a".repeat(64))
+        val pixels = IntArray(2 * 355) { it }
+        val digest = base.rasterDigest(2, 1000, pixels)
+        val scope = base.copy(detailRaster = digest)
+        val lines = listOf(line("详情",450,79), line(scope.author,156,135),
+            line(scope.marker,156,165), line("09:45",153,199))
+        assertFalse(scope.pinnedDetail(lines, stamp))
+        assertTrue(scope.pinnedDetail(lines, stamp, digest))
+        assertTrue(scope.pinnedDetail(lines.dropLast(1) + line("09:4S",153,199), stamp, digest))
+        assertFalse(scope.pinnedDetail(lines + line("已有评论",180,310), stamp, digest))
+        assertFalse(scope.pinnedDetail(lines, stamp + 86_400_000, digest))
+        for (other in listOf(scope.copy(author="另一人"), scope.copy(marker="测试 4321"),
+                scope.copy(binding="b".repeat(64)), scope.copy(detailAt=stamp - 1))) {
+            assertFalse(other.pinnedDetail(lines, stamp, other.rasterDigest(2, 1000, pixels)))
+        }
+        pixels[0] = pixels[0] xor 1
+        assertFalse(scope.pinnedDetail(lines, stamp, scope.rasterDigest(2, 1000, pixels)))
+    }
+
+    @Test fun detailReceiptRequiresThisPostAndOneAlignedAuthorTimeAndBody() {
+        val at = java.time.LocalDateTime.of(2027, 1, 5, 9, 45, 59)
+            .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val text = "收到，测试"
+        val good = listOf(line(p.author,156,135), line(p.marker,155,166),
+            line(p.alias,249,254), line("09:45",849,253), line(text,248,283))
+        fun visible(lines: Lines) = p.detailCommentVisible(lines, text, at, at + 2000)
+        assertTrue(visible(good))
+        assertTrue(visible(good.take(3) + line("09：46",849,253) + line("收到,测试",248,283)))
+        assertFalse(p.detailCommentVisible(good, text, at, at + 33_000))
+        assertFalse(p.detailCommentVisible(good, text, at, at - 1))
+        for (item in good) {
+            assertFalse(visible(good - item))
+            assertFalse(visible(good + item))
+            assertFalse(visible(good - item + item.copy(text = item.text + "1")))
+        }
+        assertFalse(visible(good.take(3) + line("09:44",849,253) + good.last()))
+        for (bad in listOf(line(text,248,944), line(text,349,283), line(text,248,310)))
+            assertFalse(visible(good.dropLast(1) + bad))
+    }
+
+    @Test fun editorPinCannotStandAloneOrAcceptChangedPixels() {
+        val pixels = IntArray(2 * 77) { it }
+        val digest = p.rasterDigest(2, 1000, pixels, editor = true)
+        assertFalse(p.verifiedEmptyEditor(""))
+        assertFalse(p.copy(emptyEditorRaster = digest).verifiedEmptyEditor(digest))
+        val scope = p.copy(detailRaster = "a".repeat(64), emptyEditorRaster = digest)
+        assertTrue(scope.verifiedEmptyEditor(digest))
+        pixels[pixels.lastIndex]++
+        assertFalse(scope.verifiedEmptyEditor(p.rasterDigest(2, 1000, pixels, editor = true)))
+    }
+
+    @Test fun exactEditorRequiresTextPixelsAndGreenBoundsInEachCursorPhase() {
+        val a = IntArray(100 * 52)
+        for (y in 8..44) for (x in 83..97) a[y * 100 + x] = 0xff07c160.toInt()
+        val b = a.copyOf().also { it[48]++ }
+        val base = p.copy(detailRaster="a".repeat(64), emptyEditorRaster="b".repeat(64))
+        fun digest(data: IntArray) = base.filledDigest(100, 1000, data, "测试")
+        val scope = base.copy(filledEditorRasters = setOf(digest(a), digest(b)))
+        assertEquals(900 to 582, scope.filledButton(100, 1000, a, "测试"))
+        assertEquals(900 to 582, scope.filledButton(100, 1000, b, "测试"))
+        assertNull(scope.filledButton(100, 1000, a, "其他"))
+        assertNull(base.filledButton(100, 1000, a, "测试"))
+        a[50]++
+        assertNull(scope.filledButton(100, 1000, a, "测试"))
+        a.fill(0)
+        assertNull(base.copy(filledEditorRasters=setOf(digest(a))).filledButton(100, 1000, a, "测试"))
+    }
+
     @Test fun firstDiscoverEntryMustBeAnExactAndUniqueLabel() {
         val label = line("朋友圈",137,139,width=131)
         assertSame(label, p.entry(listOf(label)))

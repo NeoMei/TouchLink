@@ -5118,6 +5118,15 @@ class AgentForegroundService : Service() {
                 screen.chatTitle != targetToOpen?.displayTitle ||
                 WeChatIsolationController.engine.findUniquePermanentContactByDisplayTitle(screen.chatTitle) != targetToOpen)
         ) return
+        if (com.touchlink.android.wechat.SocialTrial.isDetail(frame.activity) &&
+            !needsReconcile && targetToOpen == null && !autoEnteredForReconcile &&
+            pendingOpenContactQueue.isEmpty() &&
+            com.touchlink.android.wechat.SocialTrial.visit(svc, rpcDispatcher, frame) {
+                !operatorActionInFlight.get() && !overlayCoordinator.isTaskRunning() &&
+                    !WeChatIsolationController.isPrepareFlowActive() && pendingOpenContactQueue.isEmpty() &&
+                    WeChatIsolationController.isBindingSnapshotStillCurrent(patrolSnapshot)
+            }
+        ) return
         val idleLaunch = pendingIdleLaunchMs
         pendingIdleLaunchMs = 0L // only the first classified frame after our own launch
         lastObservedPrivateChatScreen = screen is WeChatOcrChatNavigator.PrimaryScreenKind.PrivateChat

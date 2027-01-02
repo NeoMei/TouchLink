@@ -21,12 +21,127 @@ internal data class GroupNotice(
 internal data class TrialPolicy(
     val binding: String, val alias: String, val group: String, val members: Int,
     val author: String, val marker: String, val after: Long,
+    val detailAt: Long = 0L, val detailSignature: String = "", val detailRaster: String = "",
+    val emptyEditorRaster: String = "", val filledEditorRasters: Set<String> = emptySet(),
 ) {
     init {
         require(binding.matches(Regex("[a-f0-9]{64}")) && members in 3..500 && after > 0)
         require(listOf(alias, group, author, marker).all { it.isNotBlank() && it.length <= 48 && it == it.trim() })
         require(marker.contains("测试") && marker.compactText().length >= 6)
     }
+    // The operator verifies the original post in WeChat first. A detail pin is
+    // local to the build, to this calendar day and to this exact rendered post.
+    fun detailCandidate(lines: Lines, now: Long): Boolean {
+        if (detailAt <= after || detailAt > now || now - after !in 0..86_400_000L ||
+            !detailSignature.matches(Regex("[a-f0-9]{64}"))) return false
+        val zone = java.time.ZoneId.systemDefault()
+        val post = java.time.Instant.ofEpochMilli(detailAt).atZone(zone)
+        if (post.toLocalDate() != java.time.Instant.ofEpochMilli(now).atZone(zone).toLocalDate()) return false
+        if (lines.any { it.cy in 220..405 && it.boundsNorm[0] < 850 && it.label.isNotEmpty() }) return false
+        if (detailRaster.isNotEmpty()) {
+            // Candidate only. Never treat OCR geometry as proof of identity.
+            return detailRaster.matches(Regex("[a-f0-9]{64}")) && lines.count { it.cy in 115..217 } >= 3
+        }
+        val time = java.time.format.DateTimeFormatter.ofPattern("HH:mm", java.util.Locale.ROOT).format(post)
+        fun one(s: String, left: IntRange, y: IntRange) = lines.count {
+            it.boundsNorm[0] in left && it.cy in y && it.label.replace('：', ':') == s
+        } == 1
+        return one("详情", 410..495, 58..95) && one(author.compactText(), 140..190, 119..148) &&
+            one(marker.compactText(), 140..190, 150..179) && one(time, 140..190, 182..216)
+    }
+
+    // Read-only receipt for the first comment on a previously empty detail.
+    // The detail UI puts the nickname and the comment on separate lines.
+    fun detailCommentVisible(lines: Lines, text: String, reserved: Long, now: Long): Boolean {
+        if (reserved <= 0 || now - reserved !in 0..32_000L) return false
+        val post = lines.filter { it.cy in 115..177 && it.boundsNorm[0] in 135..195 }
+        if (post.singleOrNull { it.cy in 119..148 }?.label != author.compactText() ||
+            post.singleOrNull { it.cy in 150..177 }?.label != marker.compactText()) return false
+        val first = lines.filter { it.cy in 220..310 && it.label.isNotEmpty() }
+        val who = first.singleOrNull { it.cy in 236..268 && it.boundsNorm[0] in 215..290 } ?: return false
+        val body = first.singleOrNull { it.cy - who.cy in 18..39 &&
+            abs(it.boundsNorm[0] - who.boundsNorm[0]) < 18 } ?: return false
+        if (who.label != alias.compactText() || body.label.replace('，', ',') != text.compactText().replace('，', ','))
+            return false
+        val stamp = first.singleOrNull { it.boundsNorm[0] in 775..890 && abs(it.cy - who.cy) < 12 } ?: return false
+        val fmt = java.time.format.DateTimeFormatter.ofPattern("HH:mm", java.util.Locale.ROOT)
+            .withZone(java.time.ZoneId.systemDefault())
+        return first.size == 3 && listOf(reserved, now).any {
+            fmt.format(java.time.Instant.ofEpochMilli(it)) == stamp.label.replace('：', ':')
+        }
+    }
+
+    // A raster pin is a separate, exact local proof. It covers the entire strip,
+    // including the original avatar, timestamp, and empty comment area.
+    fun rasterDigest(width: Int, height: Int, argb: IntArray, editor: Boolean = false): String {
+        val rows = if (editor) height * 977 / 1000 - height * 900 / 1000
+            else height * 410 / 1000 - height * 55 / 1000
+        require(width > 0 && height > 0 && argb.size == width * rows)
+        val md = MessageDigest.getInstance("SHA-256")
+        val domain = if (editor) "empty-editor-v1" else "detail-v1"
+        for (field in listOf(domain, binding, author, marker, detailAt, detailSignature, width, height)) {
+            val bytes = field.toString().toByteArray()
+            md.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.size).array())
+            md.update(bytes)
+        }
+        val bytes = java.nio.ByteBuffer.allocate(argb.size * 4)
+        bytes.asIntBuffer().put(argb)
+        md.update(bytes.array())
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun pinnedDetail(lines: Lines, now: Long, observedRaster: String? = null): Boolean =
+        detailCandidate(lines, now) && (detailRaster.isEmpty() || observedRaster == detailRaster)
+
+    fun verifiedEmptyEditor(observed: String): Boolean =
+        detailRaster.matches(Regex("[a-f0-9]{64}")) && emptyEditorRaster.matches(Regex("[a-f0-9]{64}")) &&
+            observed == emptyEditorRaster
+
+    // Both the text and the whole button (including its glyphs) have to
+    // match one of the two checked cursor phases. No masked or ignored pixels.
+    fun filledDigest(width: Int, height: Int, argb: IntArray, text: String): String {
+        val rows = height * 608 / 1000 - height * 556 / 1000
+        require(width > 0 && height > 0 && argb.size == width * rows)
+        val md = MessageDigest.getInstance("SHA-256")
+        for (field in listOf("filled-editor-v1", binding, detailRaster, emptyEditorRaster, text, width, height)) {
+            val bytes = field.toString().toByteArray()
+            md.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.size).array())
+            md.update(bytes)
+        }
+        val bytes = java.nio.ByteBuffer.allocate(argb.size * 4)
+        bytes.asIntBuffer().put(argb)
+        md.update(bytes.array())
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun filledButton(width: Int, height: Int, pixels: IntArray, text: String): Pair<Int, Int>? {
+        if (detailRaster.isBlank() || emptyEditorRaster.isBlank() || filledEditorRasters.size !in 1..2 ||
+            filledDigest(width, height, pixels, text) !in filledEditorRasters) return null
+        val top = height * 556 / 1000
+        val rows = pixels.size / width
+        var x1 = width
+        var y1 = rows
+        var x2 = -1
+        var y2 = -1
+        var green = 0
+        for (y in 0 until rows) for (x in width * 4 / 5 until width) {
+            val c = pixels[y * width + x]
+            val g = (c ushr 8) and 255
+            if (g > 130 && g - ((c ushr 16) and 255) > 80) {
+                x1 = minOf(x1, x)
+                x2 = maxOf(x2, x)
+                y1 = minOf(y1, y)
+                y2 = maxOf(y2, y)
+                green++
+            }
+        }
+        if ((x2 - x1) * 1000 / width !in 110..180 || (y2 - y1) * 1000 / height !in 26..45 ||
+            green * 10 < (x2 + 1 - x1) * (y2 + 1 - y1) * 6) return null
+        val x = (x1 + x2) * 500 / width
+        val y = (y1 + y2 + 2 * top) * 500 / height
+        return if (x in 865..940 && y in 566..598) x to y else null
+    }
+
     private val mention = Regex("(?:^|[\\s\\p{Z}])[@＠]" + Regex.escape(alias) + "(?=$|[\\s\\p{Z}，。！？、,!?：:])")
     private val name = group.compactText()
     private val groupTitle = "$name($members)"

@@ -31,14 +31,20 @@ internal object SocialTrial {
     @Volatile private var policy: TrialPolicy? = null
     private val latest = AtomicReference<GroupNotice?>()
     private var nextMoment = 0L
+    private var lastDetailWindow = -1
     private var inspected = false
     private var started = false
 
     private fun load(context: Context): TrialPolicy {
         val o = context.assets.open("social-test.json").bufferedReader().use { JSONObject(it.readText()) }
         return TrialPolicy(o.getString("binding"), o.getString("alias"), o.getString("group"),
-            o.getInt("members"), o.getString("author"), o.getString("marker"), o.getLong("after"))
+            o.getInt("members"), o.getString("author"), o.getString("marker"), o.getLong("after"),
+            o.optLong("detailAt"), o.optString("detailSignature"), o.optString("detailRaster"),
+            o.optString("emptyEditorRaster"),
+            o.optString("filledEditorRasters").split(',').filter { it.isNotEmpty() }.toSet())
     }
+
+    fun isDetail(activity: String) = activity == "com.tencent.mm.plugin.sns.ui.SnsCommentDetailUI"
 
     fun posted(signal: WeChatNotificationSignal) {
         val p = policy ?: return
@@ -67,10 +73,17 @@ internal object SocialTrial {
             latest.compareAndSet(n, null)
             return false
         }
-        val group = n != null || !inspected
+        val detail = isDetail(home.activity)
+        if (!detail) lastDetailWindow = -1
+        if (detail && (n != null || p.detailAt == 0L || lastDetailWindow == home.windowId)) return false
+        val group = !detail && (n != null || !inspected)
         val key = "moment-" + (p.author + "\n" + p.marker).trialDigest()
         if (!group && (prefs.contains(key) || now - p.after !in 0..86_400_000L ||
-                SystemClock.elapsedRealtime() < nextMoment)) return false
+                (!detail && (p.detailAt != 0L || SystemClock.elapsedRealtime() < nextMoment)))) return false
+        if (detail && !p.detailCandidate(home.blocks, now)) {
+            log("detail_not_matched labels=" + home.blocks.count { it.cy in 115..217 })
+            return false
+        }
         return rpc.tryLocalTrial {
             fun ownership(): Boolean {
                 val cur = WeChatIsolationController.getActiveManagedProfile()
@@ -84,7 +97,10 @@ internal object SocialTrial {
             val run = Visit(svc, p, prefs, ::ownership) { latest.get() === n }
             try {
                 withTimeoutOrNull(32_000) {
-                    if (group) {
+                    if (detail) {
+                        lastDetailWindow = home.windowId
+                        run.detail(home, key)
+                    } else if (group) {
                         inspected = true
                         run.group(home, n)
                     } else {
@@ -212,7 +228,7 @@ internal object SocialTrial {
             check(input.first in 200..600 && input.second in 886..972)
             tap(b, input.first, input.second)
             val text = "收到，群聊测试成功"
-            editAndSend(b.windowId, text, true, { p.matches(it.blocks, n) }, {
+            editAndSend(b.windowId, text, true, { f, _ -> p.matches(f.blocks, n) }, {
                 System.currentTimeMillis() - n.posted in 0..90_000L &&
                     n.posted > prefs.getLong("through", 0L) &&
                     prefs.edit().putLong("through", n.posted).putString("last", n.fingerprint).commit()
@@ -225,6 +241,90 @@ internal object SocialTrial {
                 delay(620)
             }
             if (p.isGroup(groupFrame(b.windowId).blocks)) back(b.windowId)
+        }
+
+        private fun pinMatches(f: WindowOcrFrame, bmp: android.graphics.Bitmap): Boolean {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            for (y in 117 until 215 step 2) for (x in 20 until 850 step 2) {
+                val v = bmp.getPixel(x * bmp.width / 1000, y * bmp.height / 1000)
+                val rgb = android.graphics.Color.red(v) + android.graphics.Color.green(v) + android.graphics.Color.blue(v)
+                digest.update((if (rgb < 550) 1 else 0).toByte())
+            }
+            if (digest.digest().joinToString("") { "%02x".format(it) } != p.detailSignature) {
+                log("detail_signature_mismatch")
+                return false
+            }
+            val raster = if (p.detailRaster.isNotEmpty()) {
+                val top = bmp.height * 55 / 1000
+                val rows = bmp.height * 410 / 1000 - top
+                val pixels = IntArray(rows * bmp.width)
+                bmp.getPixels(pixels, 0, bmp.width, 0, top, bmp.width, rows)
+                p.rasterDigest(bmp.width, bmp.height, pixels)
+            } else null
+            return p.pinnedDetail(f.blocks, System.currentTimeMillis(), raster).also {
+                if (!it) log("detail_raster_mismatch")
+            }
+        }
+
+        private fun filledPoint(bmp: android.graphics.Bitmap, text: String): Pair<Int, Int>? {
+            val top = bmp.height * 556 / 1000
+            val rows = bmp.height * 608 / 1000 - top
+            val pixels = IntArray(rows * bmp.width)
+            bmp.getPixels(pixels, 0, bmp.width, 0, top, bmp.width, rows)
+            return p.filledButton(bmp.width, bmp.height, pixels, text)
+        }
+
+        private suspend fun pinned(f: WindowOcrFrame, cleanup: Boolean = false): Boolean {
+            if (!isDetail(f.activity) || !p.detailCandidate(f.blocks, System.currentTimeMillis())) return false
+            val matches = svc.withSingleWeChatWindowBitmap(f.windowId,
+                beforeShotCheck = { owned(f.windowId, cleanup) }) { bmp ->
+                pinMatches(f, bmp)
+            }
+            return matches == true && owned(f.windowId, cleanup) && isDetail(svc.getObservedWeChatActivityForWindow(f.windowId))
+        }
+
+        private suspend fun emptyEditor(f: WindowOcrFrame): Pair<Int, Int> {
+            if (p.emptyEditorRaster.isEmpty()) {
+                val box = checkNotNull(f.blocks.singleOrNull {
+                    it.label.trimEnd('：', ':') == "发表评论" && it.boundsNorm[0] in 40..120 && it.cy in 895..975
+                })
+                check(f.blocks.count { it.label == "发送" && it.cx in 810..960 && abs(it.cy - box.cy) < 16 } == 1)
+                return box.cx to box.cy
+            }
+            val verified = svc.withSingleWeChatWindowBitmap(f.windowId, beforeShotCheck = { owned(f.windowId) }) { bmp ->
+                val top = bmp.height * 900 / 1000
+                val rows = bmp.height * 977 / 1000 - top
+                val pixels = IntArray(rows * bmp.width)
+                bmp.getPixels(pixels, 0, bmp.width, 0, top, bmp.width, rows)
+                p.verifiedEmptyEditor(p.rasterDigest(bmp.width, bmp.height, pixels, editor = true))
+            }
+            check(verified == true && !svc.inspectImeVisibleForReconcile() &&
+                isDetail(svc.getObservedWeChatActivityForWindow(f.windowId)))
+            // Only focus the body of this exact locally pinned empty editor. This
+            // point is never used for a send. The IME must independently report empty.
+            return 274 to 948
+        }
+
+        suspend fun detail(first: WindowOcrFrame, key: String) {
+            stage = "detail_proof"
+            val id = first.windowId
+            check(!prefs.contains(key) && !svc.inspectImeVisibleForReconcile() && pinned(first))
+            val a = frame(id)
+            check(pinned(a))
+            stage = "detail_editor"
+            val point = emptyEditor(a)
+            log("detail_verified")
+            tap(a, point.first, point.second)
+            val text = "收到，朋友圈测试成功"
+            editAndSend(id, text, false, ::pinned, {
+                !prefs.contains(key) && prefs.edit().putLong(key, System.currentTimeMillis()).commit()
+            })
+            stage = "comment_readback"
+            val result = frame(id)
+            val visible = isDetail(result.activity) && p.detailCommentVisible(
+                result.blocks, text, prefs.getLong(key, 0L), System.currentTimeMillis(),
+            )
+            log(if (visible) "comment_visible" else "comment_unknown")
         }
 
         private fun timeline(f: WindowOcrFrame): Boolean = f.activity in setOf(
@@ -287,7 +387,7 @@ internal object SocialTrial {
                 stage = "comment"
                 tap(c, comment.cx, comment.cy)
                 val text = "收到，朋友圈测试成功"
-                editAndSend(b.windowId, text, false, { timeline(it) && p.moment(it.blocks, System.currentTimeMillis()) != null }, {
+                editAndSend(b.windowId, text, false, { f, _ -> timeline(f) && p.moment(f.blocks, System.currentTimeMillis()) != null }, {
                     !prefs.contains(key) && prefs.edit().putLong(key, System.currentTimeMillis()).commit()
                 })
                 val result = frame(b.windowId)
@@ -316,11 +416,13 @@ internal object SocialTrial {
             } == true
 
         private suspend fun editAndSend(
-            id: Int, text: String, group: Boolean, target: (WindowOcrFrame) -> Boolean, reserve: () -> Boolean,
+            id: Int, text: String, group: Boolean, target: suspend (WindowOcrFrame, Boolean) -> Boolean, reserve: () -> Boolean,
         ) {
             suspend fun editorFrame() = if (group) groupFrame(id) else frame(id)
             stage = "focus"
-            check(target(editorFrame()) && svc.focusedInputExactlyMatches("") && owned(id))
+            check(target(editorFrame(), false))
+            stage = "empty_input"
+            check(svc.focusedInputExactlyMatches("") && owned(id))
             var attempted = false
             var inserted = false
             try {
@@ -338,20 +440,37 @@ internal object SocialTrial {
                 parent.ensureActive()
                 stage = "button"
                 val a = editorFrame()
-                check(target(a))
-                val first = checkNotNull(p.send(a.blocks, text))
+                check(target(a, false))
+                suspend fun buttonFor(f: WindowOcrFrame): Pair<Int, Int>? {
+                    if (!isDetail(f.activity) || p.filledEditorRasters.isEmpty()) {
+                        return p.send(f.blocks, text)?.let { it.cx to it.cy }
+                    }
+                    if (!svc.focusedInputExactlyMatches(text)) return null
+                    return svc.withSingleWeChatWindowBitmap(id, beforeShotCheck = { owned(id) }) { bmp ->
+                        if (pinMatches(f, bmp)) filledPoint(bmp, text) else null
+                    }
+                }
+                stage = "button_label"
+                val first = checkNotNull(buttonFor(a))
                 val b = editorFrame()
-                check(target(b))
-                val button = checkNotNull(p.send(b.blocks, text))
-                check(abs(button.cx - first.cx) < 4 && abs(button.cy - first.cy) < 4)
+                check(target(b, false))
+                val (cx, cy) = checkNotNull(buttonFor(b))
+                stage = "button_color"
+                check(abs(cx - first.first) < 4 && abs(cy - first.second) < 4)
                 val green = svc.withSingleWeChatWindowBitmap(id, beforeShotCheck = { owned(id) }) { bmp ->
+                    // Prove target, exact filled editor and button on this same last frame.
+                    if (isDetail(b.activity) && (!pinMatches(b, bmp) ||
+                        (p.filledEditorRasters.isNotEmpty() && filledPoint(bmp, text) != (cx to cy)))) {
+                        return@withSingleWeChatWindowBitmap false
+                    }
                     (-52..52 step 4).count { dx ->
-                        val pixel = bmp.getPixel((button.cx + dx) * bmp.width / 1000, button.cy * bmp.height / 1000)
+                        val pixel = bmp.getPixel((cx + dx) * bmp.width / 1000, cy * bmp.height / 1000)
                         android.graphics.Color.green(pixel) > 130 &&
                             android.graphics.Color.green(pixel) - android.graphics.Color.red(pixel) > 80
                     } >= 9
                 }
                 check(green == true && svc.focusedInputExactlyMatches(text) && owned(id))
+                if (isDetail(b.activity)) check(isDetail(svc.getObservedWeChatActivityForWindow(id)))
                 stage = "reserve"
                 parent.ensureActive()
                 check(SystemClock.elapsedRealtime() - b.readAtElapsed in 0..5_500L && reserve())
@@ -359,7 +478,7 @@ internal object SocialTrial {
                 check(owned(id) && svc.focusedInputExactlyMatches(text) && owned(id))
                 stage = "dispatch_unknown"
                 attempted = true
-                check(svc.dispatchNormTap(button.cx, button.cy, durationMs = 72))
+                check(svc.dispatchNormTap(cx, cy, durationMs = 72))
                 log("tap_dispatched")
                 delay(760)
             } finally {
@@ -368,7 +487,7 @@ internal object SocialTrial {
                 cleanupTrialDraft(inserted, attempted) {
                     if (!owned(id, cleanup = true)) return@cleanupTrialDraft false
                     val stillTarget = if (group) p.isGroup(groupFrame(id, cleanup = true).blocks)
-                        else target(frame(id, cleanup = true))
+                        else target(frame(id, cleanup = true), true)
                     stillTarget && svc.clearFocusedInputAndVerify(text) { owned(id, cleanup = true) }
                 }?.let { log(if (it) "draft_removed" else "draft_unverified") }
             }
